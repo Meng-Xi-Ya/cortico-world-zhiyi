@@ -1,0 +1,43 @@
+{
+  "name": "cortico-world-zhiyi",
+  "version": "0.1.1",
+  "description": "织忆。主人档案、记忆星图与可授权的定时整理、语义检索和自然遗忘。",
+  "type": "module",
+  "main": "./src/index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "keywords": [
+    "cortico-world",
+    "memory"
+  ],
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "织忆",
+    "icon": "src/icon.svg",
+    "describe": "describe.json",
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css"
+  },
+  "files": [
+    "src",
+    "dist",
+    "describe.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "author": "meng_xi_ya",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Meng-Xi-Ya/cortico-world-zhiyi.git"
+  },
+  "homepage": "https://github.com/Meng-Xi-Ya/cortico-world-zhiyi#readme",
+  "bugs": {
+    "url": "https://github.com/Meng-Xi-Ya/cortico-world-zhiyi/issues"
+  }
+}

@@ -1,0 +1,29 @@
+.sy .sl-motion-controls,.sy .sl-motion-controls label{display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.sy .sl-motion-controls{margin-block-start:5px}
+.sy .sl-motion-controls label{font-size:12px;color:var(--sy-sub)}
+.sy .sl-motion-controls select{min-height:30px;width:auto;font-size:12px}
+.sy .sl-motion-controls .sl-sub:empty{display:none}
+
+.sy .sl-motion-layer,.sy .sl-motion-layer *,.sy .sl-motion-glow{pointer-events:none}
+.sy .sl-motion-flow{fill:var(--sy-text);filter:drop-shadow(0 0 3px var(--sy-text))}
+.sy [data-motion-effective=immersive] .sl-core .sl-motion-glow{
+  fill:none;stroke:var(--sy-text);stroke-width:4;filter:blur(4px);animation:sl-motion-glow 5.8s ease-in-out infinite alternate
+}
+.sy .sl-motion-exit{fill:var(--sy-card);stroke:currentColor;stroke-width:1.4;animation:sl-motion-exit 300ms ease-out both}
+.sy .sl-motion-enter{animation:sl-motion-enter 300ms ease-out both}
+.sy :is([data-motion-effective=gentle],[data-motion-effective=immersive]) .sl-node:not(.sl-core,.sl-emphasis,.sl-wash)>circle:not(.sl-halo),
+.sy [data-motion-effective=light] .sl-node:nth-of-type(3n):not(.sl-core,.sl-emphasis,.sl-wash)>circle:not(.sl-halo){
+  animation:sl-motion-breathe 3.8s ease-in-out var(--sl-motion-phase,0ms) infinite alternate
+}
+.sy [data-motion-paused=true] :is(.sl-motion-enter,.sl-motion-exit,.sl-motion-glow,.sl-node>circle){animation-play-state:paused!important}
+.sy [data-motion-paused=true] :is(.sl-motion-flow,.sl-motion-exits){visibility:hidden}
+
+@keyframes sl-motion-breathe{from{stroke-opacity:.66}to{stroke-opacity:1}}
+@keyframes sl-motion-glow{from{opacity:.13}to{opacity:.37}}
+@keyframes sl-motion-enter{from{fill-opacity:.35;stroke-opacity:.35}to{fill-opacity:1;stroke-opacity:1}}
+@keyframes sl-motion-exit{from{opacity:.55}to{opacity:0}}
+
+@media (prefers-reduced-motion:reduce){
+  .sy [data-motion-effective] :is(.sl-motion-enter,.sl-node>circle){animation:none!important}
+  .sy [data-motion-effective] :is(.sl-motion-layer,.sl-motion-glow){display:none}
+}

@@ -1,0 +1,10 @@
+node_modules/
+*.tgz
+*.bak
+*.sqlite*
+*.db
+*.log
+.env*
+.npmrc
+backups/
+data/
