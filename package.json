@@ -1,7 +1,7 @@
 {
   "name": "cortico-world-zhiyi",
-  "version": "0.1.1",
-  "description": "织忆。主人档案、记忆星图与可授权的定时整理、语义检索和自然遗忘。",
+  "version": "0.1.2",
+  "description": "让 AI 记住你的偏好，也记得你们一起经历的事。\n\n在双核心记忆星图上，拖动时间轴，回看从第一次聊起摄影到约好一起看枫叶的点点滴滴。\n\n在主人档案里，你可以审核 AI 提出的修改；在记忆质量面板里，你可以核对重复或矛盾的记录。语义检索、定时整理和自然遗忘默认关闭，由你按需开启。",
   "type": "module",
   "main": "./src/index.js",
   "engines": {
@@ -16,6 +16,7 @@
     "api": 6,
     "displayName": "织忆",
     "icon": "src/icon.svg",
+    "screenshots": ["screenshots/library.png", "screenshots/owner.png", "screenshots/quality.png"],
     "describe": "describe.json",
     "webUiClient": "dist/webui.js",
     "webUiStyle": "dist/webui.css"
@@ -23,6 +24,8 @@
   "files": [
     "src",
     "dist",
+    "screenshots",
+    "CHANGELOG.md",
     "describe.json",
     "README.md",
     "LICENSE"
