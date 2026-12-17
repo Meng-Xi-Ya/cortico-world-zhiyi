@@ -6,7 +6,7 @@ const {JsonlEventStore}=await import(pathToFileURL(core+'event-store.ts'));
 const {nowIso}=await import(pathToFileURL(core+'util.ts'));
 const dataDir=mkdtempSync(join(tmpdir(),'proof-synthetic-')),store=new JsonlEventStore({dataDir,run:'fixture',timezone:'Asia/Shanghai'});
 const cfg={...def.defaults(),ownerSuggest:true,memoryWrite:true,memoryRead:true};const w=def.create({cfg,dataDir,secret:()=>'',persist:p=>Object.assign(cfg,p)});
-const prefix=def.id==='shiyi-public'?'public_memory_':'memory_';
+const prefix=def.id==='zhiyi'?'public_memory_':'memory_';
 async function call(name,a){const r=await w.tools().find(t=>t.name===prefix+name).handler(a,{});if(r.failed)throw Error(r.text);return JSON.parse(r)}
 function push(text,type='desktop-pet.message',patch={}){const consoleMsg=type==='console.message';return store.append({ts:nowIso('Asia/Shanghai'),source:consoleMsg?'console':'desktop-pet',type,origin:consoleMsg?'internal':'external',contextDelivery:'deliver',text:'wrapper',meta:consoleMsg?{body:text}:{text},...patch})}
 const suggest=(evidence,more={})=>call('owner',{action:'suggest',patch:{preferences:evidence},evidence,...more});

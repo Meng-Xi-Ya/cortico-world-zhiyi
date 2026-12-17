@@ -35,6 +35,17 @@ try{
   const button=label=>p.getByRole('button',{name:label,exact:true});
   const plain=text=>p.getByText(text,{exact:true});
   const saved=()=>plain('已自动保存').waitFor();
+  for(const [label,target] of [['稍后设置',''],['前往模型设置','model'],['前往系统设置','settings']]){
+    w.setMeta('upgrade:0.2.0',JSON.stringify({memories:42,edges:8,revisions:50,owner:1}));
+    await tab('quality');const dialog=p.locator('.sy-upgrade');await dialog.waitFor();
+    for(const phrase of ['0.2.0 有哪些变化','为什么要迁移','shiyi-public 改为 zhiyi','未随记忆库一起迁移'])assert((await dialog.innerText()).includes(phrase));
+    assert.deepEqual(await dialog.locator('dd').allTextContents(),['42','8','50','1']);
+    await p.setViewportSize({width:360,height:660});assert(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth));
+    await button(label).click();await dialog.waitFor({state:'detached'});
+    if(target)await p.waitForFunction(t=>decodeURIComponent(location.hash)==='#/provider/world:zhiyi/'+t,target);
+    assert.equal(w.getMeta('upgrade:0.2.0'),undefined);
+  }
+  await p.setViewportSize({width:1180,height:850});
   await tab('library');await check('library');assert.equal(await p.locator('[data-view]').count(),2);await button('列表').click();
   for(const [subject,count] of [['owner',1],['shared',1],['self',4],['',6]]){
     await p.getByLabel('记忆主体',{exact:true}).selectOption(subject);
@@ -108,11 +119,22 @@ try{
       assert.equal(await name('model').inputValue(),'');assert.equal(await name('baseUrl').inputValue(),'');
       await name('baseUrl').fill('https://invalid.example/v1');await name('model').fill('test');
       await name('model').blur();await saved();
-      const keyInput=p.locator('input[type=password]');await keyInput.fill('FAKE-test-key');
-      await button('保存密钥').click();await plain('密钥已绑定当前接口').waitFor();assert.equal(await keyInput.inputValue(),'');
+      const keyInput=p.getByLabel('接口密钥',{exact:true});await keyInput.fill('FAKE-test-key');
+      await button('保存密钥').first().click();await plain('密钥已绑定当前接口').waitFor();assert.equal(await keyInput.inputValue(),'');
       await name('autoIndex').check();await saved();assert.equal(cfg.autoIndex,true);assert.equal(cfg.embeddingEnabled,false);
-      assert.match(await feature('autoIndex').innerText(),/需开启语义检索$/);
+      assert.match(await feature('autoIndex').innerText(),/需开启向量检索$/);
       await name('autoIndex').uncheck();await saved();
+      assert.equal(await name('rerankEnabled').isChecked(),false);
+      await name('rerankUrl').fill('https://rank.invalid/v1/rerank/');await name('rerankModel').fill('test-rank');await name('rerankModel').blur();await saved();
+      const rankKey=p.getByLabel('重排序接口密钥',{exact:true});await rankKey.fill('FAKE-ranker');
+      await button('保存密钥').last().click();await plain('重排序密钥已绑定当前接口').waitFor();assert.equal(await rankKey.inputValue(),'');
+      assert.equal(cfg.rerankUrl,'https://rank.invalid/v1/rerank/');
+      for(const k of ['embeddingEnabled','rerankEnabled']){await name(k).click();await button('确认开启').click();await saved();assert.equal(cfg[k],true)}
+      for(const k of ['model','baseUrl','provider','rerankModel','rerankUrl'])assert(await name(k).isEnabled());
+      await name('rerankModel').fill('next-rank');await name('rerankModel').blur();await saved();
+      assert(!await name('rerankEnabled').isChecked()&&await name('embeddingEnabled').isChecked());
+      await name('model').fill('next-vector');await name('model').blur();await saved();
+      assert(!await name('embeddingEnabled').isChecked());await plain('请重新开启向量检索，并重建或自动补齐向量索引。').waitFor();
     }
   }
   const permissions=['memoryRead','memoryWrite','memoryManage','ownerRead','ownerSuggest'];

@@ -87,7 +87,7 @@ export class Jobs {
   }
   settled(events,outcome) {
     const job=this.mainActive;
-    if(!job || job.mode!=='main' || !events.some(e=>e.source==='shiyi-public' && e.type==='shiyi-public.organize' && e.meta?.jobId===job.id)) return;
+    if(!job || job.mode!=='main' || !events.some(e=>e.source==='zhiyi' && e.type==='zhiyi.organize' && e.meta?.jobId===job.id)) return;
     if(outcome==='discarded') {
       this.mainActive=null;
       this.fail(job,'提醒被丢弃，未推进进度');
@@ -258,7 +258,7 @@ export class Jobs {
         if(job===this.job)return this.fail(job,result?.error?'独立认知请求未完成':'独立认知未提交完成回执');
         return {status:'failed',reason:'认知任务已结束',jobId:job.id};
       }
-      this.host.pushDeferred({type:'shiyi-public.organize',origin:'internal',meta:{jobId:job.id},
+      this.host.pushDeferred({type:'zhiyi.organize',origin:'internal',meta:{jobId:job.id},
         render:()=>{
           if(!this.running||this.job!==job||!this.authorized(job))return null;
           this.mainActive=job;
@@ -341,7 +341,7 @@ export class Jobs {
     this.save({day:dayOf(now),today,creates,updates,reflection,reminisced:reminisced+1});
     const reminder=this.reminder={after:this.host.store.latestCursor(),expires:midnight(now)+DAY};
     try {
-      this.host.pushDeferred({type:'shiyi-public.reminisce',origin:'internal',render:()=>{
+      this.host.pushDeferred({type:'zhiyi.reminisce',origin:'internal',render:()=>{
         if(!this.running||this.reminder!==reminder)return null;
         this.reminder=null;
         const live=this.getConfig(),when=this.now();

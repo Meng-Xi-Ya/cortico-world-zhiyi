@@ -55,6 +55,15 @@
 .sy .sa-page .sa-grow{flex:1 1 210px;min-width:0}.sy .sa-empty{padding:26px 8px;text-align:center;color:var(--sy-sub);font-size:13px}
 .sy .sa-note{border-inline-start:3px solid var(--sy-sub);background:var(--sy-field);padding:9px 12px;margin:0;font-size:13px;border-radius:0 8px 8px 0}
 .sy .sa-field [aria-invalid=true]{border:2px solid var(--sy-accent);border-style:dashed}
+.sy .sa-rerank,.sy .sa-rerank-results{display:grid;gap:6px;min-width:0}
+.sy .sa-rerank-key:empty,.sy .sa-rerank-results:empty{display:none}
+.sy .sa-rerank-results h4{margin:5px 0 0;font-size:13px;font-weight:650}
+.sy .sa-rerank-order{margin:0;padding-inline-start:1.6em;overflow-wrap:anywhere}
+.sy .sa-rerank-order li+li{margin-top:5px}
+.sy .sa-rerank-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:12px}
+.sy .sa-rerank-table caption{text-align:start;color:var(--sy-sub);margin-bottom:4px}
+.sy .sa-rerank-table :is(th,td){padding:4px 5px;text-align:start;overflow-wrap:anywhere;border-bottom:1px solid var(--sy-line)}
+.sy .sa-rerank-table :is(th,td):not(:first-child){width:5em;text-align:center}
 @container sy-panel (max-width:640px){.sy .sa-grid{grid-template-columns:minmax(0,1fr)}.sy .sa-page .sy-card{padding:15px}.sy .sa-head h2{font-size:18px}.sy .sa-stat dd{font-size:15px}.sy .sa-bar{gap:7px}}
 @container sy-panel (max-width:390px){.sy .sa-page .sy-card{padding:12px}.sy .sa-page .sa-bar .sy-btn{padding-inline:10px}.sy .sa-status{padding:9px 11px}}
 @media (prefers-reduced-motion:reduce){.sy *{transition:none!important}}

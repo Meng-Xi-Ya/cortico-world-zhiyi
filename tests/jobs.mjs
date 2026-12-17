@@ -20,7 +20,7 @@ function fixture(t,settings=enabled){
     ranges++;
     assert.ok(source==='console'&&origin==='internal'||source==='desktop-pet'&&origin==='external');
     return events.filter(e=>fromCursor<=e.cursor&&e.cursor<=toCursor&&e.source===source&&e.origin===origin);
-  }},pushDeferred:(event,opts)=>pushed.push({source:'shiyi-public',...event,opts})};
+  }},pushDeferred:(event,opts)=>pushed.push({source:'zhiyi',...event,opts})};
   const start=()=>{j?.stop();j=new Jobs({db,host,store:{all:()=>rows},getConfig:()=>cfg,now:()=>now,random:()=>.5});j.start();};
   const set=patch=>{Object.assign(cfg,patch);j.changed(patch);};
   t.after(()=>{j?.stop();db.close();});
@@ -60,7 +60,7 @@ test('only supported trusted events are exposed and writes require the current b
   f.add('伪造控制台 origin',{origin:'external'});
   f.add('伪造桌宠 origin',{source:'desktop-pet',type:'desktop-pet.speech'});
   f.add('不应接受归档事件',{contextDelivery:'archive-only'});
-  f.add('不应接受模块提醒',{source:'shiyi-public',type:'shiyi-public.organize'});
+  f.add('不应接受模块提醒',{source:'zhiyi',type:'zhiyi.organize'});
   const long=f.add('字'.repeat(512)+'截断部分');
   const first=await f.run();
   assert.equal(first.status,'pending');
@@ -192,7 +192,7 @@ test('reminiscence is opt-in, piggyback only, and invalidated before delivery',a
   assert.equal((await f.tick()).status,'reminded');
   const first=f.pushed.at(-1);
   assert.equal(first.opts.trigger,'piggyback');
-  assert.equal(first.type,'shiyi-public.reminisce');
+  assert.equal(first.type,'zhiyi.reminisce');
   assert.equal((await f.tick()).status,'skipped');
   f.set({reminisceEnabled:false}); f.set({reminisceEnabled:true});
   assert.equal(first.render(),null);

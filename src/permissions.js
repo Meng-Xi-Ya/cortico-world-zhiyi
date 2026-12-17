@@ -3,7 +3,7 @@ const rules = Object.freeze({
   memoryRead:['memoryRead'], memoryWrite:['memoryWrite'], memoryManage:['memoryManage'],
   ownerRead:['ownerRead'], ownerSuggest:['ownerSuggest'], injection:['autoRecall'],
   organize:['scheduleEnabled','memoryRead'], reflection:['scheduleEnabled','memoryRead','reflectionEnabled'],
-  reminisce:['reminisceEnabled','memoryRead'], semantic:['embeddingEnabled'],
+  reminisce:['reminisceEnabled','memoryRead'], semantic:['embeddingEnabled'], rerank:['rerankEnabled'],
   index:['embeddingEnabled','autoIndex'], backup:['backupEnabled'], decay:['decayEnabled'], clean:['autoClean']
 });
 export function allowed(cfg,key){

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { endpoint } from './config.js';
 import { allowed } from './permissions.js';
+import { RerankFault, rerankEndpoint, sameRerankConfig, requestScores, reorder } from './rerank.js';
 import { subjects } from './store.js';
 
 const DAY = 86_400_000;
@@ -241,6 +242,20 @@ function urlFor(c){
 }
 const fault=message=>Object.assign(Error(message),{safe:true});
 const explain=e=>e?.safe===true?e.message:'语义服务异常，请检查配置、网络和返回格式';
+const rankReason=e=>e instanceof RerankFault?e.reason:'request';
+const diagnostic=(status,reason,candidates=0,elapsedMs=0,changes=[])=>({status,reason,elapsedMs,candidates,changes});
+const rankSnapshot=m=>JSON.stringify(m,(key,v)=>['strength','halfLife','permanent','recallCount','lastRecall'].includes(key)?undefined:v);
+
+function rerankPool(hits,limit){
+  const pool=[];
+  for(let at=0;at<hits.length&&pool.length<limit;at++){
+    const {m}=hits[at];
+    if(indexable(m))pool.push({at,id:m.id,text:input(m),snapshot:rankSnapshot(m)});
+  }
+  return pool;
+}
+
+const samePool=(a,b)=>a.length===b.length&&a.every((e,i)=>e.id===b[i].id&&e.snapshot===b[i].snapshot);
 
 export class Recall {
   constructor(db,store,getConfig,getKey){
@@ -290,9 +305,40 @@ export class Recall {
     return latest;
   }
   configChanged(){
-    for(const {config,options,controller} of this.inFlight){
-      try{this.current(config,options)}catch(e){controller.abort(e)}
+    for(const {config,options,controller,rerank} of this.inFlight){
+      try{if(rerank)this.currentRerank(config,options);else this.current(config,options)}catch(e){controller.abort(e)}
     }
+  }
+  takeRequest(cfg){
+    return this.db.prepare(`INSERT INTO recall_quota(day,used) VALUES(?,1)
+      ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<? RETURNING used`).get(beijing(Date.now()),cfg.dailyRequests);
+  }
+  currentRerank(c,{probe=false,requiresRead=false,key}={}){
+    const latest=this.getConfig();
+    if(((!probe||allowed(c,'rerank'))&&!allowed(latest,'rerank')) || (requiresRead&&!allowed(latest,'memoryRead')))
+      throw new RerankFault('permission');
+    if(!sameRerankConfig(c,latest) || key!==(this.getRerankKey?.()??''))throw new RerankFault('configuration');
+    return latest;
+  }
+  async rerankRequest(c,query,documents,top,signal,options){
+    abort(signal);
+    const cfg=this.currentRerank(c,options),url=rerankEndpoint(cfg,options.key);
+    if(this.running>=cfg.concurrency)throw new RerankFault('concurrency');
+    if(!this.takeRequest(cfg))throw new RerankFault('quota');
+    const timeout=AbortSignal.timeout(cfg.rerankTimeoutMs), controller=new AbortController();
+    const combined=AbortSignal.any(signal?[timeout,signal,controller.signal]:[timeout,controller.signal]);
+    const request={config:c,options,controller,rerank:true};
+    this.inFlight.add(request);this.running++;
+    try{
+      const scores=await requestScores(url,options.key,cfg.rerankModel,query,documents,top,combined);
+      abort(combined);this.currentRerank(c,options);
+      return scores;
+    }catch(e){
+      abort(signal);
+      if(controller.signal.aborted)throw controller.signal.reason;
+      if(timeout.aborted)throw new RerankFault('timeout');
+      throw e;
+    }finally{this.inFlight.delete(request);this.running--}
   }
   async embed(c,items,signal,options={}){
     abort(signal);
@@ -302,9 +348,7 @@ export class Recall {
     let url;
     try {url=urlFor(cfg)}catch{throw fault('请检查语义接口地址和模型名')}
     if(!key && c.provider==='openai'&&!['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname))throw fault('该接口需要密钥');
-    const used=this.db.prepare(`INSERT INTO recall_quota(day,used) VALUES(?,1)
-      ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<? RETURNING used`).get(beijing(Date.now()),cfg.dailyRequests);
-    if(!used)throw fault('已达当日语义请求上限');
+    if(!this.takeRequest(cfg))throw fault('已达当日语义请求上限');
     const timeout=AbortSignal.timeout(cfg.timeoutMs), controller=new AbortController();
     const combined=AbortSignal.any(signal?[timeout,signal,controller.signal]:[timeout,controller.signal]);
     const request={config:c,options:settings,controller};
@@ -375,12 +419,23 @@ export class Recall {
   async search(args={}){
     const started=Date.now(), c={...this.getConfig()}, auto=args.auto===true, signal=args.signal;
     abort(signal);
-    if(auto&&!allowed(c,'injection'))return {rows:[],text:'',mode:'local',degraded:false};
+    const rerankEnabled=allowed(c,'rerank');
+    const noInjection=()=>({rows:[],text:'',mode:'local',degraded:false,
+      ...(rerankEnabled?{rerank:diagnostic('skipped','automatic')}:{})});
+    if(auto&&!allowed(c,'injection'))return noInjection();
     if(typeof args.query!=='string'||args.query.length>16000)throw Error('检索内容须为 16000 字符以内的文本');
     if(args.subject!==undefined&&!subjects.includes(args.subject))throw Error('检索主体无效');
     const limit=Math.min(auto?c.recallLimit:50,args.limit??c.recallLimit);
     if(!Number.isInteger(limit)||limit<1)throw Error('召回条数无效');
-    const vector=new Map();let mode='local',notice='';
+    const vector=new Map();let mode='local',notice='',semanticRun;
+    const requiresRead=args.channel==='tool';
+    const rerankSkip=!rerankEnabled?null:auto||args.rerankAutomatic===true?'automatic':args.local?'local':!args.query.trim()?'empty-query':
+      requiresRead&&!allowed(c,'memoryRead')?'permission':null;
+    let rankOptions, rankConfigError;
+    if(rerankEnabled&&!rerankSkip){
+      try{rankOptions={requiresRead,key:this.getRerankKey?.()??''}}
+      catch{rankConfigError=true}
+    }
     if(allowed(c,'semantic') && !args.local && args.query.trim()){
       try{
         const options={inject:auto,key:this.getKey?.()??''};
@@ -400,21 +455,59 @@ export class Recall {
             if(Number.isFinite(cos))vector.set(row.id,{hash:row.hash,cos});
           }
           mode='hybrid';
+          semanticRun={options,gen};
         }else if(s.eligible)throw fault(s.lastError||'向量索引尚未建立');
       }catch(e){abort(signal);mode='fallback';notice=explain(e);this.lastError=notice;vector.clear()}
     }
     abort(signal);
-    const cfg=this.getConfig();
-    if(auto&&!allowed(cfg,'injection'))return {rows:[],text:'',mode:'local',degraded:false};
-    const {hits,rejected}=rank(this.db,this.store,args,vector,Date.now(),cfg);
+    let cfg=this.getConfig();
+    if(auto&&!allowed(cfg,'injection'))return noInjection();
+    const rankedAt=Date.now();
+    let {hits,rejected}=rank(this.db,this.store,args,vector,rankedAt,cfg),rerank;
+    if(rerankEnabled){
+      if(rerankSkip)rerank=diagnostic('skipped',rerankSkip);
+      else if(rankConfigError)rerank=diagnostic('fallback','configuration');
+      else{
+        const pool=rerankPool(hits,c.rerankCandidates), count=pool.length;
+        if(count<2)rerank=diagnostic('skipped','insufficient-candidates',count);
+        else{
+          const begin=Date.now(), top=Math.min(c.rerankLimit,count);
+          let scores, reason;
+          try{scores=await this.rerankRequest(c,clip(args.query.trim(),2000),pool.map(e=>e.text),top,signal,rankOptions)}
+          catch(e){abort(signal);reason=rankReason(e)}
+          cfg=this.getConfig();
+          if(semanticRun){
+            try{
+              this.current(c,semanticRun.options);
+              if(this.generation!==semanticRun.gen)throw fault('向量索引已清除，请重试');
+            }catch(e){vector.clear();mode='fallback';notice=explain(e)}
+          }
+          // Recall may now have different rows, rankings, or privacy flags.
+          // Always pack fresh local hits, even when the remote request failed.
+          ({hits,rejected}=rank(this.db,this.store,args,vector,rankedAt,cfg));
+          if(!reason){
+            try{this.currentRerank(c,rankOptions)}catch(e){reason=rankReason(e)}
+          }
+          const fresh=reason?[]:rerankPool(hits,c.rerankCandidates);
+          if(!reason&&!samePool(pool,fresh))reason='data-changed';
+          if(reason)rerank=diagnostic('fallback',reason,count,Date.now()-begin);
+          else{
+            const reordered=reorder(hits,fresh,scores,top);
+            hits=reordered.hits;
+            rerank=diagnostic('applied','ok',count,Date.now()-begin,reordered.changes);
+          }
+        }
+      }
+    }
     const {rows,text,diagnostics}=pack(hits,auto?Math.min(limit,cfg.recallLimit):limit,cfg);
     abort(signal);
     if(auto&&rows.length)this.store.touch(rows.map(m=>m.id));
     const time=Date.now();
-    const log={time,channel:clip(args.channel??'local',100),auto,candidates:hits.length,returned:rows.length,chars:text.length,
-      elapsedMs:time-started,mode,notice,hits:diagnostics,excluded:rejected};
+    const channel=['panel','tool'].includes(args.channel)?args.channel:'local';
+    const log={time,channel,auto,candidates:hits.length,returned:rows.length,chars:text.length,
+      elapsedMs:time-started,mode,notice,hits:diagnostics,excluded:rejected,...(rerank?{rerank}:{})};
     this.pruneLogs();this.db.prepare('INSERT INTO recall_logs VALUES(?,?)').run(time,JSON.stringify(log));
-    return {rows,text,mode,notice,degraded:mode==='fallback',total:hits.length,truncated:hits.length>rows.length};
+    return {rows,text,mode,notice,degraded:mode==='fallback',total:hits.length,truncated:hits.length>rows.length,...(rerank?{rerank}:{})};
   }
   async run(action,a={}){
     abort(a.signal);
@@ -433,6 +526,15 @@ export class Recall {
           const [v]=await this.embed({...this.getConfig()},['织忆连接测试'],a.signal,{probe:true});
           return {ok:true,dimensions:v.length,elapsedMs:Date.now()-started};
         }catch(e){abort(a.signal);this.lastError=explain(e);throw Error(this.lastError)}
+      }
+      case 'probeRerank':{
+        const started=Date.now();let ok=false;
+        try{
+          await this.rerankRequest({...this.getConfig()},'织忆精排连接测试',['测试记录甲','测试记录乙'],1,a.signal,
+            {probe:true,key:this.getRerankKey?.()??''});
+          ok=true;
+        }catch{abort(a.signal)}
+        return {ok,elapsedMs:Date.now()-started};
       }
       case 'reindex':case 'autoIndex':return this.index(action==='reindex',a.signal);
       default:throw Error('未知召回操作');

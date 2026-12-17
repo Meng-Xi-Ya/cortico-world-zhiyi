@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { mkdirSync, readdirSync, writeFileSync, readFileSync, unlinkSync, lstatSync, realpathSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { randomUUID, createHmac } from 'node:crypto';
-import { defaults, KEY, validate } from './config.js';
+import { defaults, KEY, RERANK_KEY, validate } from './config.js';
+import { prepareDatabase, noticeKey } from './migration.js';
 import { DAY, Store, eligible, transaction } from './store.js';
 import { Quality } from './quality.js';
 import { Recall, eligibleForProactive } from './recall.js';
@@ -12,8 +13,8 @@ import { allowed } from './permissions.js';
 import { tools, declarations, duplicatePairs } from './tools.js';
 
 const panels=[['library','记忆库'],['owner','主人档案'],['quality','记忆质量'],['logs','召回记录'],['jobs','记忆整理'],['model','模型设置'],['settings','系统设置']].map(([id,title])=>({id,title}));
-const prompt={key:'worlds.shiyi-public.envPrompt',title:'织忆 · 环境提示词',role:'envPrompt',description:'主人档案、工具调用和整理规则。',path:fileURLToPath(new URL('./ENV_PROMPT.md',import.meta.url)),vars:[
-  {name:'shiyiPublic.status',description:'记忆库概况及功能状态'}, {name:'shiyiPublic.core',description:'置顶记忆摘要（不含敏感项）',multiline:true}
+const prompt={key:'worlds.zhiyi.envPrompt',title:'织忆 · 环境提示词',role:'envPrompt',description:'主人档案、工具调用和整理规则。',path:fileURLToPath(new URL('./ENV_PROMPT.md',import.meta.url)),vars:[
+  {name:'zhiyi.status',description:'记忆库概况及功能状态'}, {name:'zhiyi.core',description:'置顶记忆摘要（不含敏感项）',multiline:true}
 ]};
 const backupName=/^(auto|manual|before)-\d{13}-[a-f0-9]{8}\.json$/;
 const beforeClose = fn=>Promise.resolve().then(fn).catch(()=>{});
@@ -22,13 +23,24 @@ function configOf(ctx){
   for(const k of Object.keys(schema)) if(k!=='enabled'&&ctx.cfg[k]!==undefined)input[k]=ctx.cfg[k];
   const cfg=validate(schema,input);delete cfg.enabled;return cfg;
 }
-class Shiyi {
-  id='shiyi-public';running=false;
+class Zhiyi {
+  id='zhiyi';running=false;
   constructor(ctx){this.ctx=ctx;this.cfg=configOf(ctx)}
   tools(){return tools(this)}
   webUi(){return {panels,config:[],promptDocs:[prompt],invoke:async(panel,method,args=[])=>{
     if(!panels.some(p=>p.id===panel))throw Error('未知织忆面板');
     if(!this.running)throw Error('织忆尚未启用，请先在 World 扩展中启用');
+    if(method==='upgradeNotice'){
+      const raw=this.getMeta(noticeKey);
+      if(!raw)return null;
+      const {memories,edges,revisions,owner}=JSON.parse(raw);
+      return {key:noticeKey,memories,edges,revisions,owner};
+    }
+    if(method==='ackUpgrade'){
+      if(args[0]?.key!==noticeKey)throw Error('升级提醒已变更');
+      this.db.prepare('DELETE FROM meta WHERE k=?').run(noticeKey);
+      return true;
+    }
     if(panel==='quality')return this.quality.run(method,args[0]??{});
     if(method==='clearData'){
       if(panel!=='settings'||args[0]?.confirm!=='清空织忆数据')throw Error('请在系统设置确认清空');
@@ -48,15 +60,16 @@ class Shiyi {
     const c=this.cfg;
     const status=['memoryRead','memoryWrite','memoryManage','ownerRead','ownerSuggest','injection','organize'].filter(k=>allowed(c,k));
     const pins=allowed(c,'injection')&&c.coreChars?this.store.all().filter(m=>eligible(m)&&m.pinned&&!m.sensitive&&!m.localOnly).sort((a,b)=>b.updatedAt-a.updatedAt):[];
-    return {'shiyiPublic.status':'已授权：'+(status.join('、')||'无'),
-      'shiyiPublic.core':pins.map(m=>'['+m.id+'] '+JSON.stringify(m.summary.slice(0,c.summaryChars))).join('\n').slice(0,c.coreChars)||'无'};
+    return {'zhiyi.status':'已授权：'+(status.join('、')||'无'),
+      'zhiyi.core':pins.map(m=>'['+m.id+'] '+JSON.stringify(m.summary.slice(0,c.summaryChars))).join('\n').slice(0,c.coreChars)||'无'};
   }
   async start(host){
     if(this.running)throw Error('织忆已经启动');
     this.host=host;this.cfg=configOf(this.ctx);this.cancel=new AbortController();
-    const dir=resolve(this.ctx.dataDir,'shiyi-public');
+    const dir=resolve(this.ctx.dataDir,'zhiyi');
     this.backupDir=join(dir,'backups');mkdirSync(this.backupDir,{recursive:true,mode:0o700});
-    const db=this.db=new DatabaseSync(join(dir,'memory.sqlite'));
+    const file=await prepareDatabase(this.ctx.dataDir);
+    const db=this.db=new DatabaseSync(file);
     try{
       if(db.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw Error('织忆数据库校验失败，请从备份恢复');
       const config=()=>this.cfg;
@@ -67,6 +80,7 @@ class Shiyi {
       db.prepare("INSERT OR IGNORE INTO meta VALUES('localScope',?)").run(randomUUID());
       this.quality=new Quality(this.store);
       this.recall=new Recall(db,this.store,config,()=>this.boundKey());
+      this.recall.getRerankKey=()=>this.boundRerankKey();
       this.jobs=new Jobs({db,store:this.store,getConfig:config,host});
       this.running=true;
       await this.jobs.start();
@@ -87,7 +101,7 @@ class Shiyi {
   onHandoffEnded(){
     if(!this.running||!allowed(this.cfg,'injection'))return;
     const cfg=this.cfg,store=this.store,jobs=this.jobs,version=jobs.proactiveVersion;
-    this.host.pushDeferred({type:'shiyi-public.handoff',origin:'external',render:()=>{
+    this.host.pushDeferred({type:'zhiyi.handoff',origin:'external',render:()=>{
       if(!this.running||this.cfg!==cfg||this.store!==store||!allowed(cfg,'injection'))return null;
       const now=Date.now();
       if(jobs.proactiveVersion!==version||jobs.proactiveBlocked(cfg,now))return null;
@@ -117,7 +131,12 @@ class Shiyi {
     const value=this.ctx.secret(KEY);
     return value&&this.getMeta('endpoint')===this.binding(value)?value:'';
   }
-  settings(){return {...structuredClone(this.cfg),keySet:!!this.boundKey()}}
+  rerankBinding(value){return createHmac('sha256',value).update(JSON.stringify(['rerank',this.cfg.rerankUrl])).digest('hex')}
+  boundRerankKey(){
+    const value=this.ctx.secret(RERANK_KEY);
+    return value&&this.getMeta('rerankEndpoint')===this.rerankBinding(value)?value:'';
+  }
+  settings(){return {...structuredClone(this.cfg),keySet:!!this.boundKey(),rerankKeySet:!!this.boundRerankKey()}}
   backups(){return readdirSync(this.backupDir,{withFileTypes:true}).filter(e=>e.isFile()&&backupName.test(e.name)).map(e=>e.name).sort((a,b)=>Number(b.split('-')[1])-Number(a.split('-')[1]))}
   checkedBackup(name){
     if(!backupName.test(name)||!this.backups().includes(name))throw Error('请选择已有备份');
@@ -136,16 +155,34 @@ class Shiyi {
     switch(action){
       case 'readSettings':return this.settings();
       case 'saveSettings':{
-        const next=validate(this.cfg,a),patch={};
-        for(const k of Object.keys(a))if(JSON.stringify(next[k])!==JSON.stringify(this.cfg[k]))patch[k]=next[k];
+        const previous=this.cfg,patch={};
+        // Validate the new destination before applying the enable flags. Clearing an active field is valid.
+        const next=validate({...previous,embeddingEnabled:false,rerankEnabled:false},a);
+        const vectorEndpoint=next.baseUrl!==previous.baseUrl||next.provider!==previous.provider;
+        const rankEndpoint=next.rerankUrl!==previous.rerankUrl;
+        for(const [key,changed] of [['embeddingEnabled',vectorEndpoint||next.model!==previous.model],['rerankEnabled',rankEndpoint||next.rerankModel!==previous.rerankModel]]){
+          if(previous[key]&&changed)next[key]=false;
+          else if(!Object.hasOwn(a,key))next[key]=previous[key];
+        }
+        for(const k of Object.keys(next))if(JSON.stringify(next[k])!==JSON.stringify(previous[k]))patch[k]=next[k];
         if(Object.keys(patch).length){
           this.ctx.persist(patch);this.cfg=next;
-          if(['memoryRead','autoRecall','embeddingEnabled','autoIndex','model','baseUrl','provider'].some(k=>k in patch))this.recall.configChanged();
+          if(vectorEndpoint)this.db.prepare("DELETE FROM meta WHERE k='endpoint'").run();
+          if(rankEndpoint)this.db.prepare("DELETE FROM meta WHERE k='rerankEndpoint'").run();
+          this.recall.configChanged();
           this.jobs.changed(patch);
         }
         return this.settings();
       }
+      case 'storeRerankKey':{
+        if(!this.cfg.rerankUrl)throw Error('请先保存精排接口地址');
+        if(a.url!==undefined&&a.url!==this.cfg.rerankUrl)throw Error('精排地址已变更');
+        if(typeof a.key!=='string'||!/^[-a-zA-Z0-9._~+/=:]{4,2048}$/.test(a.key))throw Error('密钥格式不正确');
+        try{this.ctx.storeSecret(RERANK_KEY,a.key);this.setMeta('rerankEndpoint',this.rerankBinding(a.key));this.recall.configChanged()}catch{throw Error('精排密钥未完成绑定，请重新保存')}
+        return {keySet:!!this.boundRerankKey()};
+      }
       case 'storeKey':{
+        if((a.url!==undefined&&a.url!==this.cfg.baseUrl)||(a.provider!==undefined&&a.provider!==this.cfg.provider))throw Error('向量接口已变更');
         if(!this.cfg.baseUrl)throw Error('请先保存接口地址');
         if(typeof a.key!=='string'||!/^[-a-zA-Z0-9._~+/=:]{4,2048}$/.test(a.key))throw Error('密钥格式不正确');
         try{this.ctx.storeSecret(KEY,a.key);this.setMeta('endpoint',this.binding(a.key));this.recall.configChanged()}catch{throw Error('密钥未完成绑定，请重新保存')}
@@ -164,7 +201,7 @@ class Shiyi {
         ].map(([label,items])=>({label,count:items.length,items:items.slice(0,20).map(({id,title})=>({id,title}))}));
       }
       case 'search':return this.recall.search({...a,auto:false,channel:'panel',signal:this.cancel.signal});
-      case 'probe':case 'reindex':case 'vectorStatus':case 'recallLogs':case 'clearLogs':return this.recall.run(action,{...a,signal:this.cancel.signal});
+      case 'probeRerank':case 'probe':case 'reindex':case 'vectorStatus':case 'recallLogs':case 'clearLogs':return this.recall.run(action,{...a,signal:this.cancel.signal});
       case 'jobStatus':case 'jobLogs':case 'runNow':case 'cancelJob':return this.jobs.run(action,a);
       case 'backup':return this.backup('manual');
       case 'backups':return this.backups();
@@ -183,10 +220,10 @@ class Shiyi {
   }
 }
 export default {
-  id:'shiyi-public',label:'织忆',defaults,create:ctx=>new Shiyi(ctx),
+  id:'zhiyi',label:'织忆',defaults,create:ctx=>new Zhiyi(ctx),
   describe:{tools:declarations,events:[
-    {type:'shiyi-public.organize',description:{zh:'回顾增量经历并整理记忆。',en:'Review new experiences and maintain memories.'}},
-    {type:'shiyi-public.reminisce',description:{zh:'静默回顾一段经历。',en:'Revisit a past experience.'}},
-    {type:'shiyi-public.handoff',trigger:'piggyback',description:{zh:'上下文交接后带回未完成约定。',en:'Carry open commitments across handoff.'}}
+    {type:'zhiyi.organize',description:{zh:'回顾增量经历并整理记忆。',en:'Review new experiences and maintain memories.'}},
+    {type:'zhiyi.reminisce',description:{zh:'静默回顾一段经历。',en:'Revisit a past experience.'}},
+    {type:'zhiyi.handoff',trigger:'piggyback',description:{zh:'上下文交接后带回未完成约定。',en:'Carry open commitments across handoff.'}}
   ]}
 };

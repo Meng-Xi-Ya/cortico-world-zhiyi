@@ -1,3 +1,79 @@
+/* ui/upgrade.css */
+.sy .sy-upgrade {
+  box-sizing: border-box;
+  width: min(530px, 94vw);
+  max-height: 85dvh;
+  overflow: auto;
+  padding: clamp(16px, 4vw, 28px);
+  color: CanvasText;
+  background: Canvas;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 18px;
+  font: inherit;
+  line-height: 1.6;
+  box-shadow: 0 20px 72px #0003;
+}
+.sy-upgrade::backdrop {
+  background: #0007;
+}
+.sy-upgrade h2 {
+  margin: 4px 0;
+  font-size: 21px;
+}
+.sy-upgrade p,
+.sy-upgrade ul {
+  margin: 6px 0 12px;
+}
+.sy-upgrade ul {
+  padding-left: 1.25em;
+}
+.sy-upgrade small,
+.sy-upgrade dt {
+  opacity: .72;
+}
+.sy-upgrade dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 10px;
+  margin: 18px 0;
+  padding: 14px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  border-radius: 12px;
+}
+.sy-upgrade dd {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 600;
+}
+.sy-upgrade footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+}
+.sy-upgrade button {
+  font: inherit;
+  background: Canvas;
+  color: CanvasText;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  padding: 7px 12px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.sy-upgrade button:last-child {
+  background: CanvasText;
+  color: Canvas;
+}
+.sy-upgrade button:disabled {
+  opacity: .6;
+}
+@media (max-width: 480px) {
+  .sy-upgrade footer button {
+    width: 100%;
+  }
+}
+
 /* ui/admin.css */
 .sy {
   --sy-bg:light-dark(#f5f5f5,#131313);
@@ -396,6 +472,50 @@
 .sy .sa-field [aria-invalid=true] {
   border: 2px solid var(--sy-accent);
   border-style: dashed;
+}
+.sy .sa-rerank,
+.sy .sa-rerank-results {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.sy .sa-rerank-key:empty,
+.sy .sa-rerank-results:empty {
+  display: none;
+}
+.sy .sa-rerank-results h4 {
+  margin: 5px 0 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+.sy .sa-rerank-order {
+  margin: 0;
+  padding-inline-start: 1.6em;
+  overflow-wrap: anywhere;
+}
+.sy .sa-rerank-order li + li {
+  margin-top: 5px;
+}
+.sy .sa-rerank-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.sy .sa-rerank-table caption {
+  text-align: start;
+  color: var(--sy-sub);
+  margin-bottom: 4px;
+}
+.sy .sa-rerank-table :is(th, td) {
+  padding: 4px 5px;
+  text-align: start;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--sy-line);
+}
+.sy .sa-rerank-table :is(th, td):not(:first-child) {
+  width: 5em;
+  text-align: center;
 }
 @container sy-panel (max-width:640px) {
   .sy .sa-grid {

@@ -100,7 +100,7 @@ export function mountLibrary(ctx){
   const kind=option('类型',{'':'全部类型',...kinds}),tier=option('等级',{'':'全部等级',...tiers}),
         subject=option('记忆主体',{'':'全部主体',...subjects}),state=option('状态',{'':'未归档',all:'全部状态',...states}),
         sort=option('排序',{recent:'最近更新',time:'发生时间',strength:'记忆强度',recall:'召回次数'});
-  const semantic=btn('相关检索',searchRelated);semantic.title='按当前检索设置查找相关记忆；启用云端语义检索后，查询词可能发给配置的服务';
+  const semantic=btn('相关检索',searchRelated);semantic.title='按当前检索设置查找相关记忆；启用云端向量检索后，查询词可能发给配置的服务';
   const clear=btn('重置筛选',()=>{resetFilters();refreshResults()});
   toolbar.append(block('sl-row sl-search',search,semantic,clear),block('sl-filters',kind,tier,subject,state,sort));
   for(const [key,name] of Object.entries(viewNames)){

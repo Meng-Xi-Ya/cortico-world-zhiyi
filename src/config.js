@@ -1,4 +1,5 @@
-export const KEY = 'SHIYI_PUBLIC_EMBED_API_KEY';
+export const KEY = 'ZHIYI_EMBED_API_KEY';
+export const RERANK_KEY = 'ZHIYI_RERANK_API_KEY';
 export const kinds = ['profile','preference','experience','relationship','emotion','commitment','self'];
 export function defaults() {
   return {
@@ -15,6 +16,7 @@ export function defaults() {
     logDays:30,
     embeddingEnabled:false, provider:'openai', baseUrl:'', model:'', timeoutMs:5000,
     dailyRequests:200, batchSize:16, concurrency:2, autoIndex:false,
+    rerankEnabled:false, rerankUrl:'', rerankModel:'', rerankCandidates:30, rerankLimit:5, rerankTimeoutMs:2000,
     backupEnabled:false, backupKeep:7
   };
 }
@@ -24,7 +26,7 @@ export const bounds = {
   reminisceDaily:[1,24],reminisceCooldownMinutes:[0,10080],reminisceRepeatDays:[0,3650],maxNewHour:[1,1000],maxNewDay:[1,10000],graceDays:[0,3650],cleanDays:[1,36500],
   recallLimit:[1,50],recallChars:[100,16000],summaryChars:[20,2000],coreChars:[0,8000],repeatMinutes:[0,1440],
   logDays:[1,3650],timeoutMs:[100,60000],dailyRequests:[1,100000],batchSize:[1,128],
-  concurrency:[1,8],backupKeep:[1,100]
+  concurrency:[1,8],backupKeep:[1,100],rerankCandidates:[2,100],rerankLimit:[1,50],rerankTimeoutMs:[100,60000]
 };
 const options = {scheduleMode:['fixed','random','clock'], jobMode:['auto','cognition','main','manual'], provider:['openai','ollama']};
 const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -39,6 +41,10 @@ export function endpoint(raw) {
   return url.href.replace(/\/+$/,'');
 }
 
+export function rerankEndpointUrl(raw){
+  try{if(!/^https?:\/\//iu.test(raw)||/[\s?#]/u.test(raw))throw Error();endpoint(raw);return new URL(raw).href}
+  catch{throw Error('请填写完整精排接口地址，非本机须用 HTTPS，不能带凭据、查询参数或片段')}
+}
 export function validate(current, patch) {
   if(!patch || typeof patch!=='object' || Array.isArray(patch)) throw Error('设置格式错误');
   const schema=defaults(), next={...current};
@@ -57,6 +63,9 @@ export function validate(current, patch) {
     next[k]=typeof value==='string'?value.trim():value;
   }
   if(next.baseUrl) next.baseUrl=endpoint(next.baseUrl);
+  if(next.rerankUrl) next.rerankUrl=rerankEndpointUrl(next.rerankUrl);
+  if(/\s/.test(next.rerankModel)||next.rerankModel.length>200)throw Error('精排模型名不能包含空白，最长 200 个字符');
+  if(next.rerankEnabled&&(!next.rerankUrl||!next.rerankModel))throw Error('请先填写精排完整接口地址和模型名');
   if(/\s/.test(next.model) || next.model.length>200) throw Error('模型名不能包含空白，最长 200 个字符');
   if(next.embeddingEnabled && (!next.baseUrl || !next.model)) throw Error('请先填写接口地址和模型名，再开启语义检索');
   const times=next.clockTimes.split(/[,，]/).map(s=>s.trim());

@@ -5,9 +5,9 @@ import {allowed, requirePermission, trustedText} from './permissions.js';
 const ownerLabels={displayName:'姓名',preferredName:'希望被怎样称呼',timezone:'时区',metAt:'相识时间',preferences:'喜好',habits:'习惯',communication:'沟通偏好',boundaries:'边界',importantDates:'重要日期',notes:'备注'};
 
 const text={type:'string'}, bool={type:'boolean'}, strings={type:'array',items:text},
-  number={type:'integer',minimum:0}, type={type:'string',enum:kinds},
-  tier={type:'string',enum:['normal','important','precious']},
-  limit={type:'integer',minimum:1,maximum:50}, jobId={...text,description:'整理任务的编号，整理时必填'},
+  number={type:'integer',minimum:0}, type={type:'string',enum:kinds,description:'依次为资料、偏好、经历、关系、情绪、约定、自我认知；与主体分开。'},
+  tier={type:'string',enum:['normal','important','precious'],description:'普通、重要、珍贵；按长期价值区分。'},
+  limit={type:'integer',minimum:1,maximum:50,description:'结果上限，默认 8。'},offset={...number,description:'分页从 0 开始，续页用上次返回的 next。'},jobId={...text,description:'整理任务编号，仅任务中使用，取自事件。'},
   id={...text,description:'记忆编号'},
   subject={...text,enum:subjects,description:'self = 你的经历，owner = 主人的事实，shared = 你与主人的共同经历'},
   cursor={type:'integer',minimum:1,description:'控制台或桌宠原始用户事件的真实游标。整理时必填；普通对话没有游标可留空，须凭 evidence 在最近 50 条全局事件、最近 10 分钟内唯一核对，不要猜测'},
@@ -15,26 +15,29 @@ const text={type:'string'}, bool={type:'boolean'}, strings={type:'array',items:t
   ownerPatch={type:'object',additionalProperties:false,minProperties:1,description:'待主人审核的档案改动；只填有依据的字段，空字符串表示建议清除',properties:Object.fromEntries(
     ownerFields.map(key=>[key,{...text,maxLength:4000,description:ownerLabels[key]}]))};
 function declare(name,actions,description,props,...tags){
-  return {name,description,tags,parameters:{type:'object',additionalProperties:false,required:['action'],properties:{action:{type:'string',enum:actions.split(' ')},...props}}};
+  return {name,description,tags,parameters:{type:'object',additionalProperties:false,required:['action'],properties:{action:{type:'string',enum:actions.split(' '),description:'本次操作，按工具说明选择一项。'},...props}}};
 }
 export const declarations=[
   declare('public_memory_search','search read recent history related timeline stats',
     '检索织忆。search 用 query；read/history/related 需 id；recent 按最近更新，timeline 按发生时间，stats 查看条数。from/to 为毫秒时间戳。归档和旧说法仅在明确查历史时参考。',
-    {query:text,id,subject:{...subject,description:subject.description+'；检索时不填则不限制主体'},kind:type,tier,tag:text,from:number,to:number,limit,offset:number,includeArchived:bool},'read'),
+    {query:{...text,description:'search 必填，用事件或关键词，不含秘密。'},id,subject:{...subject,description:subject.description+'；不填不限主体'},kind:type,tier,tag:{...text,description:'按单个标签筛选。'},from:{...number,description:'发生时间下界，含，Unix 毫秒。'},to:{...number,description:'发生时间上界，含，Unix 毫秒。'},limit,offset,includeArchived:{...bool,description:'仅明确追溯历史时开启，默认关闭。'}},'read'),
   declare('public_memory_write','create update confirm supersede supplement',
     '先查重，一条一事。create 新增；update 修订；confirm 用独立证据强化；supersede 用新事实替代；supplement 补充。写入 owner/shared、明确要求、确认和整理必须提供可核对的逐字原文 evidence。',
-    {id,subject:{...subject,description:subject.description+'；新建默认 self，不可变更已有主体'},kind:type,tier,title:text,summary:text,content:text,tags:strings,mood:text,evidence,occurredAt:number,expiresAt:number,
-      status:{...text,enum:['candidate','conflict'],description:'推测用 candidate，矛盾未决用 conflict'},sensitive:bool,localOnly:bool,suppressed:bool,
+    {id:{...text,description:'create 不传；其他操作必填目标记忆编号。'},subject:{...subject,description:subject.description+'；新建默认 self，不可变更已有主体'},kind:type,tier,
+      title:{...text,description:'新建或替代时主动概括，建议 4～12 字，最多 16 个字符，不写经过。'},summary:{...text,description:'一句话概括事实或结果，建议 20～50 字。'},content:{...text,description:'create、supersede、supplement 必填，补充只写新增部分。以我的第一人称叙述，区分主人与我。'},
+      tags:{...strings,description:'少量便于检索的主题短词；纪念日可标 anniversary。'},mood:{...text,description:'当时的真实感受，不确定则省略。'},evidence,
+      occurredAt:{...number,description:'事件实际发生时间，Unix 毫秒，不猜日期。'},expiresAt:{...number,description:'仅有明确失效时间时填 Unix 毫秒，长期事实省略。'},
+      status:{...text,enum:['candidate','conflict'],description:'推测用 candidate，矛盾未决用 conflict'},sensitive:{...bool,description:'涉及隐私时标 true，同时限制为本地。'},localOnly:{...bool,description:'不送向量和重排序服务；不等于禁止授权读取。'},suppressed:{...bool,description:'禁止自动召回，仍保留记录。'},
       requested:{...bool,description:'仅在主人明确要求记住时为 true，原文需包含要求；不要用于整理任务'},cursor,jobId},'write'),
   declare('public_memory_manage','archive restore link unlink complete cancel suppress',
     'archive 归档、restore 恢复、complete 完成约定、cancel 取消约定、suppress 禁止自动召回，均传 id。link/unlink 传 from、to 两个记忆编号及 type；新事实替代请改用 public_memory_write。整理任务不能调用。',
-    {id,from:text,to:text,type:{...text,enum:['related','cause','next','conflict','supports']}},'write'),
+    {id,from:{...text,description:'关联起点记忆编号。'},to:{...text,description:'关联终点记忆编号。'},type:{...text,enum:['related','cause','next','conflict','supports'],description:'依次为相关、因果、后续、冲突、支持。'}},'write'),
   declare('public_memory_owner','read suggest',
     'read 读取主人已确认的档案。suggest 用可核实的主人原话 evidence 提交 patch，待主人在面板审核，不直接修改档案；不能在整理任务里提案。',
     {patch:ownerPatch,cursor,evidence},'read','write'),
   declare('public_memory_reflect','pending finish duplicates conflicts fading expired commitments',
     'pending 获取整理任务的待处理经历；按其中说明写入后才可 finish 提交 jobId、summary。duplicates 查相似项，conflicts 查候选冲突，fading 查淡忘，expired 查过期，commitments 查未完成约定。',
-    {jobId,summary:text,offset:number,limit},'read','write')
+    {jobId,summary:{...text,description:'finish 时简述整理结果，无新增也要如实说明。'},offset,limit},'read','write')
 ];
 const object=v=>!!v&&typeof v==='object'&&!Array.isArray(v)&&[null,Object.prototype].includes(Object.getPrototypeOf(v));
 function valid(f,v){
@@ -184,7 +187,7 @@ async function execute(w,name,a,ctx){
         if(!a.query?.trim())throw Error('请填写查询内容');
         const signals=[ctx.signal,startedJob?.token?.signal].filter(Boolean);
         const signal=signals.length===2?AbortSignal.any(signals):signals[0];
-        const result=await recall.search({...a,limit:a.limit??8,channel:'tool',signal});
+          const result=await recall.search({...a,limit:a.limit??8,channel:'tool',rerankAutomatic:!!startedJob,signal});
         signal?.throwIfAborted();
         requirePermission(w.cfg,'memoryRead');
         checkReadScope();

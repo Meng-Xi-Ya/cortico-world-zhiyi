@@ -21,6 +21,13 @@ const stats=(box,items)=>{
   box.replaceChildren(grid);
 };
 const logModes={hybrid:'混合检索',local:'本地检索',fallback:'已回退本地'};
+const rerankModes={applied:'重排序已应用',fallback:'重排序已回退',skipped:'未执行重排序'};
+const rerankReasons={
+  local:'本次仅使用本地检索',automatic:'自动召回不执行重排序','empty-query':'检索词为空',
+  'insufficient-candidates':'符合发送条件的候选不足 2 条',permission:'重排序未开启或授权已变更',
+  configuration:'请检查重排序地址、模型和密钥',concurrency:'请求并发已满',quota:'已用完今日模型请求额度',
+  timeout:'重排序请求超时',request:'重排序接口请求失败',response:'重排序接口响应无效','data-changed':'检索期间数据已变更',
+};
 const jobModes={auto:'自动',cognition:'独立认知',main:'主会话',manual:'手动',reflection:'记忆反思',reminisce:'自主回忆'};
 const jobStates={completed:'已完成',pending:'待处理',failed:'失败',reminded:'已提醒',deferred:'已延后',skipped:'已跳过',cancelled:'已取消'};
 const memoryKinds={profile:'个人资料',preference:'偏好',experience:'经历',relationship:'关系',emotion:'情绪',commitment:'约定',self:'自我认知'};
@@ -42,17 +49,18 @@ function view(ctx,title,subtitle){
     title.append(dom('span','sa-number',String(++serial).padStart(2,'0')),dom('h3','',name));
     section.append(title,body);if(desc)body.append(hint(desc));host.append(section);return body;
   }
-  function action(label,fn,question='',primary=false){
+  function action(label,fn,question='',primary=false,output=null){
+    function report(msg,bad=false){if(!output)return status(msg,bad);output.textContent=msg;output.classList.toggle('sa-error',bad)}
     const run=async details=>{
       if(dead||btn.disabled)return;
-      btn.disabled=true;const original=btn.textContent;btn.textContent='处理中…';
-      try{const msg=await fn(details);if(msg)status(msg)}catch(e){status(textError(e),true)}finally{btn.textContent=original;btn.disabled=false}
+      btn.disabled=true;const original=btn.textContent;btn.textContent='处理中…';if(output)report('测试中…');
+      try{const msg=await fn(details);if(msg)report(msg)}catch(e){report(textError(e),true)}finally{btn.textContent=original;btn.disabled=false}
     };
     const btn=button(label,()=>{
       if(!question){void run();return}
       const toggled=activeConfirmation?.button===btn&&activeConfirmation.node.isConnected;
       activeConfirmation?.close();if(toggled)return;
-      let details;try{details=typeof question==='function'?question():question}catch(e){status(textError(e),true);return}
+      let details;try{details=typeof question==='function'?question():question}catch(e){report(textError(e),true);return}
       if(!details)return;
       if(typeof details==='string')details={message:details};
       const confirm=dom('div','sa-confirm');confirm.setAttribute('role','group');confirm.setAttribute('aria-label',label+'确认');
@@ -129,25 +137,32 @@ async function settings(ctx,page){
       if(!timer)return;
       clearTimeout(timer);timer=undefined;
       const id=revision,value=read();
-      if(!node.validity.valid || (numeric&&!Number.isSafeInteger(value))){error(`请输入 ${node.min}～${node.max} 的整数`);return}
-      const patch=key.startsWith('halfLives.')?{halfLives:{[key.split('.')[1]]:value}}:{[key]:value};
+       if(!node.validity.valid || (numeric&&!Number.isSafeInteger(value))){error(`请输入 ${node.min}～${node.max} 的整数`);return}
+       const patch=key.startsWith('halfLives.')?{halfLives:{[key.split('.')[1]]:value}}:{[key]:value};
+       const scope=value===true&&options.enableScope;
+       const target=scope?scope(saved,dirty):null;
+       function revert(message=''){
+         node.checked=!!valueOf(key);dirty.delete(key);report();error(message);
+       }
+       if(scope&&!target){revert('请先保存接口地址和模型名');return}
        if(value===true && options.confirm){
          void ask(options.confirm).then(ok=>{
            if(id!==revision)return;
-           if(!ok){node.checked=false;dirty.delete(key);report();return}
+           if(!ok){revert();return}
            commit();
          });
        }else commit();
        function commit(){writes=writes.then(async()=>{
-        if(id!==revision)return;
-        if(value!==valueOf(key)){
-          saved=await ctx.call('saveSettings',patch);
-        }
+         if(id!==revision)return;
+          if(scope&&target!==scope(saved,dirty)){revert('接口或模型已变更，请重新确认');return}
+         if(value!==valueOf(key)){
+           saved=await ctx.call('saveSettings',patch);
+         }
         if(id!==revision)return;
         dirty.delete(key);error('');report();
         if(!flag&&document.activeElement!==node)node.value=String(valueOf(key));
         if(!page.dead)for(const cb of after)cb(saved,key);
-      }).catch(e=>{if(id===revision){error('未保存 · '+textError(e));savedNotice.textContent='有未保存的设置';if(flag||options.choices){if(flag)node.checked=!!valueOf(key);else node.value=valueOf(key);dirty.delete(key)}}});
+       }).catch(e=>{if(id===revision){error('未保存 · '+textError(e));savedNotice.textContent='有未保存的设置';if(flag||options.choices){if(flag)node.checked=!!valueOf(key);else node.value=valueOf(key);dirty.delete(key)}}});
        }
     }
     function ask(note){return new Promise(resolve=>{
@@ -192,7 +207,24 @@ function featureState(editor,parent,key,label,requirements){
   parent.append(state);update(editor.saved);editor.after.push(update);
 }
 
-export function mountLogs(ctx){
+function rerankDiagnostics(data){
+  const box=dom('div','sa-rerank');box.dataset.rerankStatus=data.status;
+  const meta=[Number.isInteger(data.candidates)?`${data.candidates} 条候选`:'',Number.isFinite(data.elapsedMs)?`${data.elapsedMs} ms`:''].filter(Boolean);
+  box.append(bar(dom('span','sy-pill',rerankModes[data.status]??'重排序状态未知'),hint(meta.join(' · '))));
+  if(data.status==='fallback')box.append(hint('保留原检索排序，不影响本次结果。'));
+  if(data.reason&&data.reason!=='ok')box.append(hint(rerankReasons[data.reason]??'当前未能执行重排序。'));
+  if(data.status!=='applied')return box;
+  const changes=data.changes??[];
+  if(!changes.length){box.append(hint('本次重排序未改变位次。'));return box}
+  const table=dom('table','sa-rerank-table');table.append(dom('caption','','位次变化（未列出的候选位次不变）'));
+  const head=table.createTHead().insertRow();
+  for(const label of ['记忆编号','重排序前','重排序后']){const cell=dom('th','',label);cell.scope='col';head.append(cell)}
+  const rows=table.createTBody();
+  for(const {id,before,after} of changes){const row=rows.insertRow();row.append(dom('td','',id),dom('td','',before),dom('td','',after))}
+  box.append(table);return box;
+}
+
+ export function mountLogs(ctx){
  return start(ctx,'召回记录','查看命中原因与过滤统计，诊断记录不保存记忆正文。',async page=>{
   const body=page.card('近期召回'),overview=dom('div'),list=dom('div','sa-list');
    const filter=selectOptions([['all','全部方式'],['auto','记忆注入'],['manual','主动查询']], 'all');filter.setAttribute('aria-label','筛选召回方式');
@@ -200,12 +232,13 @@ export function mountLogs(ctx){
   body.append(overview,bar(filter,clear),list);let rows=[];
   const render=()=>{
     list.replaceChildren();const visible=rows.filter(r=>filter.value==='all'||r.auto===(filter.value==='auto'));
-    stats(overview,[['最近记录',visible.length],['返回记忆',visible.reduce((n,r)=>n+r.returned,0)],['回退本地',visible.filter(r=>r.mode==='fallback').length]]);
+     stats(overview,[['最近记录',visible.length],['返回记忆',visible.reduce((n,r)=>n+r.returned,0)],['回退本地',visible.filter(r=>r.mode==='fallback').length],['重排序回退',visible.filter(r=>r.rerank?.status==='fallback').length]]);
     if(!visible.length)list.append(dom('div','sa-empty','暂无匹配的召回记录。'));
     for(const r of visible){
        const d=dom('details','sa-row');d.append(dom('summary','',`${time(r.time)} · ${r.channel||'未知来源'} · ${r.auto?'注入':'查询'} · ${r.returned}/${r.candidates} 条`));
-      d.append(hint(`${logModes[r.mode]??r.mode} · ${r.chars} 字符 · ${r.elapsedMs} ms`));
-      if(r.notice)d.append(dom('p','sa-note',r.notice));
+       d.append(hint(`${r.rerank?'初始排序：':''}${logModes[r.mode]??r.mode} · ${r.chars} 字符 · ${r.elapsedMs} ms`));
+       if(r.notice)d.append(dom('p','sa-note',r.notice));
+       if(r.rerank)d.append(rerankDiagnostics(r.rerank));
       for(const h of r.hits??[])d.append(dom('p','',`${h.id} · 得分 ${Number(h.score).toFixed(3)} · ${h.reasons.join('、')}`));
       const reasons=Object.entries(r.excluded??{}).map(([k,v])=>`${k} ${v}`);if(reasons.length)d.append(hint('排除：'+reasons.join(' · ')));
       list.append(d);
@@ -245,20 +278,14 @@ export function mountJobs(ctx){
 }
 
 export function mountModel(ctx){
- return start(ctx,'模型设置','织忆默认使用本地检索。语义检索可选，关闭或连接失败时仍能使用本地检索。',async page=>{
+ return start(ctx,'模型设置','两项功能可独立开启。外部服务可能记录检索词和符合条件的记忆标题、摘要并产生费用，请勿输入秘密。',async page=>{
   const editor=await settings(ctx,page),{add}=editor;
-  const connection=page.card('语义检索','选择协议，填写服务商提供的接口地址和模型名。非本机地址须用 HTTPS。');
-  notice(connection,'使用外部模型前请确认数据去向',
-    '开启语义检索后，部分检索词会发往下方配置的服务。自动索引或手动重建还会发送符合条件的记忆标题和摘要，不直接发送完整记忆正文。标为敏感或仅本地的记忆不会用于向量索引；请勿在检索词中输入秘密。',
-    '测试连接会发送一段测试文本，即使语义检索尚未开启。非本机服务可能记录输入或产生费用，关闭功能也不能撤回已发送的数据。');
+  const connection=page.card('向量检索');
+   const vectorSwitch=add(connection,'embeddingEnabled','启用向量检索',{description:'更换协议、地址或模型后需重新开启并补齐索引。',enableScope:(c,d)=>c.baseUrl&&c.model&&!['provider','baseUrl','model'].some(k=>d.has(k))?JSON.stringify([c.provider,c.baseUrl,c.model]):'',confirm:'检索词会发送到所配置的模型接口。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。'});
   const fields=grid(connection);
   add(fields,'provider','协议',{choices:[['openai','OpenAI 兼容'],['ollama','Ollama']]});
-  add(fields,'model','嵌入模型',{placeholder:'模型 ID',maxLength:200});
+  add(fields,'model','向量模型',{placeholder:'模型 ID',maxLength:200});
   const endpoint=add(fields,'baseUrl','接口地址',{wide:true,placeholder:'https://… 或 http://localhost:…'});
-  add(connection,'embeddingEnabled','启用语义检索',{confirm:'检索词会发送到所配置的模型接口。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。'});
-  add(connection,'autoIndex','自动补齐向量索引',{description:'与语义检索同时开启时，自动发送符合条件的记忆标题和摘要，以补齐索引。'});
-  featureState(editor,connection,'autoIndex','自动索引',[['embeddingEnabled','语义检索'],['autoIndex','自动补齐向量索引']]);
-  const keyCard=page.card('接口密钥','请先保存协议和接口地址。密钥只绑定当前接口，切换协议或地址后需要重新填写。');
   const key=dom('input','sy-input sa-grow');key.type='password';key.autocomplete='new-password';key.maxLength=2048;key.setAttribute('aria-label','接口密钥');
   const keyInfo=hint('');
   function keyState(set){key.placeholder=set?'已配置 · 留空保持不变':'粘贴 API 密钥';keyInfo.textContent=set?'当前接口已配置密钥，不会回显。':'当前接口未配置密钥。仅未要求密钥的服务可留空。'}
@@ -268,21 +295,124 @@ export function mountModel(ctx){
     const cfg=await editor.settled();if(!cfg.baseUrl||!endpoint.value.trim())throw Error('请先填写接口地址');
     if(!key.value.trim())throw Error('请先输入密钥');
     key.disabled=true;
-    try{const r=await ctx.call('storeKey',{key:key.value.trim()});if(!r?.keySet)throw Error();key.value='';keyState(true);return '密钥已绑定当前接口'}
+    try{const r=await ctx.call('storeKey',{key:key.value.trim(),url:cfg.baseUrl,provider:cfg.provider});if(!r?.keySet)throw Error();key.value='';if(editor.saved.baseUrl!==cfg.baseUrl||editor.saved.provider!==cfg.provider)return '接口已切换，请重新保存密钥';keyState(true);return '密钥已绑定当前接口'}
     catch{throw Error('保存密钥失败，请检查密钥格式或宿主权限')}
     finally{key.disabled=false}
   },'',true);
-  keyCard.append(bar(key,saveKey),keyInfo);
-  const head=page.card('向量索引'),overview=dom('div'),details=hint('');head.append(overview,details);
-  const limits=grid(advanced(head,'高级设置 · 请求预算与性能'));
+  connection.append(bar(key,saveKey),keyInfo);
+  const head=connection,overview=hint(''),details=hint(''),result=dom('output','sa-probe-result');
+  const probe=page.action('测试连接',async()=>{await editor.settled();const r=await ctx.call('probe',{});await page.refresh();if(!r.ok)throw Error('连接测试失败');return `连接正常 · ${r.dimensions} 维 · ${r.elapsedMs} ms`},'将向已保存的接口发送测试文本，可能产生费用。',false,result);
+  const reindex=page.action('重建向量',async()=>{await editor.settled();const r=await ctx.call('reindex',{});await page.refresh();return `${r.ok?'重建完成':'未全部完成'} · 已索引 ${r.indexed} · 待处理 ${r.pending}${r.lastError?' · '+r.lastError:''}`},'将向当前接口发送符合条件的记忆标题和摘要，可能产生费用。');
+  head.append(bar(probe,result));
+  add(connection,'autoIndex','自动补齐向量索引',{description:'与向量检索同时开启时，自动发送符合条件的记忆标题和摘要，以补齐索引。'});
+  featureState(editor,connection,'autoIndex','自动索引',[['embeddingEnabled','向量检索'],['autoIndex','自动补齐向量索引']]);
+  head.append(bar(reindex,overview),details);
+   const limits=grid(advanced(head,'高级设置 · 请求预算与性能','向量与重排序共用每日请求上限和并发；每日额度按北京时间计算。'));
   number(add,limits,'dailyRequests','每日请求上限',1,100000);number(add,limits,'batchSize','每批条数',1,128);
   number(add,limits,'concurrency','并发请求数',1,8);number(add,limits,'timeoutMs','请求超时（毫秒）',100,60000);
-  const probe=page.action('测试连接',async()=>{await editor.settled();const r=await ctx.call('probe',{});await page.refresh();if(!r.ok)throw Error('连接测试失败');return `连接正常 · ${r.dimensions} 维 · ${r.elapsedMs} ms`},'将向已保存的接口发送测试文本，可能产生费用。');
-  const reindex=page.action('重建向量',async()=>{await editor.settled();const r=await ctx.call('reindex',{});await page.refresh();return `${r.ok?'重建完成':'未全部完成'} · 已索引 ${r.indexed} · 待处理 ${r.pending}${r.lastError?' · '+r.lastError:''}`},'将向当前接口发送符合条件的记忆标题和摘要，可能产生费用。');
-  head.append(bar(probe,reindex));
-  page.setRefresh(async()=>{const s=await ctx.call('vectorStatus',{});stats(overview,[['可索引',s.eligible],['已索引',s.indexed],['待处理',s.pending],['向量维度',s.dimensions||'—']]);details.textContent=`${s.enabled?'已启用':'未启用'} · 今日请求 ${s.today} / ${s.dailyRequests}${s.lastError?' · '+s.lastError:''}`});
+   rerankSettings(ctx,page,editor);
+  page.setRefresh(async()=>{const s=await ctx.call('vectorStatus',{});overview.textContent='向量索引 '+s.indexed+' / '+s.eligible+' · 待处理 '+s.pending+' · '+(s.dimensions||'—')+' 维 · 今日请求 '+s.today+' / '+s.dailyRequests;details.textContent=s.lastError||'';details.hidden=!s.lastError});
+  editor.after.push((cfg,k)=>{if(['baseUrl','model','provider','embeddingEnabled'].includes(k)){
+    vectorSwitch.checked=cfg.embeddingEnabled;
+    result.textContent=k!=='embeddingEnabled'&&cfg.model&&cfg.baseUrl&&!cfg.embeddingEnabled?'请重新开启向量检索，并重建或自动补齐向量索引。':'';
+  }});
   editor.after.push(()=>{void page.refresh().catch(e=>page.status(textError(e),true))});
  });
+}
+
+function rerankSettings(ctx,page,editor){
+  const {add}=editor;
+   const body=page.card('重排序');
+  const destination=cfg=>cfg.rerankUrl&&cfg.rerankModel?JSON.stringify([cfg.rerankUrl,cfg.rerankModel]):'';
+  const rankSwitch=add(body,'rerankEnabled','启用重排序',{
+    description:'更换地址或模型后需重新开启，向量检索不受影响。',
+    confirm:'开启后，主动检索词和符合条件的记忆标题、摘要将发往当前已保存的重排序接口。外部服务可能记录输入或产生费用。',
+    enableScope:(cfg,dirty)=>dirty.has('rerankUrl')||dirty.has('rerankModel')?'':destination(cfg),
+  });
+  const fields=grid(body);
+  add(fields,'rerankModel','重排序模型',{placeholder:'模型 ID',maxLength:200,wide:true});
+  const url=add(fields,'rerankUrl','重排序接口完整地址',{placeholder:'填写完整接口地址（含路径）',wide:true});
+   const keyInfo=hint(''),feedback=dom('output','sa-probe-result');
+  let key,keySet=!!editor.saved.rerankKeySet;
+  const showKeyState=()=>{
+    keyInfo.textContent=keySet?'当前重排序接口已配置密钥，不会回显。':'当前重排序接口未配置密钥。非本机接口须配置密钥；无须鉴权的本机接口可留空。';
+    if(key)key.placeholder=keySet?'已配置 · 留空保持不变':'粘贴重排序 API 密钥';
+  };
+    const input=key=dom('input','sy-input sa-grow');input.type='password';input.autocomplete='new-password';input.maxLength=2048;input.spellcheck=false;
+    input.setAttribute('aria-label','重排序接口密钥');
+    const save=page.action('保存密钥',async()=>{
+      const value=input.value.trim();if(!value)throw Error('请先输入重排序密钥');
+      const requested=url.value.trim();
+      input.disabled=true;
+      try{
+        const cfg=await editor.settled();if(page.dead)return;
+        if(!cfg.rerankUrl||requested!==cfg.rerankUrl)throw Error('请先保存重排序接口地址');
+        try{
+          const r=await ctx.call('storeRerankKey',{key:value,url:cfg.rerankUrl});if(!r?.keySet)throw Error();
+        }catch{throw Error('保存重排序密钥失败，请检查密钥格式或宿主权限')}
+        input.value='';
+        if(editor.saved.rerankUrl!==cfg.rerankUrl)return '重排序密钥已保存至原地址，请为当前地址单独配置';
+        keySet=true;showKeyState();return '重排序密钥已绑定当前接口';
+      }finally{input.disabled=false}
+    },'',true);
+   body.append(bar(input,save),keyInfo);input.oninput=()=>feedback.textContent='';
+  showKeyState();
+  editor.after.push((cfg,name)=>{
+    if(['rerankUrl','rerankModel','rerankEnabled'].includes(name)){
+      rankSwitch.checked=cfg.rerankEnabled;
+      feedback.textContent=name!=='rerankEnabled'&&destination(cfg)&&!cfg.rerankEnabled?'请确认配置后重新开启重排序。':'';
+    }
+    if(name==='rerankUrl'){if(key)key.value='';keySet=!!cfg.rerankKeySet;showKeyState()}
+  });
+  const probe=page.action('测试排序',async({scope})=>{
+    const cfg=await editor.settled();if(page.dead)return;
+    if(scope!==destination(cfg))throw Error('重排序接口或模型已变更，请重新确认');
+    let r;try{r=await ctx.call('probeRerank',{})}catch{throw Error('重排序连接测试失败，请检查地址、模型和密钥')}
+    void page.refresh().catch(()=>{});
+    if(!r?.ok)throw Error(`重排序连接测试失败${Number.isFinite(r?.elapsedMs)?' · '+r.elapsedMs+' ms':''}，请检查连接配置和请求额度`);
+    return `重排序连接正常 · ${r.elapsedMs} ms`;
+  },()=>{
+    const scope=destination(editor.saved);if(!scope)throw Error('请先保存重排序接口地址和模型名');
+    return {scope,message:'将向已保存的重排序接口发送合成测试文本，不使用检索词或记忆；可能产生费用。'};
+   },false,feedback);
+   body.append(bar(probe,feedback));
+  const tuning=grid(advanced(body,'高级设置 · 重排序范围与超时','与向量服务共用每日请求和并发额度；可在上方「向量检索」调整。'));
+  number(add,tuning,'rerankCandidates','最多送入重排序（条）',2,100);
+  number(add,tuning,'rerankLimit','最多提到前面（条）',1,50);
+  number(add,tuning,'rerankTimeoutMs','重排序超时（毫秒）',100,60000);
+
+  const compare=advanced(body,'检索对照测试','运行一次主动检索，查看返回结果和重排序前后的位次变化。不需要关闭再开启重排序来做对照。');
+  const query=dom('input','sy-input sa-grow');query.type='search';query.autocomplete='off';query.maxLength=16000;query.placeholder='输入不含秘密的检索词';
+  query.setAttribute('aria-label','重排序对照检索词');
+  const result=dom('div','sa-rerank-results');
+  const signature=cfg=>JSON.stringify([cfg.rerankEnabled,destination(cfg),cfg.embeddingEnabled,cfg.provider,cfg.baseUrl]);
+  const run=page.action('运行对照检索',async({term,scope})=>{
+    const cfg=await editor.settled();if(page.dead)return;
+    if(signature(cfg)!==scope||query.value.trim()!==term)throw Error('检索词或模型设置已更改，请重新确认');
+    result.replaceChildren();
+    let r;try{r=await ctx.call('search',{query:term})}catch{throw Error('对照检索失败，请重试')}
+    if(page.dead)return;
+    if(logModes[r.mode])result.append(hint(`初始排序：${logModes[r.mode]}${r.notice?' · '+r.notice:''}`));
+    if(r.rerank)result.append(rerankDiagnostics(r.rerank));
+    else result.append(hint(cfg.rerankEnabled?'本次检索未返回重排序诊断。':'重排序未开启，本次仅使用初始排序。'));
+    const rows=r.rows??[];
+    result.append(dom('h4','','返回结果（按本次检索排序）'));
+    if(!rows.length)result.append(hint('没有匹配的记忆。'));
+    else{
+      const list=dom('ol','sa-rerank-order');
+      for(const {title,id} of rows){const item=dom('li','',title||'未命名记忆');item.append(hint(id));list.append(item)}
+      result.append(list);
+    }
+    void page.refresh().catch(()=>{});
+    return `对照检索完成 · 返回 ${rows.length} 条`;
+  },()=>{
+    const term=query.value.trim();if(!term){query.focus();throw Error('请先输入检索词')}
+    const cfg=editor.saved;
+    const destinations=[cfg.rerankEnabled?'候选记忆标题和摘要可能连同检索词发往重排序接口。':'',cfg.embeddingEnabled?'检索词可能发往向量检索接口，若启用了自动索引，符合条件的记忆标题和摘要也可能发往该接口。':''].filter(Boolean);
+    return {term,scope:signature(cfg),message:destinations.length?destinations.join('')+'可能产生费用，确认继续？':'当前未开启向量检索或重排序，本次仅在本地检索。'};
+  },true);
+  query.onkeydown=e=>{if(!e.isComposing&&e.key==='Enter'){e.preventDefault();run.click()}};
+  compare.append(bar(query,run),result);
 }
 
 export function mountSettings(ctx){
@@ -298,7 +428,7 @@ export function mountSettings(ctx){
   const writing=grid(advanced(permissionCard,'高级设置 · 记忆写入限额','记录的来源与确认依据会保留。'));
   number(add,writing,'maxNewHour','每小时新增上限',1,1000);number(add,writing,'maxNewDay','每日新增上限',1,10000);
 
-  dataManagement(ctx,page,editor);
+
 
   const schedule=page.card('定时整理','读取记忆与定时整理须同时开启；整理产生写入时还需开启写入记忆。仅在有新内容时处理增量经历。');
   const plan=grid(schedule);
@@ -341,6 +471,7 @@ export function mountSettings(ctx){
   for(const [kind,label] of Object.entries(memoryKinds))number(add,decay,'halfLives.'+kind,label,1,3650);
   const clean=grid(advanced(decayCard,'高级设置 · 永久清理'));
   add(clean,'autoClean','永久清理过期归档',{confirm:'开启后，超过保留天数且不受保护的归档记忆可能被永久删除。请先备份。'});number(add,clean,'cleanDays','归档保留（天）',1,36500);
+  dataManagement(ctx,page,editor);
  });
 }
 
