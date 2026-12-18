@@ -247,7 +247,7 @@ function mountQuality(ctx) {
 }
 
 // ui/upgrade.js
-async function upgradeNotice(root, call, signal, pageId = "world:zhiyi") {
+async function upgradeNotice(root, call, signal) {
   let data;
   try {
     data = await call("upgradeNotice");
@@ -258,40 +258,24 @@ async function upgradeNotice(root, call, signal, pageId = "world:zhiyi") {
   const dialog = document.createElement("dialog");
   dialog.className = "sy-upgrade";
   dialog.setAttribute("aria-label", "织忆升级提醒");
-  dialog.innerHTML = `<small>织忆　/　0.1.x → 0.2.0</small>
-    <h2>升级完成，旧版记忆已迁移</h2>
-    <strong>0.2.0 有哪些变化？</strong>
+  dialog.innerHTML = `<h2>织忆 0.2.1 更新</h2>
+    <p>新增旧版记忆备份，追加导入可补齐关联。优化了主动查找往事的提示词。</p>
     <ul><li>主动检索新增可选的重排序，可对比排序前后的结果。服务不可用时沿用原顺序。</li>
     <li>模型设置分为向量检索和重排序两张卡片。更换模型或接口后，对应功能会自动关闭，等你确认后再开启。</li>
     <li>更新了记忆书写规范，引导 AI 用短标题概括主题，把详细经过写在正文里。</li></ul>
-    <strong>为什么要迁移？</strong>
-    <p>为让内部标识与「织忆」的名称一致，本版将旧标识 shiyi-public 改为 zhiyi。记忆库按标识分目录存放，直接切换会打开一个空库。因此，织忆已在本机把旧库复制到新目录。</p>
-    <p>以下是迁移时的统计。旧库保留不变，之后的新增和修改只写入新版。</p>
-    <dl></dl>
-    <strong>请重新授权并配置模型</strong>
-    <p>权限、模型配置和接口密钥绑定旧标识，未随记忆库一起迁移。</p>
-    <ul><li>系统设置：按需开启读写、管理、定时整理、自主回忆和记忆注入。</li>
-    <li>模型设置：重新配置向量检索和密钥，也可选用新增的重排序。</li></ul>
     <p role="alert" hidden></p><footer></footer>`;
-  for (const [title, value] of [["长期记忆", data.memories], ["记忆关联", data.edges], ["历史修订", data.revisions], ["主人档案", data.owner]]) {
-    const cell = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
-    dt.textContent = title;
-    dd.textContent = String(value);
-    cell.append(dt, dd);
-    dialog.querySelector("dl").append(cell);
-  }
   const footer = dialog.querySelector("footer"), error = dialog.querySelector("[role=alert]");
   let busy = false;
-  async function dismiss(target) {
+  async function dismiss() {
     if (busy) return;
     busy = true;
     error.hidden = true;
-    for (const b of footer.children) b.disabled = true;
+    for (const b2 of footer.children) b2.disabled = true;
     try {
       if (!await call("ackUpgrade", { key: data.key })) throw Error();
     } catch {
       busy = false;
-      for (const b of footer.children) b.disabled = false;
+      for (const b2 of footer.children) b2.disabled = false;
       error.hidden = false;
       error.textContent = "未能保存确认状态，请重试。";
       return;
@@ -299,18 +283,15 @@ async function upgradeNotice(root, call, signal, pageId = "world:zhiyi") {
     if (signal.aborted) return;
     dialog.close();
     dialog.remove();
-    if (target) location.hash = "#/provider/" + encodeURIComponent(pageId) + "/" + target;
   }
-  for (const [label2, target] of [["稍后设置", ""], ["前往模型设置", "model"], ["前往系统设置", "settings"]]) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = label2;
-    b.onclick = () => dismiss(target);
-    footer.append(b);
-  }
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = "我已知晓";
+  b.onclick = dismiss;
+  footer.append(b);
   dialog.oncancel = (e) => {
     e.preventDefault();
-    void dismiss("");
+    void dismiss();
   };
   signal.addEventListener("abort", () => dialog.remove(), { once: true });
   root.append(dialog);
@@ -3064,6 +3045,7 @@ function rerankSettings(ctx, page, editor) {
 function mountSettings(ctx) {
   return start(ctx, "系统设置", "织忆 · 修改后自动保存。默认仅在本地手动管理，模型访问和自动功能须按需开启。", async (page) => {
     const editor = await settings(ctx, page), { add } = editor;
+    if (editor.saved.migrationWarning) page.card("升级设置提示", editor.saved.migrationWarning);
     const permissionCard = page.card("模型权限", "各权限独立，关闭不影响你在面板手动查看和编辑。开启相关功能后，提供给主模型或整理模型的内容受其服务商的数据政策约束。");
     const permissions = grid(permissionCard);
     add(permissions, "memoryRead", "读取记忆", { description: "允许模型查询和读取已存记忆，不等于开启记忆注入。" });
@@ -3105,10 +3087,10 @@ function mountSettings(ctx) {
     const revisitLimits = grid(advanced(reminisce, "高级设置 · 回忆冷却与去重", "填 0 表示不限制相应间隔。"));
     number(add, revisitLimits, "reminisceCooldownMinutes", "两次回忆最短间隔（分钟）", 0, 10080);
     number(add, revisitLimits, "reminisceRepeatDays", "同一条记忆去重（天）", 0, 3650);
-    const recallCard = page.card("记忆注入", "开启后可将相关记忆带入主模型的对话上下文；与模型主动读取分开授权。默认最多 8 条。");
+    const recallCard = page.card("记忆注入", "环境提示词重建时加入置顶摘要，交接后最多提醒 3 条未完成约定。关闭不会撤回已进入上下文的内容。不按每轮对话自动搜索；模型主动查找往事需另开「读取记忆」。");
     const recall = grid(recallCard);
     add(recall, "autoRecall", "启用记忆注入");
-    number(add, recall, "recallLimit", "最多注入（条）", 1, 50);
+    number(add, recall, "recallLimit", "召回条数上限（交接最多 3 条）", 1, 50);
     const recallLimits = grid(advanced(recallCard, "高级设置 · 注入预算和诊断记录"));
     number(add, recallLimits, "recallChars", "总字符预算", 100, 16e3);
     number(add, recallLimits, "summaryChars", "单条摘要上限", 20, 2e3);
@@ -3128,8 +3110,9 @@ function mountSettings(ctx) {
 }
 function dataManagement(ctx, page, editor) {
   const section = page.card("数据管理", "管理织忆的数据。导出和本机备份都是明文 JSON，内含记忆、关联、修订、主人档案和档案建议；不含密钥、设置或质量撤销流水。请妥善保管。");
+  const edgeReport = (r) => `关联：新增 ${r.addedEdges} 条，重复 ${r.duplicateEdges} 条，冲突跳过 ${r.skippedEdges} 条。`;
   const transfer = dom("div", "sa-data-group");
-  transfer.append(dom("h4", "", "导出与导入"), hint2("织忆 JSON 可用于追加导入。已有记忆会跳过，主人档案仅填充空白字段。"));
+  transfer.append(dom("h4", "", "导出与导入"), hint2("追加导入不覆盖已有记忆。同 ID 的正文、类型和归属一致时可补充关联。主人档案仅填充空白字段。"));
   const backups = dom("div", "sa-data-group");
   backups.append(dom("h4", "", "本机备份与恢复"), hint2("恢复会用所选本机备份替换当前数据，操作前会自动备份。"));
   const cleanup = dom("div", "sa-data-group sa-data-danger");
@@ -3155,7 +3138,7 @@ function dataManagement(ctx, page, editor) {
     selector.replaceChildren(new Option(rows.length ? "请选择备份" : "暂无备份", ""));
     for (const name2 of rows) {
       const [kind, ts] = name2.split("-");
-      selector.add(new Option(`${time2(Number(ts))} · ${{ manual: "手动", before: "操作前", auto: "自动" }[kind] ?? kind} · ${name2.slice(-13, -5)}`, name2));
+      selector.add(new Option(`${time2(Number(ts))} · ${{ legacy: "旧版记忆", manual: "手动", before: "操作前", auto: "自动" }[kind] ?? kind} · ${name2.slice(-13, -5)}`, name2));
     }
     selector.value = rows.includes(selected) ? selected : "";
   };
@@ -3217,13 +3200,13 @@ function dataManagement(ctx, page, editor) {
       }
       const report = await ctx.call("import", { data, preview: true });
       if (current !== revision || page.dead) return;
-      preview.append(hint2(`预计新增 ${report.added} 条记忆，跳过 ${report.skipped} 条；导入 ${report.ownerFields} 个主人档案字段、${report.ownerSuggestions} 条档案建议。`), bar(page.action("导入数据", () => change(async () => {
+      preview.append(hint2(`预计新增 ${report.added} 条记忆，跳过 ${report.skipped} 条；导入 ${report.ownerFields} 个主人档案字段、${report.ownerSuggestions} 条档案建议。`), hint2(edgeReport(report)), bar(page.action("导入数据", () => change(async () => {
         if (current !== revision) throw Error("文件已改变，请重新选择");
         file.disabled = true;
         try {
           const r = await ctx.call("import", { data, preview: false });
           resetImport();
-          return refreshed(`已新增 ${r.added} 条记忆，跳过 ${r.skipped} 条；已导入 ${r.ownerFields} 个主人档案字段、${r.ownerSuggestions} 条档案建议`);
+          return refreshed(`已新增 ${r.added} 条记忆，跳过 ${r.skipped} 条；已导入 ${r.ownerFields} 个主人档案字段、${r.ownerSuggestions} 条档案建议。${edgeReport(r)}`);
         } finally {
           file.disabled = false;
         }

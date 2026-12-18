@@ -418,6 +418,7 @@ function rerankSettings(ctx,page,editor){
 export function mountSettings(ctx){
  return start(ctx,'系统设置','织忆 · 修改后自动保存。默认仅在本地手动管理，模型访问和自动功能须按需开启。',async page=>{
   const editor=await settings(ctx,page),{add}=editor;
+  if(editor.saved.migrationWarning)page.card('升级设置提示',editor.saved.migrationWarning);
   const permissionCard=page.card('模型权限','各权限独立，关闭不影响你在面板手动查看和编辑。开启相关功能后，提供给主模型或整理模型的内容受其服务商的数据政策约束。');
   const permissions=grid(permissionCard);
   add(permissions,'memoryRead','读取记忆',{description:'允许模型查询和读取已存记忆，不等于开启记忆注入。'});
@@ -458,9 +459,9 @@ export function mountSettings(ctx){
   number(add,revisitLimits,'reminisceCooldownMinutes','两次回忆最短间隔（分钟）',0,10080);
   number(add,revisitLimits,'reminisceRepeatDays','同一条记忆去重（天）',0,3650);
 
-  const recallCard=page.card('记忆注入','开启后可将相关记忆带入主模型的对话上下文；与模型主动读取分开授权。默认最多 8 条。');
+  const recallCard=page.card('记忆注入','环境提示词重建时加入置顶摘要，交接后最多提醒 3 条未完成约定。关闭不会撤回已进入上下文的内容。不按每轮对话自动搜索；模型主动查找往事需另开「读取记忆」。');
   const recall=grid(recallCard);
-  add(recall,'autoRecall','启用记忆注入');number(add,recall,'recallLimit','最多注入（条）',1,50);
+  add(recall,'autoRecall','启用记忆注入');number(add,recall,'recallLimit','召回条数上限（交接最多 3 条）',1,50);
   const recallLimits=grid(advanced(recallCard,'高级设置 · 注入预算和诊断记录'));
   number(add,recallLimits,'recallChars','总字符预算',100,16000);number(add,recallLimits,'summaryChars','单条摘要上限',20,2000);
   number(add,recallLimits,'coreChars','置顶记忆预算',0,8000);number(add,recallLimits,'repeatMinutes','重复抑制（分钟）',0,1440);number(add,recallLimits,'logDays','诊断记录保留（天）',1,3650);
@@ -477,7 +478,8 @@ export function mountSettings(ctx){
 
 function dataManagement(ctx,page,editor){
   const section=page.card('数据管理','管理织忆的数据。导出和本机备份都是明文 JSON，内含记忆、关联、修订、主人档案和档案建议；不含密钥、设置或质量撤销流水。请妥善保管。');
-  const transfer=dom('div','sa-data-group');transfer.append(dom('h4','','导出与导入'),hint('织忆 JSON 可用于追加导入。已有记忆会跳过，主人档案仅填充空白字段。'));
+  const edgeReport=r=>`关联：新增 ${r.addedEdges} 条，重复 ${r.duplicateEdges} 条，冲突跳过 ${r.skippedEdges} 条。`;
+  const transfer=dom('div','sa-data-group');transfer.append(dom('h4','','导出与导入'),hint('追加导入不覆盖已有记忆。同 ID 的正文、类型和归属一致时可补充关联。主人档案仅填充空白字段。'));
   const backups=dom('div','sa-data-group');backups.append(dom('h4','','本机备份与恢复'),hint('恢复会用所选本机备份替换当前数据，操作前会自动备份。'));
   const cleanup=dom('div','sa-data-group sa-data-danger');cleanup.append(dom('h4','','清空数据'),hint('清空当前记忆库、主人档案、索引和日志。会先创建本机备份，保留已有备份、宿主历史、设置、API 密钥，以及浏览器中的头像和视图偏好。'));
   section.append(transfer,backups,cleanup);
@@ -494,7 +496,7 @@ function dataManagement(ctx,page,editor){
     const rows=await ctx.call('backups',{});if(page.dead)return;
     const selected=selector.value;
     selector.replaceChildren(new Option(rows.length?'请选择备份':'暂无备份',''));
-    for(const name of rows){const [kind,ts]=name.split('-');selector.add(new Option(`${time(Number(ts))} · ${{manual:'手动',before:'操作前',auto:'自动'}[kind]??kind} · ${name.slice(-13,-5)}`,name))}
+    for(const name of rows){const [kind,ts]=name.split('-');selector.add(new Option(`${time(Number(ts))} · ${{legacy:'旧版记忆',manual:'手动',before:'操作前',auto:'自动'}[kind]??kind} · ${name.slice(-13,-5)}`,name))}
     selector.value=rows.includes(selected)?selected:'';
   };
   async function refreshed(message,select=''){
@@ -528,9 +530,9 @@ function dataManagement(ctx,page,editor){
       if(f.size>20*1024*1024)throw Error('导入文件超过 20 MB');
       let data;try{data=JSON.parse(await f.text())}catch{throw Error('文件不是有效的 JSON')}
       const report=await ctx.call('import',{data,preview:true});if(current!==revision||page.dead)return;
-       preview.append(hint(`预计新增 ${report.added} 条记忆，跳过 ${report.skipped} 条；导入 ${report.ownerFields} 个主人档案字段、${report.ownerSuggestions} 条档案建议。`),bar(page.action('导入数据',()=>change(async()=>{
+       preview.append(hint(`预计新增 ${report.added} 条记忆，跳过 ${report.skipped} 条；导入 ${report.ownerFields} 个主人档案字段、${report.ownerSuggestions} 条档案建议。`),hint(edgeReport(report)),bar(page.action('导入数据',()=>change(async()=>{
         if(current!==revision)throw Error('文件已改变，请重新选择');file.disabled=true;
-        try{const r=await ctx.call('import',{data,preview:false});resetImport();return refreshed(`已新增 ${r.added} 条记忆，跳过 ${r.skipped} 条；已导入 ${r.ownerFields} 个主人档案字段、${r.ownerSuggestions} 条档案建议`)}finally{file.disabled=false}
+        try{const r=await ctx.call('import',{data,preview:false});resetImport();return refreshed(`已新增 ${r.added} 条记忆，跳过 ${r.skipped} 条；已导入 ${r.ownerFields} 个主人档案字段、${r.ownerSuggestions} 条档案建议。${edgeReport(r)}`)}finally{file.disabled=false}
        }),'导入会追加数据，且只填充空白的主人档案字段。操作前自动备份。',true)));
     }catch(e){if(current===revision)preview.replaceChildren(dom('p','sa-error',textError(e)))}
   };

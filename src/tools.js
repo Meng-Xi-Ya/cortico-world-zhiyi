@@ -153,9 +153,10 @@ function writeMemory(w,a,act){
   if(ev){data.source+=' · '+eventKey;data.provider=ev.source}
   if(a.sensitive)data.localOnly=true;
   if(a.status)data.confidence=.35;
-  // Merely sending requested=true cannot bypass quotas. One exemption per verified request.
-  const exempt=explicit&&!db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(eventKey);
   const now=Date.now(),midnight=Math.floor((now+8*3600000)/DAY)*DAY-8*3600000;
+  // Historical cursors remain valid evidence, but only a fresh request can
+  // bypass the new-memory quota, even after maintenance prunes the write log.
+  const exempt=explicit&&recentEvidenceEvent(ev,now)&&!db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(eventKey);
   if(!a.jobId&&!exempt&&['create','supersede'].includes(act)){
     const count=t=>db.prepare('SELECT count(*) n FROM writes WHERE ts>=? AND exempt=0').get(t).n;
     if(count(now-3600000)>=cfg.maxNewHour||count(midnight)>=cfg.maxNewDay)throw Error('已达自主记录额度，请稍后再记录');

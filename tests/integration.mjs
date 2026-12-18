@@ -67,7 +67,7 @@ try{
  await w.stop();w=def.create(ctx);ui=w.webUi();await w.start(host);assert.equal((await call('read',{id:m.id})).status,'archived');
  assert.equal((await call('readSettings')).maxNewHour,1);assert.equal((await call('jobStatus')).nextAt,null);
  await call('saveSettings',{scheduleEnabled:true});
- const source={cursor:1,type:'console.message',source:'console',origin:'internal',text:'记住这句话，今天阳光明媚。'};
+ const source={cursor:1,ts:new Date().toISOString(),type:'console.message',source:'console',origin:'internal',text:'记住这句话，今天阳光明媚。'};
  Object.assign(channel,{latestCursor:()=>1,range:()=>[source],get:()=>source});
  const saved=await tool('public_memory_write',{action:'create',content:'今天阳光明媚',requested:true,cursor:1,evidence:source.text});assert.equal((await call('read',saved)).tier,'important');
  await assert.rejects(tool('public_memory_write',{action:'create',content:'相同请求不能再次豁免',requested:true,cursor:1,evidence:source.text}),/额度/);

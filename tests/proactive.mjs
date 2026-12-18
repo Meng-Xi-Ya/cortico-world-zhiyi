@@ -61,21 +61,21 @@ test('anniversaries use explicit tags and exact Beijing month/day; commitments s
 function fixture(t,settings={}){
   const db=new DatabaseSync(':memory:'), cfg={...defaults(),...options,...settings};
   const events=[], pushed=[], rows=[makeRow('MTEST')];
-  let now=NOW,j,paused=false;
+  let now=NOW,j,paused=false,queueFails=false;
   const host={store:{latestCursor:()=>events.length,get:n=>events[n-1],range:()=>[]},isPaused:()=>paused,
-    pushDeferred:(spec,opts)=>{assert.equal(opts.trigger,'piggyback');pushed.push(spec);}};
+    pushDeferred:(spec,opts)=>{assert.equal(opts.trigger,'piggyback');if(queueFails)throw Error('queue unavailable');pushed.push(spec);}};
   function restart(){j?.stop();j=new Jobs({db,store:{all:()=>rows},getConfig:()=>cfg,host,now:()=>now,random:()=>0});j.start();}
   restart();
   t.after(()=>{j.stop();db.close();});
   return {cfg,rows,pushed,restart,enable(patch){Object.assign(cfg,patch);j.changed(patch);},
-    get j(){return j;},pause(v){paused=v;},advance(ms){now+=ms;},get now(){return now;},
+    get j(){return j;},pause(v){paused=v;},failQueue(v){queueFails=v;},advance(ms){now+=ms;},get now(){return now;},
     add(text,extra={}){events.push({cursor:events.length+1,ts:new Date(now).toISOString(),text,
       source:'console',type:'console.message',origin:'internal',...extra});},
     check:()=>j.check(false),render:()=>pushed.at(-1).render()};
 }
 
 test('scheduler remains off by default, uses fresh trusted messages and never copies raw text',async t=>{
-  const f=fixture(t,{reminisceContext:true,reminisceDaily:12});
+  const f=fixture(t,{reminisceContext:true,reminisceDaily:1});
   assert.equal(f.j.run('jobStatus').nextAt,null);
   f.enable({memoryRead:true});
   assert.equal((await f.check()).status,'skipped');
@@ -96,6 +96,7 @@ test('scheduler remains off by default, uses fresh trusted messages and never co
   f.add('不可信外壳',{source:'desktop-pet',type:'desktop-pet.speech',origin:'external',meta:{text:'海边灯塔'}});
   assert.match(f.render(),/MTEST.*当前话题.*不主动分享/);
   assert.equal(f.render(),null,'render is consumed once');
+  assert.equal(f.j.run('jobStatus').reminisced,1);
   const logs=JSON.stringify(f.j.run('jobLogs'));
   assert.doesNotMatch(logs,/灯塔|外壳|MTEST|仅保留在数据库/);
 });
@@ -137,6 +138,39 @@ test('cooldown and per-memory repeat survive restart, daily quota resets at Beij
   assert.equal((await f.check()).status,'reminded');f.add('城市植物园');
   f.j.resetProactive();assert.equal(f.render(),null);assert.equal(f.j.run('jobStatus').reminisced,0);
   f.enable({reminisceRepeatDays:2});assert(!f.j.wasProactive('SECOND'));
+});
+
+test('enqueue failure, expiry and newly repeated candidates do not spend render quota',async t=>{
+  const f=fixture(t,{memoryRead:true,reminisceEnabled:true,reminisceContext:true,reminisceCooldownMinutes:0,reminisceDaily:1});
+  const count=()=>f.j.run('jobStatus').reminisced;
+  f.failQueue(true);
+  assert.equal((await f.check()).status,'failed');assert.equal(count(),0);
+  f.failQueue(false);
+  assert.equal((await f.check()).status,'reminded');
+  const yesterday=f.pushed.at(-1);
+  f.advance(DAY-30*MIN);
+  f.add('海边灯塔');assert.equal(yesterday.render(),null);assert.equal(count(),0);
+  assert.equal((await f.check()).status,'reminded');
+  f.add('海边灯塔');assert.equal(yesterday.render(),null);
+  f.rows[0].expiresAt=f.now;
+  assert.equal(f.render(),null);assert.equal(count(),0);assert(!f.j.wasProactive('MTEST'));
+  delete f.rows[0].expiresAt;
+  assert.equal((await f.check()).status,'reminded');
+  f.add('海边灯塔');f.j.noteProactive('MTEST');
+  assert.equal(f.render(),null);assert.equal(count(),0);
+  f.rows.push(makeRow('SECOND',{title:'城市植物园',summary:'城市植物园看兰花'}));
+  assert.equal((await f.check()).status,'reminded');
+  f.add('城市植物园');assert.match(f.render(),/SECOND/);assert.equal(count(),1);
+  assert.equal(f.render(),null);assert.equal(count(),1);
+});
+
+test('render respects the current daily cap even if lowered after scheduling',async t=>{
+  const f=fixture(t,{memoryRead:true,reminisceEnabled:true,reminisceContext:true,reminisceCooldownMinutes:0,
+    reminisceRepeatDays:0,reminisceDaily:2});
+  assert.equal((await f.check()).status,'reminded');f.add('海边灯塔');assert.match(f.render(),/MTEST/);
+  assert.equal((await f.check()).status,'reminded');f.add('海边灯塔');
+  f.cfg.reminisceDaily=1;
+  assert.equal(f.render(),null);assert.equal(f.j.run('jobStatus').reminisced,1);
 });
 
 test('automatic Recall also blocks local-only and completed, manual search is unchanged',async t=>{

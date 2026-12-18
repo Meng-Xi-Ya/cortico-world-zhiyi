@@ -35,14 +35,14 @@ try{
   const button=label=>p.getByRole('button',{name:label,exact:true});
   const plain=text=>p.getByText(text,{exact:true});
   const saved=()=>plain('已自动保存').waitFor();
-  for(const [label,target] of [['稍后设置',''],['前往模型设置','model'],['前往系统设置','settings']]){
+  {
     w.setMeta('upgrade:0.2.0',JSON.stringify({memories:42,edges:8,revisions:50,owner:1}));
     await tab('quality');const dialog=p.locator('.sy-upgrade');await dialog.waitFor();
-    for(const phrase of ['0.2.0 有哪些变化','为什么要迁移','shiyi-public 改为 zhiyi','未随记忆库一起迁移'])assert((await dialog.innerText()).includes(phrase));
-    assert.deepEqual(await dialog.locator('dd').allTextContents(),['42','8','50','1']);
+    for(const text of ['织忆 0.2.1 更新','重排序','模型设置','记忆书写规范'])assert((await dialog.innerText()).includes(text));
+    assert.deepEqual(await dialog.locator('button').allTextContents(),['我已知晓']);
+    assert(!/迁移|重新授权/.test(await dialog.innerText()));
     await p.setViewportSize({width:360,height:660});assert(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth));
-    await button(label).click();await dialog.waitFor({state:'detached'});
-    if(target)await p.waitForFunction(t=>decodeURIComponent(location.hash)==='#/provider/world:zhiyi/'+t,target);
+    await button('我已知晓').click();await dialog.waitFor({state:'detached'});
     assert.equal(w.getMeta('upgrade:0.2.0'),undefined);
   }
   await p.setViewportSize({width:1180,height:850});
@@ -158,6 +158,7 @@ try{
   const data=await w.invoke('export',{});data.owner.preferredName='建议填写的称呼';
   await p.getByLabel('选择织忆文件').setInputFiles({name:'fixture.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(data))});
   await plain('预计新增 0 条记忆，跳过 7 条；导入 1 个主人档案字段、0 条档案建议。').waitFor();
+  await p.getByText(/^关联：新增 \d+ 条，重复 \d+ 条，冲突跳过 \d+ 条。$/).waitFor();
   assert.equal((await w.invoke('ownerRead',{})).preferredName,'');
   await p.emulateMedia({colorScheme:'dark'});for(const id of ['library','owner','settings']){await tab(id);await check(id+' dark')}
   assert.deepEqual(errors,[]);console.log('PASS seven panels; graph/list and fullscreen titlebar clearance; subject filters/default; owner edit and review; 360/1180 light/dark; key, permissions, autosave and import preview');

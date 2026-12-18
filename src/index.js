@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, writeFileSync, readFileSync, unlinkSync, lstatS
 import { join, resolve, dirname } from 'node:path';
 import { randomUUID, createHmac } from 'node:crypto';
 import { defaults, KEY, RERANK_KEY, validate } from './config.js';
-import { prepareDatabase, noticeKey } from './migration.js';
+import { prepareDatabase, legacySettings, noticeKey, pendingKey, warningKey } from './migration.js';
 import { DAY, Store, eligible, transaction } from './store.js';
 import { Quality } from './quality.js';
 import { Recall, eligibleForProactive } from './recall.js';
@@ -16,8 +16,9 @@ const panels=[['library','记忆库'],['owner','主人档案'],['quality','记�
 const prompt={key:'worlds.zhiyi.envPrompt',title:'织忆 · 环境提示词',role:'envPrompt',description:'主人档案、工具调用和整理规则。',path:fileURLToPath(new URL('./ENV_PROMPT.md',import.meta.url)),vars:[
   {name:'zhiyi.status',description:'记忆库概况及功能状态'}, {name:'zhiyi.core',description:'置顶记忆摘要（不含敏感项）',multiline:true}
 ]};
-const backupName=/^(auto|manual|before)-\d{13}-[a-f0-9]{8}\.json$/;
+const backupName=/^(auto|manual|before|legacy)-\d{13}-[a-f0-9]{8}\.json$/;
 const beforeClose = fn=>Promise.resolve().then(fn).catch(()=>{});
+const migrationRetry='旧版权限和设置尚未继承，下次启动织忆时会重试。请在系统设置中核对权限。';
 function configOf(ctx){
   const schema=defaults(), input={};
   for(const k of Object.keys(schema)) if(k!=='enabled'&&ctx.cfg[k]!==undefined)input[k]=ctx.cfg[k];
@@ -78,6 +79,19 @@ class Zhiyi {
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS writes(ts INTEGER,evidence TEXT,exempt INTEGER);`);
       db.prepare("INSERT OR IGNORE INTO meta VALUES('localScope',?)").run(randomUUID());
+      if(this.getMeta(pendingKey)==='1'){
+        if(!this.backups().some(n=>n.startsWith('legacy-')))this.backup('legacy');
+        try{
+          const {patch,next,skipped}=legacySettings(this.ctx,this.cfg);
+          if(Object.keys(patch).length)await this.ctx.persist(patch);
+          transaction(db,()=>{
+            if(skipped.length)this.setMeta(warningKey,`部分旧版设置无效或因依赖的限制无效而未继承：${skipped.join('、')}。请核对当前设置。`);
+            else db.prepare('DELETE FROM meta WHERE k=?').run(warningKey);
+            db.prepare('DELETE FROM meta WHERE k=?').run(pendingKey);
+          });
+          this.cfg=next;
+        }catch{this.host.log?.warn?.(`织忆：${migrationRetry}`)}
+      }
       this.quality=new Quality(this.store);
       this.recall=new Recall(db,this.store,config,()=>this.boundKey());
       this.recall.getRerankKey=()=>this.boundRerankKey();
@@ -136,7 +150,10 @@ class Zhiyi {
     const value=this.ctx.secret(RERANK_KEY);
     return value&&this.getMeta('rerankEndpoint')===this.rerankBinding(value)?value:'';
   }
-  settings(){return {...structuredClone(this.cfg),keySet:!!this.boundKey(),rerankKeySet:!!this.boundRerankKey()}}
+  settings(){
+    const migrationWarning=this.getMeta(pendingKey)==='1'?migrationRetry:this.getMeta(warningKey)??'';
+    return {...structuredClone(this.cfg),keySet:!!this.boundKey(),rerankKeySet:!!this.boundRerankKey(),migrationWarning};
+  }
   backups(){return readdirSync(this.backupDir,{withFileTypes:true}).filter(e=>e.isFile()&&backupName.test(e.name)).map(e=>e.name).sort((a,b)=>Number(b.split('-')[1])-Number(a.split('-')[1]))}
   checkedBackup(name){
     if(!backupName.test(name)||!this.backups().includes(name))throw Error('请选择已有备份');

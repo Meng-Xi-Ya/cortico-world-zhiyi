@@ -136,8 +136,8 @@ export class Jobs {
     },Math.max(1000,Math.min(2147483647,this.state.nextAt-this.now())));
     this.timer.unref?.();
   }
-  usage() {
-    return this.state.day===dayOf(this.now()) ? this.state : {today:0,creates:0,updates:0,reminisced:0,reflection:false};
+  usage(now=this.now()) {
+    return this.state.day===dayOf(now) ? this.state : {today:0,creates:0,updates:0,reminisced:0,reflection:false};
   }
   details(job) {
     if(!job)return null;
@@ -304,10 +304,11 @@ export class Jobs {
     const repeat=cfg.reminisceRepeatDays??30;
     return new Set(repeat>0?this.db.prepare('SELECT id FROM job_reminiscence WHERE at>?').all(now-repeat*DAY).map(r=>r.id):[]);
   }
-  noteProactive(id,now=this.now()) {
+  noteProactive(id,now=this.now(),{countDaily=false}={}) {
     this.db.prepare('DELETE FROM job_reminiscence WHERE at<=?').run(now-REPEAT_HISTORY);
     this.db.prepare('INSERT OR REPLACE INTO job_reminiscence VALUES(?,?)').run(id,now);
-    this.save({lastReminiscenceAt:now});
+    const {today,creates,updates,reflection,reminisced}=this.usage(now);
+    this.save({lastReminiscenceAt:now,...(countDaily?{day:dayOf(now),today,creates,updates,reflection,reminisced:reminisced+1}:{})});
   }
   resetProactive() {
     this.reminder=null;
@@ -327,9 +328,9 @@ export class Jobs {
     return raw.length<=512 ? raw : '';
   }
   reminisce(reason='没有新内容') {
-    const cfg=this.getConfig(),usage=this.usage(),now=this.now();
+    const cfg=this.getConfig(),now=this.now();
     if(this.reminder?.expires<=now)this.reminder=null;
-    if(this.proactiveBlocked(cfg,now)||!allowed(cfg,'reminisce')||usage.reminisced>=cfg.reminisceDaily||this.reminder)return this.log('skipped',reason);
+    if(this.proactiveBlocked(cfg,now)||!allowed(cfg,'reminisce')||this.usage(now).reminisced>=cfg.reminisceDaily||this.reminder)return this.log('skipped',reason);
     const enhanced=hasProactiveModes(cfg);
     const repeated=this.repeatedProactive(now,cfg);
     const options={now,cfg,random:this.random,repeated:id=>repeated.has(id)};
@@ -337,15 +338,13 @@ export class Jobs {
     const picked=enhanced?null:pickProactive(rows,options);
     const ready=enhanced ? rows.some(m=>!repeated.has(m.id)&&hasProactiveCandidate(m,now,cfg)) : !!picked;
     if(!ready)return this.log('skipped','暂无可回忆内容');
-    const {today,creates,updates,reflection,reminisced}=usage;
-    this.save({day:dayOf(now),today,creates,updates,reflection,reminisced:reminisced+1});
     const reminder=this.reminder={after:this.host.store.latestCursor(),expires:midnight(now)+DAY};
     try {
       this.host.pushDeferred({type:'zhiyi.reminisce',origin:'internal',render:()=>{
         if(!this.running||this.reminder!==reminder)return null;
         this.reminder=null;
         const live=this.getConfig(),when=this.now();
-        if(reminder.expires<=when||this.proactiveBlocked(live,when)||!allowed(live,'reminisce')||this.usage().reminisced>live.reminisceDaily)return null;
+        if(reminder.expires<=when||this.proactiveBlocked(live,when)||!allowed(live,'reminisce')||this.usage(when).reminisced>=live.reminisceDaily)return null;
         const query=this.recentProactiveText(reminder.after,when);
         if(query==='' || (enhanced&&query===null) || enhanced!==hasProactiveModes(live))return null;
         const excluded=this.repeatedProactive(when,live);
@@ -353,8 +352,10 @@ export class Jobs {
           query:query??'',now:when,cfg:live,random:this.random,repeated:id=>excluded.has(id)
         });
         if(!pickedNow)return null;
-        this.noteProactive(pickedNow.id,when);
-        return `可静默回顾记忆 ${pickedNow.id}（${proactiveLabels[pickedNow.kind]}）；仅在与当前对话确有帮助时用 public_memory_search 的 read 查看。不主动分享，不把回忆内容作为新的写入依据。`;
+        const reminderText=`可静默回顾记忆 ${pickedNow.id}（${proactiveLabels[pickedNow.kind]}）；仅在与当前对话确有帮助时用 public_memory_search 的 read 查看。不主动分享，不把回忆内容作为新的写入依据。`;
+        // A queued, revoked, stale, or otherwise empty reminder uses no quota.
+        this.noteProactive(pickedNow.id,when,{countDaily:true});
+        return reminderText;
       }},{trigger:'piggyback'});
     } catch {
       this.reminder=null;

@@ -58,6 +58,10 @@ function checkEdge(e,ids){
   if(!ids.has(e.from)||!ids.has(e.to)||e.from===e.to)throw Error('无效的关联端点');
   return {from:e.from,to:e.to,type:pick(e.type,edgeTypes)};
 }
+const edgeKey=e=>`${e.from}:${e.to}:${e.type}`;
+function findDuplicate(db,m,norm=canonical(m.content)){
+  return readRows(db,'SELECT data FROM memories WHERE canonical=? AND id<>?',norm,m.id).find(x=>x.kind===m.kind&&x.subject===m.subject);
+}
 export class Store {
   constructor(db,getConfig){
     this.db=db;this.getConfig=getConfig;
@@ -159,6 +163,8 @@ export class Store {
       const restored={...old,updatedAt:now};
       for(const field of ['title','content','summary','mood','tags','subject','kind','tier','occurredAt','expiresAt','evidence','confidence'])restored[field]=prior[field];
       for(const flag of ['sensitive','localOnly','suppressed'])restored[flag] ||= prior[flag];
+      const dup=findDuplicate(db,restored);
+      if(dup)throw Error('记忆重复：'+dup.id);
       return this.save(restored,old);
     }
     if(action==='purge'){db.prepare('DELETE FROM memories WHERE id=?').run(old.id);return {deleted:old.id}}
@@ -176,7 +182,7 @@ export class Store {
         if(admin&&a.status==='active'&&['candidate','conflict'].includes(m.status))m.status='active';
         const norm=canonical(str(m.content,16000));if(!norm)throw Error('请填写记忆正文');
         pick(m.subject,subjects);
-        const dup=readRows(db,'SELECT data FROM memories WHERE canonical=? AND id<>?',norm,m.id).find(x=>x.kind===m.kind&&x.subject===m.subject);
+        const dup=findDuplicate(db,m,norm);
         if(dup){if(action==='create')return {...this.view(dup),duplicate:true};throw Error('记忆重复：'+dup.id)}
         break;
       }
@@ -206,20 +212,33 @@ export class Store {
     const rows=data.rows.map(clean),versions=data.versions.map(clean),mids=new Set(rows.map(m=>m.id));
     if(mids.size!==rows.length||new Set(suggestions.map(s=>s.id)).size!==suggestions.length||versions.some(v=>!mids.has(v.id)))throw Error('备份包含重复或无效引用');
     const edges=data.edges.map(e=>checkEdge(e,mids));
-    const existing=new Set(replace?[]:this.all().map(m=>m.id));
+    const existing=new Map((replace?[]:readRows(this.db,'SELECT data FROM memories')).map(m=>[m.id,m]));
     const current=replace?emptyOwner():this.owner();
     const knownSuggestions=new Set(replace?[]:this.ownerSuggestions().map(s=>s.id));
     const insertSuggestions=suggestions.filter(s=>!knownSuggestions.has(s.id));
     const merged=Object.fromEntries(ownerFields.map(k=>[k,current[k]||owner[k]]));
     const insert=rows.filter(m=>!existing.has(m.id));
+    // Reuse a local endpoint only if it still represents the same memory.
+    const conflicting=new Set(rows.filter(m=>{
+      const local=existing.get(m.id);
+      return local&&(local.content!==m.content||local.kind!==m.kind||local.subject!==m.subject);
+    }).map(m=>m.id));
+    const seenEdges=new Set((replace?[]:this.edges()).map(edgeKey)),insertEdges=[];
+    let duplicateEdges=0,skippedEdges=0;
+    for(const e of edges){
+      if(conflicting.has(e.from)||conflicting.has(e.to)){skippedEdges++;continue}
+      const key=edgeKey(e);
+      if(seenEdges.has(key)){duplicateEdges++;continue}
+      seenEdges.add(key);insertEdges.push(e);
+    }
     if(!preview){
       if(replace)this.db.exec('DELETE FROM memories;DELETE FROM owner_suggestions');
       this.setOwner(merged);
       for(const s of insertSuggestions)this.db.prepare('INSERT INTO owner_suggestions VALUES(?,?)').run(s.id,JSON.stringify(s));
       for(const m of insert)this.save(m);
       for(const v of versions)if(!existing.has(v.id))this.db.prepare('INSERT INTO revisions VALUES(?,?)').run(v.id,JSON.stringify(v));
-      for(const e of edges)if(!existing.has(e.from)&&!existing.has(e.to))this.db.prepare('INSERT OR IGNORE INTO edges VALUES(?,?,?)').run(e.from,e.to,e.type);
+      for(const e of insertEdges)this.db.prepare('INSERT INTO edges VALUES(?,?,?)').run(e.from,e.to,e.type);
     }
-    return {added:insert.length,skipped:rows.length-insert.length,ownerFields:ownerFields.filter(k=>merged[k]!==current[k]).length,ownerSuggestions:insertSuggestions.length,preview:!!preview};
+    return {added:insert.length,skipped:rows.length-insert.length,addedEdges:insertEdges.length,duplicateEdges,skippedEdges,ownerFields:ownerFields.filter(k=>merged[k]!==current[k]).length,ownerSuggestions:insertSuggestions.length,preview:!!preview};
   }
 }
