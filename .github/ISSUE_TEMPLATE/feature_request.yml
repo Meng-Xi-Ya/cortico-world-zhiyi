@@ -1,0 +1,11 @@
+name: 功能建议
+description: 使用虚构示例说明需求，请勿提交真实聊天。
+body:
+  - type: textarea
+    attributes:
+      label: 使用场景和希望达到的效果
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 涉及的数据与权限偏好

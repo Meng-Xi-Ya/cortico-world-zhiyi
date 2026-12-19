@@ -33,7 +33,12 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "check": "node scripts/check.mjs",
+    "privacy": "node scripts/privacy-check.mjs",
+    "test": "node --test tests/store.mjs tests/jobs.mjs tests/graph.mjs tests/quality.mjs tests/rerank.mjs tests/motion.mjs tests/proactive.mjs tests/recall.mjs tests/upgrade.mjs",
+    "pack:check": "node scripts/verify-package.mjs",
+    "verify": "npm run check && npm run privacy && npm test && npm run pack:check"
   },
   "author": "meng_xi_ya",
   "license": "MIT",

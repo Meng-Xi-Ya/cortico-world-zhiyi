@@ -1,0 +1,13 @@
+name: 缺陷反馈
+description: 用合成数据说明如何复现问题，请勿粘贴私人记忆或密钥。
+body:
+  - type: input
+    attributes:
+      label: 织忆版本、宿主版本和操作系统
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 复现步骤、预期结果与实际结果
+    validations:
+      required: true
