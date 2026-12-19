@@ -3,6 +3,9 @@ import {DatabaseSync} from 'node:sqlite';
 import {defaults} from '../src/config.js';
 import {DAY,Store} from '../src/store.js';
 import {analyzeQuality,Quality} from '../src/quality.js';
+import { duplicatePage } from '../src/similarity.js';
+import { Recall } from '../src/recall.js';
+import definition from '../src/index.js';
 
 const db=new DatabaseSync(':memory:'),cfg=defaults(),s=new Store(db,()=>cfg);
 let q=new Quality(s);
@@ -39,6 +42,16 @@ assert(has('conflicts',negative.id,explicit.id));
 assert(has('conflicts',hours.id,varied.id));
 assert(has('conflicts',exact.id,importedId));
 assert(has('attribution',keep.id,mismatch.id));
+const fullReport = await call('qualityScan', { full: true });
+assert.deepEqual(fullReport, report);
+assert.throws(() => call('qualityScan', { full: 'false' }), /扫描范围/);
+assert.throws(() => call('qualityScan', { offset: -1 }), /页码/);
+const matching = await duplicatePage(s, rows, { limit: 50 });
+assert.equal(matching.total, report.totals.duplicates);
+for (const item of matching.items) {
+  const pair = report.duplicates.find(d => d.rows.every(m => [item.from, item.to].includes(m.id)));
+  assert.equal(item.similarity, `${pair.score}%`);
+}
 assert(report.attribution.some(x=>x.expected==='shared'&&x.rows[0].id===silent.id));
 assert(report.sources.some(x=>x.rows[0].id===silent.id&&x.reason.includes('来源')&&x.reason.includes('摘录')));
 assert(report.conflicts.filter(x=>x.rows.length===2&&x.rows.some(m=>m.id===negative.id)&&x.rows.some(m=>m.id===explicit.id)).length===1);
@@ -136,6 +149,149 @@ const large=analyzeQuality(synthetic,[]);
 assert.equal(large.scanned,522);assert.equal(large.nearScanned,500);
 assert.equal(large.sources.length,50);assert.equal(large.totals.sources,522);
 assert(large.duplicates.some(x=>x.rows.some(m=>m.id==='late1')&&x.rows.some(m=>m.id==='late2')));
+assert.equal(large.complete, false);
+assert.equal(large.truncated, true);
+
+// Most recent first. The 22 similar entries yield 231 pairs before a separate pair at 501/502.
+function boundaryRows(template) {
+  const base = '周末一起沿着河边散步看夕阳，路过桥头的花店时闻到桂花香。';
+  return Array.from({ length: 502 }, (_, i) => {
+    const suffix = String.fromCharCode(0x6000 + i);
+    let content = suffix.repeat(8);
+    if (i < 22) content = `星空下的露营地架起望远镜观察银河和远处的山峰${suffix}`;
+    if (i === 500) content = base;
+    if (i === 501) content = base.replace('花店', '花铺');
+    return { ...template, id: `M${i.toString(16).padStart(16, '0')}`, title: `测试记录${i + 1}`,
+      subject: 'self', status: 'active', kind: 'experience', content, source: '合成', evidence: '测试' };
+  });
+}
+const boundary = boundaryRows(rows[0]);
+const mockStore = { db, all: () => boundary, edges: () => [] };
+const world = definition.create({ cfg: defaults() });
+Object.assign(world, { running: true, store: mockStore, jobs: {}, cancel: new AbortController(),
+  cfg: { ...defaults(), memoryRead: true }, quality: new Quality(mockStore) });
+const scan = args => world.webUi().invoke('quality', 'qualityScan', [args]);
+const quick = await scan({});
+assert.equal(quick.totals.duplicates, 231);
+assert.equal(quick.nearScanned, 500);
+assert.equal(quick.complete, false);
+assert.equal(quick.next, 50);
+const queue = (await world.invoke('reviewQueue', {})).at(-1);
+assert.equal(queue.count, 232);
+assert.equal(queue.items.length, 20);
+assert.equal(queue.scanned, 502);
+assert(queue.complete && queue.truncated);
+const reflect = world.tools().find(t => t.name === 'public_memory_reflect');
+const toolPage = offset => reflect.handler({ action: 'duplicates', offset, limit: 50 });
+const found = new Set();
+let offset = 0;
+do {
+  const panel = await scan({ full: true, offset });
+  const tool = JSON.parse(await toolPage(offset));
+  assert.equal(panel.totals.duplicates, 232);
+  assert.equal(tool.total, 232);
+  assert.equal(tool.nearScanned, 502);
+  assert(panel.complete && panel.truncated && tool.complete && tool.truncated);
+  assert.equal(tool.next, panel.next);
+  assert.equal(tool.items.length, panel.duplicates.length);
+  for (const [i, pair] of tool.items.entries()) {
+    const ids = [pair.from, pair.to].sort();
+    assert.deepEqual(panel.duplicates[i].rows.map(m => m.id).sort(), ids);
+    assert.deepEqual(pair, { from: pair.from, to: pair.to, similarity: `${panel.duplicates[i].score}%` });
+    found.add(ids.join('/'));
+  }
+  if (tool.next === null) assert.equal(tool.items.at(-1).similarity, '92%');
+  else assert.equal(tool.next, offset + 50);
+  offset = tool.next;
+} while (offset !== null);
+assert.equal(found.size, 232);
+assert(found.has(`${boundary[500].id}/${boundary[501].id}`));
+const pending = toolPage(0);
+world.cfg.memoryRead = false;
+assert.equal((await pending).failed, true);
+assert.equal((await toolPage(0)).failed, true);
+
+// Keep the clear isolated from the merge and undo fixtures.
+const scratch = new DatabaseSync(':memory:');
+try {
+  const temp = new Store(scratch, defaults);
+  const checker = new Quality(temp);
+  for (const m of boundary.slice(0, 64)) temp.save(m);
+  const inFlight = checker.run('qualityScan', { full: true });
+  scratch.exec('DELETE FROM memories');
+  await assert.rejects(inFlight, /数据已变更/);
+  const afterClear = await checker.run('qualityScan', { full: true });
+  assert.equal(afterClear.scanned, 0);
+  assert.equal(afterClear.totals.duplicates, 0);
+
+  const cfg = { ...defaults(), memoryRead: true };
+  const isolated = definition.create({ cfg });
+  Object.assign(isolated, { running: true, store: temp, cfg, quality: checker,
+    jobs: {}, cancel: new AbortController(), recall: new Recall(scratch, temp, () => cfg) });
+  const reflectTool = isolated.tools().find(t => t.name === 'public_memory_reflect');
+  const pageOf = (args = {}) => reflectTool.handler({ action: 'duplicates', limit: 50, ...args });
+  const panelOf = (args = {}) => isolated.webUi().invoke('quality', 'qualityScan', [{ full: true, ...args }]);
+  const stale = async (args) => {
+    const error = await pageOf(args);
+    assert.equal(error.failed, true);
+    assert.match(error.text, /数据已变更/);
+  };
+  for (const m of boundary.slice(0, 11)) temp.save(m);
+  const first = JSON.parse(await pageOf());
+  const panelFirst = await panelOf();
+  assert.equal(first.total, 55);
+  assert.equal(first.next, 50);
+  assert.match(first.snapshot, /^[0-9a-f]{64}$/);
+  const next = { offset: first.next, snapshot: first.snapshot };
+  const panelNext = { offset: panelFirst.next, snapshot: panelFirst.snapshot };
+  const same = JSON.parse(await pageOf(next));
+  assert.equal(same.items.length, 5);
+  assert.equal(same.next, null);
+  temp.save(boundary[11]);
+  await assert.rejects(panelOf(panelNext), /数据已变更/);
+  await stale(next);
+  await stale({ offset: 50 });
+  assert.equal((await panelOf()).totals.duplicates, 66);
+  temp.run('purge', { id: boundary[11].id }, true);
+  assert.equal(JSON.parse(await pageOf()).total, 55);
+  temp.run('archive', { id: boundary[0].id }, true);
+  await isolated.invoke('reviewQueue', {});
+  await stale({ offset: 50 });
+  await stale(next);
+  assert.equal(JSON.parse(await pageOf()).total, 45);
+  await stale(next);
+  const beforeEdge = await panelOf();
+  temp.run('link', { from: boundary[1].id, to: boundary[2].id, type: 'conflict' }, true);
+  await assert.rejects(panelOf({ snapshot: beforeEdge.snapshot }), /数据已变更/);
+  for (const m of boundary.slice(11, 80)) temp.save(m);
+  const scans = Promise.all([panelOf(), pageOf(), isolated.invoke('reviewQueue', {})]);
+  await isolated.recall.search({ query: '散步', local: true });
+  assert.equal(scratch.prepare('SELECT count(*) AS n FROM recall_logs').get().n, 1);
+  const [panelResult, toolResult, queueResult] = await scans;
+  assert(panelResult.complete && JSON.parse(toolResult).complete && queueResult.at(-1).complete);
+  for (const count of [2, 16, 32, 33]) {
+    scratch.exec('DELETE FROM memories');
+    for (const m of boundary.slice(0, count)) temp.save(m);
+    const full = panelOf(), fast = panelOf({ full: false, cooperative: true }), tool = pageOf();
+    scratch.exec('DELETE FROM memories');
+    await Promise.all([assert.rejects(full, /数据已变更/), assert.rejects(fast, /数据已变更/)]);
+    assert.match((await tool).text, /数据已变更/);
+  }
+  console.log('PASS snapshot paging, legacy offsets, concurrent search logs and clear at 2/16/32/33 rows');
+} finally {
+  scratch.close();
+}
+
+const compare = (left, right, patch = {}, edges = []) => analyzeQuality([
+  { ...boundary[0], content: left }, { ...boundary[1], content: right, ...patch },
+], edges, { full: true });
+assert.equal(compare('ＡＢＣ，咖啡', 'abc 咖啡').duplicates[0].score, 100);
+assert.equal(compare(late, late, { kind: 'profile' }).totals.duplicates, 0);
+assert.equal(compare(late, late, {}, [{ from: boundary[0].id, to: boundary[1].id, type: 'conflict' }]).totals.duplicates, 0);
+const prefix = '春天在窗前播种'.repeat(42);
+assert.equal(compare(prefix + '松林远山'.repeat(110), prefix + '潮水海湾'.repeat(110)).totals.duplicates, 0);
+assert.equal(compare(prefix, prefix.repeat(3)).totals.duplicates, 0);
+console.log('PASS 502 rows, 232 distinct pairs, queue + tool + panel paging, conflicts, long texts, revocation');
 assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
 admin('replace',{data:book});
 assert.equal(call('qualityHistory',{}).items.length,0,'database replacement cascades merge-history cleanup');
@@ -143,8 +299,8 @@ db.close();
 console.log('PASS local duplicate/conflict/attribution/source scans, read-only preview, stale guards, transactional merge, protection, recovery, and replacement cleanup');
 
 // Optional direct browser test: exercise the source mount with the existing styles, no bundling or deployment.
-if(process.env.SHIYI_QUALITY_BROWSER){
-  const {readFileSync}=await import('node:fs');
+if (process.env.SHIYI_QUALITY_BROWSER || process.argv.includes('--browser')) {
+  const { loadSourcePage } = await import('./source-page.mjs');
   const {chromium}=await import('playwright-core');
   const browser=await chromium.launch({channel:'msedge',headless:true});
   const local=new DatabaseSync(':memory:'),store=new Store(local,defaults),quality=new Quality(store);
@@ -154,13 +310,15 @@ if(process.env.SHIYI_QUALITY_BROWSER){
     const page=await browser.newPage({offline:true,viewport:{width:360,height:780}}),errors=[];
     page.setDefaultTimeout(4500);page.on('pageerror',e=>errors.push(e.message));
     await page.exposeFunction('rpc',(action,args)=>quality.run(action,args));
-    const css=readFileSync(new URL('../ui/admin.css',import.meta.url),'utf8'),js=readFileSync(new URL('../ui/quality.js',import.meta.url),'utf8');
-    await page.setContent(`<meta charset="utf-8"><style>:root{color-scheme:light dark}body{margin:12px}${css}</style><main class="sy"></main>`);
-    await page.evaluate(async source=>{
-      const {mountQuality}=await import('data:text/javascript;charset=utf-8,'+encodeURIComponent(source));
+    const unexpected = [];
+    await loadSourcePage(page, ['quality.js', 'admin.css'],
+      `<meta charset="utf-8"><link rel=icon href="data:,"><link rel=stylesheet href=/admin.css>
+       <style>:root{color-scheme:light dark}body{margin:12px}</style><main class="sy"></main>`, unexpected);
+    await page.evaluate(async () => {
+      const { mountQuality } = await import('/quality.js');
       window.qualityTestController=new AbortController();
       mountQuality({root:document.querySelector('main'),signal:window.qualityTestController.signal,call:window.rpc});
-    },js);
+    });
     const button=name=>page.getByRole('button',{name,exact:true});
     const fitting=async()=>assert((await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth))<=1);
     await page.locator('summary').filter({hasText:'本地星图'}).click();
@@ -181,8 +339,32 @@ if(process.env.SHIYI_QUALITY_BROWSER){
     await button('撤销归并').click();await button('确认撤销归并').click();
     await page.getByText('归并已撤销，原条目已退出替代状态。',{exact:true}).waitFor();
     assert.equal(store.raw(original.id).status,'active');
+    const realRows = store.all.bind(store);
+    const fixture = boundaryRows(realRows()[0]);
+    store.all = () => fixture;
+    await button('快速检查').click();
+    await page.getByText(/还有 2 条未做近似比较/).waitFor();
+    await button('完整扫描').click();
+    await page.getByText(/近似比较已覆盖全部 502 条/).waitFor();
+    await page.getByText('第 1～50 对，共 232 对').waitFor();
+    for (const start of [51, 101, 151, 201]) {
+      await button('下一页疑似重复').click();
+      await page.getByText(new RegExp(`第 ${start}～`)).waitFor();
+    }
+    await page.locator('summary').filter({ hasText: '测试记录502' }).waitFor();
+    assert.equal(await button('下一页疑似重复').count(), 0);
+    await fitting();
+    await button('上一页疑似重复').click();
+    await page.getByText('第 151～200 对，共 232 对').waitFor();
+    fixture[0].content = '翻页期间更新正文';
+    await button('下一页疑似重复').click();
+    await page.getByText(/请从第一页重新扫描/).waitFor();
+    await button('完整扫描').click();
+    await page.getByText('第 1～50 对，共 211 对').waitFor();
+    store.all = realRows;
     await page.evaluate(()=>window.qualityTestController.abort());assert.equal(await page.locator('.sa-page').count(),0);
     assert.deepEqual(errors,[]);
+    assert.deepEqual(unexpected, []);
     console.log('PASS source browser panel: preview, cancel, swap, confirm, undo, text safety, 360px light/dark, and disposal');
   }finally{try{await browser.close()}finally{local.close()}}
 }

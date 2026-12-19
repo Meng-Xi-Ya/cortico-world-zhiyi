@@ -23,8 +23,17 @@ const b=await chromium.launch({channel:'msedge',headless:true});try{
  await p.evaluate(()=>[...document.querySelectorAll('button')].find(x=>x.textContent==='全屏').click());
  await p.waitForFunction(()=>document.querySelector('.sl-graph-overlay[open] .sl-node'),null,{polling:80});
  for(const mode of ['static','gentle','immersive']){
+  await p.evaluate(mode => {
+    const select = document.querySelector('.sl-graph-overlay[open] [aria-label="星图动效"]');
+    select.value = mode;
+    select.dispatchEvent(new Event('change'));
+  }, mode);
+  // Fullscreen visibility arrives asynchronously. The test drives animation frames manually.
+  await p.waitForFunction(mode => {
+    const graph = document.querySelector('.sl-graph-overlay[open] .sl-graph');
+    return graph?.dataset.motionEffective === mode && graph.dataset.motionPaused === String(mode === 'static');
+  }, mode, { polling: 40 });
   const result=await p.evaluate(mode=>{
-   const select=document.querySelector('[aria-label="星图动效"]');select.value=mode;select.dispatchEvent(new Event('change'));
    const nodes=[...document.querySelectorAll('.sl-stage .sl-node')];
    const memory=nodes.filter(n=>!n.classList.contains('sl-core'));
    const pos=()=>memory.map(n=>{const {e,f}=n.transform.baseVal.getItem(0).matrix;return [e,f]});

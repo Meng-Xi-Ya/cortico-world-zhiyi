@@ -37,16 +37,95 @@ try{
   const saved=()=>plain('已自动保存').waitFor();
   {
     w.setMeta('upgrade:0.2.0',JSON.stringify({memories:42,edges:8,revisions:50,owner:1}));
-    await tab('quality');const dialog=p.locator('.sy-upgrade');await dialog.waitFor();
-    for(const text of ['织忆 0.2.1 更新','重排序','模型设置','记忆书写规范'])assert((await dialog.innerText()).includes(text));
-    assert.deepEqual(await dialog.locator('button').allTextContents(),['我已知晓']);
-    assert(!/迁移|重新授权/.test(await dialog.innerText()));
-    await p.setViewportSize({width:360,height:660});assert(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth));
-    await button('我已知晓').click();await dialog.waitFor({state:'detached'});
-    assert.equal(w.getMeta('upgrade:0.2.0'),undefined);
+    const previous = w.getMeta('upgrade:0.2.0');
+    await p.setViewportSize({ width: 360, height: 660 });
+    await tab('quality');
+    await check('quality');
+    await p.getByText(/近似比较已覆盖全部 6 条/).waitFor();
+    await button('完整扫描').click();
+    await plain('本地检查已更新。').waitFor();
+    await button('快速检查').waitFor();
+    assert.equal(await p.locator('.sy-upgrade, dialog[open]').count(), 0);
+    assert.equal(w.getMeta('upgrade:0.2.0'), previous);
   }
   await p.setViewportSize({width:1180,height:850});
   await tab('library');await check('library');assert.equal(await p.locator('[data-view]').count(),2);await button('列表').click();
+  const search = p.getByLabel('搜索记忆、标签或编号');
+  const titles = p.locator('.sl-line .sl-name');
+  const compose = (field, text) => field.evaluate((el, value) => {
+    el.dispatchEvent(new CompositionEvent('compositionstart'));
+    el.value = value;
+    el.dispatchEvent(new InputEvent('input', { isComposing: true }));
+  }, text);
+  const commit = (field, text) => field.evaluate((el, value) => {
+    el.value = value;
+    el.dispatchEvent(new CompositionEvent('compositionend', { data: value }));
+    el.dispatchEvent(new InputEvent('input'));
+  }, text);
+  await p.evaluate(() => {
+    const original = window.rpc;
+    window.rpc = (panel, method, args) => {
+      if (method !== 'search') return original(panel, method, args);
+      return new Promise(resolve => {
+        window.releaseSearch = () => {
+          delete window.releaseSearch;
+          resolve({ rows: [] });
+        };
+      });
+    };
+  });
+  await search.fill('示例');
+  await button('相关检索').click();
+  await compose(search, 'feng');
+  await p.evaluate(() => window.releaseSearch());
+  await p.waitForTimeout(230);
+  assert.equal(await titles.count(), 6);
+  await commit(search, '枫叶');
+  await p.locator('.sl-results:not([inert])').waitFor();
+  assert.deepEqual(await titles.allTextContents(), ['下次去湖边看枫叶']);
+  await button('相关检索').click();
+  await button('星图').click();
+  await p.evaluate(() => window.releaseSearch());
+  await button('列表').click();
+  assert.deepEqual(await titles.allTextContents(), ['下次去湖边看枫叶']);
+  assert.equal(await p.locator('.sl-library > .sl-notice').innerText(), '');
+  await search.fill('雨声');
+  await search.fill('摄影');
+  await p.locator('.sl-results:not([inert])').waitFor();
+  assert.deepEqual(await titles.allTextContents(), ['开始练习摄影']);
+  await search.fill('雨声');
+  await search.clear();
+  assert.equal(await titles.count(), 6);
+  const kindLabels = await p.getByLabel('类型', { exact: true }).evaluate((select) =>
+    Object.fromEntries([...select.options].filter(o => o.value).map(o => [o.value, o.textContent]))
+  );
+  assert.deepEqual(Object.keys(kindLabels), Object.keys(cfg.halfLives));
+  assert.equal(kindLabels.preference, '喜好习惯');
+  assert.equal(kindLabels.commitment, '待办约定');
+  assert.equal(kindLabels.self, '自我经历');
+  const allOnPage = p.getByRole('checkbox', { name: '本页全选' });
+  const selectedRows = p.locator('.sl-entry input:checked');
+  const firstRow = p.getByRole('checkbox', { name: '选择 第一次共同设计记忆库', exact: true });
+  assert.equal(await p.locator('.sl-entry .sl-line').count(), 6);
+  assert(await button('归档所选 (0)').isDisabled());
+  const originalRow = await firstRow.elementHandle();
+  await firstRow.click();
+  assert(await originalRow.evaluate(el => el.isConnected && document.activeElement === el));
+  assert(await allOnPage.evaluate(el => el.indeterminate));
+  assert(await firstRow.isChecked());
+  assert(await button('归档所选 (1)').isEnabled());
+  await button('星图').click();
+  assert.equal(await p.locator('.sl-entry').count(), 0);
+  await button('列表').click();
+  assert(await firstRow.isChecked());
+  const toggle = await allOnPage.elementHandle();
+  await allOnPage.click();
+  assert(await toggle.evaluate(el => el.isConnected && document.activeElement === el));
+  assert.equal(await selectedRows.count(), 6);
+  assert(await button('归档所选 (6)').isEnabled());
+  await allOnPage.click();
+  assert.equal(await selectedRows.count(), 0);
+  assert(await button('归档所选 (0)').isDisabled());
   for(const [subject,count] of [['owner',1],['shared',1],['self',4],['',6]]){
     await p.getByLabel('记忆主体',{exact:true}).selectOption(subject);
     assert.equal(await p.locator('.sl-line').count(),count,subject+' filter');
@@ -97,6 +176,16 @@ try{
   const ownerForm=p.locator('.sl-owner-form');await ownerForm.locator('[name=displayName]').fill('手动填写的名字');
   await button('保存档案').click();await plain('已保存档案').waitFor();
   assert.equal((await w.invoke('ownerRead',{})).displayName,'手动填写的名字');
+  const ownerSearch = p.getByLabel('搜索可用记忆（仅本地）');
+  const choices = p.locator('.sl-owner select option');
+  await compose(ownerSearch, 'hei');
+  await p.waitForTimeout(230);
+  assert.equal(await choices.count(), 3);
+  await commit(ownerSearch, '黑白灰');
+  await p.waitForFunction(() => document.querySelectorAll('.sl-owner select option').length === 2);
+  assert.match(await choices.last().innerText(), /黑白灰/);
+  await ownerSearch.clear();
+  assert.equal(await choices.count(), 3);
   const queue=p.locator('.sl-owner-suggestion');
   assert.equal(await queue.count(),2,await p.locator('.sl-owner').innerText());
   const suggestion=text=>queue.filter({hasText:text});
@@ -139,6 +228,10 @@ try{
   }
   const permissions=['memoryRead','memoryWrite','memoryManage','ownerRead','ownerSuggest'];
   await p.getByLabel('个人资料',{exact:true}).waitFor();
+  for (const [kind, label] of Object.entries(kindLabels)) {
+    const field = p.getByLabel(label, { exact: true });
+    assert.equal(await field.getAttribute('name'), `halfLives.${kind}`);
+  }
   for(const key of [...permissions,'autoRecall','scheduleEnabled','reflectionEnabled','reminisceEnabled','decayEnabled','autoClean','backupEnabled'])assert.equal(await name(key).isChecked(),false,key);
   for(const key of ['proactiveWrite','requestWrite','qqEnabled','qqTimeoutMs','readArchive','qqSemantic'])assert.equal(await name(key).count(),0,key);
   await p.getByLabel('启用记忆注入',{exact:true}).check();await saved();assert.equal(cfg.autoRecall,true);assert.equal(cfg.memoryRead,false);
@@ -160,6 +253,131 @@ try{
   await plain('预计新增 0 条记忆，跳过 7 条；导入 1 个主人档案字段、0 条档案建议。').waitFor();
   await p.getByText(/^关联：新增 \d+ 条，重复 \d+ 条，冲突跳过 \d+ 条。$/).waitFor();
   assert.equal((await w.invoke('ownerRead',{})).preferredName,'');
+  const originalFetch = globalThis.fetch;
+  const sent = [];
+  let failEmbedding = false;
+  globalThis.fetch = async (url, options) => {
+    const { input } = JSON.parse(options.body);
+    sent.push(...input);
+    if (failEmbedding) return new Response(null, { status: 503 });
+    return Response.json({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) });
+  };
+  try {
+    const rebuild = button('重建向量');
+    const backupSelect = p.getByLabel('选择备份', { exact: true });
+    const restore = async (backupName) => {
+      await backupSelect.selectOption(backupName);
+      await button('恢复备份').click();
+      await button('确认恢复备份').click();
+      await button('恢复备份').waitFor();
+      await plain('已恢复所选备份').waitFor();
+    };
+    await w.invoke('saveSettings', { embeddingEnabled: true, autoIndex: false });
+    await w.invoke('purge', { id: ids[2] });
+    await tab('model');
+    const confirmRebuild = button('确认重建向量');
+    await rebuild.click();
+    await p.getByText(/发送全库 6 条.*可能产生费用/).waitFor();
+    await button('取消').click();
+    assert.deepEqual(sent, []);
+    await rebuild.click();
+    await confirmRebuild.waitFor();
+    await w.invoke('update', { id: ids[0], summary: '编辑后的合成摘要' });
+    await confirmRebuild.click();
+    await p.getByText(/重建内容已变化/).waitFor();
+    assert.deepEqual(sent, []);
+    failEmbedding = true;
+    await rebuild.click();
+    await confirmRebuild.click();
+    await p.getByText(/^未全部完成 · 已索引 0 · 待处理 6/).waitFor();
+    assert.equal(sent.length, 6);
+    sent.length = 0;
+    failEmbedding = false;
+    await rebuild.click();
+    await confirmRebuild.click();
+    await plain('重建完成 · 已索引 6 · 待处理 0').waitFor();
+    const initial = await w.invoke('vectorStatus', {});
+    assert.equal(initial.indexed, 6);
+    assert.equal(sent.length, 6);
+    sent.length = 0;
+    await tab('settings');
+    await p.getByLabel('选择织忆文件').setInputFiles({
+      name: 'append.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data)),
+    });
+    await p.getByText(/^预计新增 1 条记忆，跳过 6 条/).waitFor();
+    assert.equal(await rebuild.count(), 0);
+    await button('导入数据').click();
+    await button('确认导入数据').click();
+    await p.getByText(/^已新增 1 条记忆/).waitFor();
+    await p.getByText(/^全库还有 1 条记忆待索引。.*全部 7 条/).waitFor();
+    await check('index notice');
+    await rebuild.click();
+    await p.getByText(/发送全库 7 条.*可能产生费用/).waitFor();
+    await button('取消').click();
+    assert.deepEqual(sent, []);
+    await rebuild.click();
+    await confirmRebuild.waitFor();
+    await w.invoke('update', { id: ids[2], summary: '导入后的合成摘要' });
+    await confirmRebuild.click();
+    await p.getByText(/重建内容已变化/).waitFor();
+    assert.deepEqual(sent, []);
+    await rebuild.click();
+    await button('确认重建向量').click();
+    await plain('重建完成 · 已索引 7 · 待处理 0').waitFor();
+    assert.equal(sent.length, 7);
+    assert.equal(await rebuild.count(), 0);
+    sent.length = 0;
+    await button('立即备份').click();
+    await p.getByText(/^备份已保存/).waitFor();
+    const backupName = await backupSelect.inputValue();
+    assert(backupName.startsWith('manual-'));
+    await restore(backupName);
+    await p.getByText(/^全库还有 7 条记忆待索引/).waitFor();
+    await rebuild.click();
+    await w.invoke('saveSettings', { autoIndex: true });
+    await button('确认重建向量').click();
+    await p.getByText(/向量设置或待索引数量已变化/).waitFor();
+    assert.equal(await rebuild.count(), 0);
+    await restore(backupName);
+    assert.equal(await rebuild.count(), 0);
+    await w.invoke('saveSettings', { autoIndex: false });
+    const invoke = ui.invoke;
+    try {
+      ui.invoke = (panel, method, args) => {
+        if (method === 'vectorStatus') throw Error('模拟状态读取失败');
+        return invoke(panel, method, args);
+      };
+      await restore(backupName);
+      await p.getByText(/暂时无法读取向量索引状态/).waitFor();
+      assert.equal(await rebuild.count(), 0);
+    } finally {
+      ui.invoke = invoke;
+    }
+    assert.deepEqual(sent, []);
+  } finally {
+    await w.invoke('saveSettings', { embeddingEnabled: false });
+    globalThis.fetch = originalFetch;
+  }
+  for (let i = 0; i < 20; i++) await w.invoke('create', { content: `跨页勾选样例 ${i}` });
+  await tab('library');
+  await button('列表').click();
+  assert.equal(await titles.count(), 24);
+  const bottom = p.locator('.sl-entry input').last();
+  await bottom.focus();
+  const scroll = await p.evaluate(() => scrollY);
+  assert(scroll > 0);
+  await bottom.press('Space');
+  assert.equal(await p.evaluate(() => scrollY), scroll);
+  await button('下一页').click();
+  assert.equal(await titles.count(), 3);
+  await allOnPage.click();
+  assert.equal(await selectedRows.count(), 3);
+  assert(await button('归档所选 (4)').isEnabled());
+  await button('上一页').click();
+  assert.equal(await selectedRows.count(), 1);
+  assert(await bottom.isChecked());
+  assert(await allOnPage.evaluate(el => el.indeterminate));
+  console.log('PASS IME, stale results, selection across pages, transfer notice, consent and offline rebuild');
   await p.emulateMedia({colorScheme:'dark'});for(const id of ['library','owner','settings']){await tab(id);await check(id+' dark')}
   assert.deepEqual(errors,[]);console.log('PASS seven panels; graph/list and fullscreen titlebar clearance; subject filters/default; owner edit and review; 360/1180 light/dark; key, permissions, autosave and import preview');
 }finally{try{await b?.close()}finally{try{await w.stop()}finally{rmSync(dir,{force:true,recursive:true})}}}

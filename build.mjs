@@ -9,7 +9,6 @@ const {build}=createRequire(join(app,'package.json'))('esbuild');
 mkdirSync('dist',{recursive:true});
 const contents=`
 import {mountQuality} from './ui/quality.js';
-import {upgradeNotice} from './ui/upgrade.js';
 import {mountLibrary,mountOwner} from './ui/library.js';
 import {mountLogs,mountJobs,mountModel,mountSettings} from './ui/admin.js';
 import './ui/admin.css';import './ui/library.css';import './ui/motion.css';
@@ -21,7 +20,6 @@ export default {panels:Object.fromEntries(Object.entries(mounts).map(([id,mount]
     ctx.signal?.addEventListener('abort',abort,{once:true});
     const call=(action,args={})=>ctx.invoke(action,[args]);
     const child=await mount({root,signal:controller.signal,call});
-    void upgradeNotice(root,call,controller.signal,ctx.pageId);
     return {dispose(){abort();child?.dispose?.();ctx.signal?.removeEventListener('abort',abort);root.remove()}};
   }
 }]))};`;

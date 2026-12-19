@@ -67,19 +67,12 @@ console.log('PASS deterministic multi-track galaxy, constant orbit speed, graph 
 
 // Optional browser test mounts the unbundled UI with synthetic records; no build or backend is needed.
 if(process.argv.includes('--browser')){
-  const {readFile}=await import('node:fs/promises');
+  const { loadSourcePage } = await import('./source-page.mjs');
   const {chromium}=await import('playwright-core');
   const browser=await chromium.launch({channel:'msedge',headless:true});
   try{
     const p=await browser.newPage({viewport:{width:1180,height:850},reducedMotion:'reduce'});p.setDefaultTimeout(5000);
     const errors=[],unexpected=[];p.on('pageerror',error=>errors.push(error.message));
-    const resources={};for(const name of ['library.js','motion.js','library.css','admin.css','motion.css'])resources['/'+name]=await readFile(new URL('../ui/'+name,import.meta.url));
-    await p.route('**/*',r=>{
-      const url=new URL(r.request().url()),data=url.origin==='http://shiyi.test'&&resources[url.pathname];
-      if(data)return r.fulfill({contentType:url.pathname.endsWith('.js')?'application/javascript':'text/css',body:data});
-      if(url.href==='http://shiyi.test/')return r.fulfill({contentType:'text/html',body:'<!doctype html><meta charset=utf-8><link rel=icon href="data:,"><link rel=stylesheet href=/admin.css><link rel=stylesheet href=/library.css><link rel=stylesheet href=/motion.css><main class=sy></main>'});
-      unexpected.push(url.href);return r.abort();
-    });
     let scope='c2d9f892-ea01-451d-a5ef-1f9bcfc85445',profile={displayName:'测试主人'},records=fixture.slice(0,5);const writes=[];
     await p.exposeFunction('rpc',(action,args)=>{
       if(action==='list')return {rows:records,edges,localScope:scope};
@@ -88,7 +81,10 @@ if(process.argv.includes('--browser')){
       if(action==='ownerSave'){writes.push(args.patch);profile={...profile,...args.patch};return profile}
       throw Error(`Unexpected RPC: ${action}`);
     });
-    await p.goto('http://shiyi.test/');
+    await loadSourcePage(p, ['library.js', 'motion.js', 'library.css', 'admin.css', 'motion.css'],
+      `<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
+       <link rel=stylesheet href=/admin.css><link rel=stylesheet href=/library.css>
+       <link rel=stylesheet href=/motion.css><main class=sy></main>`, unexpected);
     await p.evaluate(async()=>{
       const ui=await import('/library.js');let ctl;
       window.mount=(mode='graph')=>{ctl?.abort();ctl=new AbortController();

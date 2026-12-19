@@ -1,80 +1,176 @@
 export const KEY = 'ZHIYI_EMBED_API_KEY';
 export const RERANK_KEY = 'ZHIYI_RERANK_API_KEY';
-export const kinds = ['profile','preference','experience','relationship','emotion','commitment','self'];
+export const kinds = ['profile', 'preference', 'experience', 'relationship', 'emotion', 'commitment', 'self'];
 export function defaults() {
   return {
-    enabled:false,
-    scheduleEnabled:false, scheduleMode:'random', intervalMinutes:180, jitterPercent:20,
-    clockTimes:'08:00,12:00,18:00,23:00', sleep:'', dailyJobs:8, jobCreates:8, jobUpdates:8,
-    jobMode:'auto', reflectionEnabled:false, reminisceEnabled:false, reminisceDaily:1,
-    reminisceContext:false, reminisceEmotion:false, reminisceAnniversary:false, reminisceCommitments:false,
-    reminisceCooldownMinutes:180, reminisceRepeatDays:30,
-    memoryRead:false, memoryWrite:false, memoryManage:false, ownerRead:false, ownerSuggest:false, maxNewHour:6, maxNewDay:20,
-    decayEnabled:false, graceDays:14, autoClean:false, cleanDays:365,
-    halfLives:{profile:60, preference:30, experience:10, relationship:60, emotion:14, commitment:10, self:21},
-    autoRecall:false, recallLimit:8, recallChars:2400, summaryChars:300, coreChars:800, repeatMinutes:15,
-    logDays:30,
-    embeddingEnabled:false, provider:'openai', baseUrl:'', model:'', timeoutMs:5000,
-    dailyRequests:200, batchSize:16, concurrency:2, autoIndex:false,
-    rerankEnabled:false, rerankUrl:'', rerankModel:'', rerankCandidates:30, rerankLimit:5, rerankTimeoutMs:2000,
-    backupEnabled:false, backupKeep:7
+    enabled: false,
+    scheduleEnabled: false,
+    scheduleMode: 'random',
+    intervalMinutes: 180,
+    jitterPercent: 20,
+    clockTimes: '08:00,12:00,18:00,23:00',
+    sleep: '',
+    dailyJobs: 8,
+    jobCreates: 8,
+    jobUpdates: 8,
+    jobMode: 'auto',
+    reflectionEnabled: false,
+    reminisceEnabled: false,
+    reminisceDaily: 1,
+    reminisceContext: false,
+    reminisceEmotion: false,
+    reminisceAnniversary: false,
+    reminisceCommitments: false,
+    reminisceCooldownMinutes: 180,
+    reminisceRepeatDays: 30,
+    memoryRead: false,
+    memoryWrite: false,
+    memoryManage: false,
+    ownerRead: false,
+    ownerSuggest: false,
+    maxNewHour: 6,
+    maxNewDay: 20,
+    decayEnabled: false,
+    graceDays: 14,
+    autoClean: false,
+    cleanDays: 365,
+    halfLives: {
+      profile: 60,
+      preference: 30,
+      experience: 10,
+      relationship: 60,
+      emotion: 14,
+      commitment: 10,
+      self: 21,
+    },
+    autoRecall: false,
+    recallLimit: 8,
+    recallChars: 2400,
+    summaryChars: 300,
+    coreChars: 800,
+    repeatMinutes: 15,
+    logDays: 30,
+    embeddingEnabled: false,
+    provider: 'openai',
+    baseUrl: '',
+    model: '',
+    timeoutMs: 5000,
+    dailyRequests: 200,
+    batchSize: 16,
+    concurrency: 2,
+    autoIndex: false,
+    rerankEnabled: false,
+    rerankUrl: '',
+    rerankModel: '',
+    rerankCandidates: 30,
+    rerankLimit: 5,
+    rerankTimeoutMs: 2000,
+    backupEnabled: false,
+    backupKeep: 7,
   };
 }
 
 export const bounds = {
-  intervalMinutes:[1,10080],jitterPercent:[0,90],dailyJobs:[1,100],jobCreates:[1,100],jobUpdates:[1,100],
-  reminisceDaily:[1,24],reminisceCooldownMinutes:[0,10080],reminisceRepeatDays:[0,3650],maxNewHour:[1,1000],maxNewDay:[1,10000],graceDays:[0,3650],cleanDays:[1,36500],
-  recallLimit:[1,50],recallChars:[100,16000],summaryChars:[20,2000],coreChars:[0,8000],repeatMinutes:[0,1440],
-  logDays:[1,3650],timeoutMs:[100,60000],dailyRequests:[1,100000],batchSize:[1,128],
-  concurrency:[1,8],backupKeep:[1,100],rerankCandidates:[2,100],rerankLimit:[1,50],rerankTimeoutMs:[100,60000]
+  intervalMinutes: [1, 10080],
+  jitterPercent: [0, 90],
+  dailyJobs: [1, 100],
+  jobCreates: [1, 100],
+  jobUpdates: [1, 100],
+  reminisceDaily: [1, 24],
+  reminisceCooldownMinutes: [0, 10080],
+  reminisceRepeatDays: [0, 3650],
+  maxNewHour: [1, 1000],
+  maxNewDay: [1, 10000],
+  graceDays: [0, 3650],
+  cleanDays: [1, 36500],
+  recallLimit: [1, 50],
+  recallChars: [100, 16000],
+  summaryChars: [20, 2000],
+  coreChars: [0, 8000],
+  repeatMinutes: [0, 1440],
+  logDays: [1, 3650],
+  timeoutMs: [100, 60000],
+  dailyRequests: [1, 100000],
+  batchSize: [1, 128],
+  concurrency: [1, 8],
+  backupKeep: [1, 100],
+  rerankCandidates: [2, 100],
+  rerankLimit: [1, 50],
+  rerankTimeoutMs: [100, 60000],
 };
-const options = {scheduleMode:['fixed','random','clock'], jobMode:['auto','cognition','main','manual'], provider:['openai','ollama']};
+const options = {
+  scheduleMode: ['fixed', 'random', 'clock'],
+  jobMode: ['auto', 'cognition', 'main', 'manual'],
+  provider: ['openai', 'ollama'],
+};
 const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-const validInt = (n,[lo,hi]) => Number.isSafeInteger(n) && n>=lo && n<=hi;
+const validInt = (n, [lo, hi]) => Number.isSafeInteger(n) && n >= lo && n <= hi;
 
 // Only loopback endpoints may use cleartext. Credentials never belong in the URL.
 export function endpoint(raw) {
   let url;
-  try {url=new URL(raw)} catch {throw Error('请填写完整的语义接口地址')}
-  if(url.username || url.password || url.search || url.hash || !['https:','http:'].includes(url.protocol)) throw Error('接口地址不能带凭据、查询参数或片段');
-  if(url.protocol==='http:' && !['localhost','127.0.0.1','[::1]'].includes(url.hostname)) throw Error('非本机接口必须使用 HTTPS');
-  return url.href.replace(/\/+$/,'');
+  try {
+    url = new URL(raw);
+  } catch {
+    throw Error('请填写完整的语义接口地址');
+  }
+  if (url.username || url.password || url.search || url.hash || !['https:', 'http:'].includes(url.protocol))
+    throw Error('接口地址不能带凭据、查询参数或片段');
+  if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+    throw Error('非本机接口必须使用 HTTPS');
+  return url.href.replace(/\/+$/, '');
 }
 
-export function rerankEndpointUrl(raw){
-  try{if(!/^https?:\/\//iu.test(raw)||/[\s?#]/u.test(raw))throw Error();endpoint(raw);return new URL(raw).href}
-  catch{throw Error('请填写完整精排接口地址，非本机须用 HTTPS，不能带凭据、查询参数或片段')}
+export function rerankEndpointUrl(raw) {
+  try {
+    if (!/^https?:\/\//iu.test(raw) || /[\s?#]/u.test(raw)) throw Error();
+    endpoint(raw);
+    return new URL(raw).href;
+  } catch {
+    throw Error('请填写完整精排接口地址，非本机须用 HTTPS，不能带凭据、查询参数或片段');
+  }
 }
 export function validate(current, patch) {
-  if(!patch || typeof patch!=='object' || Array.isArray(patch)) throw Error('设置格式错误');
-  const schema=defaults(), next={...current};
-  for(const [k,value] of Object.entries(patch)) {
-    if(!Object.hasOwn(schema,k) || k==='enabled') throw Error('不支持的设置字段');
-    if(k==='halfLives') {
-      if(!value || Array.isArray(value) || typeof value!=='object') throw Error('半衰期格式错误');
-      for(const [kind,n] of Object.entries(value)) if(!kinds.includes(kind) || !validInt(n,[1,3650])) throw Error('半衰期须为 1～3650 天');
-      next.halfLives={...current.halfLives,...value};
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('设置格式错误');
+  const schema = defaults(),
+    next = { ...current };
+  for (const [k, value] of Object.entries(patch)) {
+    if (!Object.hasOwn(schema, k) || k === 'enabled') throw Error('不支持的设置字段');
+    if (k === 'halfLives') {
+      if (!value || Array.isArray(value) || typeof value !== 'object') throw Error('半衰期格式错误');
+      for (const [kind, n] of Object.entries(value))
+        if (!kinds.includes(kind) || !validInt(n, [1, 3650])) throw Error('半衰期须为 1～3650 天');
+      next.halfLives = { ...current.halfLives, ...value };
       continue;
     }
-    if(typeof value!==typeof schema[k]) throw Error(`设置类型无效：${k}`);
-    if(bounds[k] && !validInt(value,bounds[k])) throw Error(`${k} 须为 ${bounds[k].join('～')} 的整数`);
-    if(options[k] && !options[k].includes(value)) throw Error('请重新选择模式');
-    if(typeof value==='string' && (value.length>512 || /[\x00-\x1f\x7f]/.test(value))) throw Error('设置含有非法字符或过长');
-    next[k]=typeof value==='string'?value.trim():value;
+    if (typeof value !== typeof schema[k]) throw Error(`设置类型无效：${k}`);
+    if (bounds[k] && !validInt(value, bounds[k])) throw Error(`${k} 须为 ${bounds[k].join('～')} 的整数`);
+    if (options[k] && !options[k].includes(value)) throw Error('请重新选择模式');
+    if (typeof value === 'string' && (value.length > 512 || /[\x00-\x1f\x7f]/.test(value)))
+      throw Error('设置含有非法字符或过长');
+    next[k] = typeof value === 'string' ? value.trim() : value;
   }
-  if(next.baseUrl) next.baseUrl=endpoint(next.baseUrl);
-  if(next.rerankUrl) next.rerankUrl=rerankEndpointUrl(next.rerankUrl);
-  if(/\s/.test(next.rerankModel)||next.rerankModel.length>200)throw Error('精排模型名不能包含空白，最长 200 个字符');
-  if(next.rerankEnabled&&(!next.rerankUrl||!next.rerankModel))throw Error('请先填写精排完整接口地址和模型名');
-  if(/\s/.test(next.model) || next.model.length>200) throw Error('模型名不能包含空白，最长 200 个字符');
-  if(next.embeddingEnabled && (!next.baseUrl || !next.model)) throw Error('请先填写接口地址和模型名，再开启语义检索');
-  const times=next.clockTimes.split(/[,，]/).map(s=>s.trim());
-  if((next.scheduleMode==='clock' || next.clockTimes) && (times.length>48 || !times.every(t=>time.test(t)))) throw Error('定时时刻格式示例：08:00,20:00');
-  next.clockTimes=[...new Set(times)].sort().join(',');
-  if(next.sleep){
-    const pair=next.sleep.split(/[~～]/).map(s=>s.trim());
-    if(pair.length!==2 || !pair.every(t=>time.test(t)) || pair[0]===pair[1]) throw Error('休眠区间格式示例：00:00~07:00，留空关闭');
-    next.sleep=pair.join('~');
+  if (next.baseUrl) next.baseUrl = endpoint(next.baseUrl);
+  if (next.rerankUrl) next.rerankUrl = rerankEndpointUrl(next.rerankUrl);
+  if (/\s/.test(next.rerankModel) || next.rerankModel.length > 200)
+    throw Error('精排模型名不能包含空白，最长 200 个字符');
+  if (next.rerankEnabled && (!next.rerankUrl || !next.rerankModel))
+    throw Error('请先填写精排完整接口地址和模型名');
+  if (/\s/.test(next.model) || next.model.length > 200) throw Error('模型名不能包含空白，最长 200 个字符');
+  if (next.embeddingEnabled && (!next.baseUrl || !next.model))
+    throw Error('请先填写接口地址和模型名，再开启语义检索');
+  const times = next.clockTimes.split(/[,，]/).map((s) => s.trim());
+  if (
+    (next.scheduleMode === 'clock' || next.clockTimes) &&
+    (times.length > 48 || !times.every((t) => time.test(t)))
+  )
+    throw Error('定时时刻格式示例：08:00,20:00');
+  next.clockTimes = [...new Set(times)].sort().join(',');
+  if (next.sleep) {
+    const pair = next.sleep.split(/[~～]/).map((s) => s.trim());
+    if (pair.length !== 2 || !pair.every((t) => time.test(t)) || pair[0] === pair[1])
+      throw Error('休眠区间格式示例：00:00~07:00，留空关闭');
+    next.sleep = pair.join('~');
   }
   return next;
 }

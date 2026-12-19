@@ -410,6 +410,11 @@
             "type": "string",
             "description": "finish 时简述整理结果，无新增也要如实说明。"
           },
+          "snapshot": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "duplicates 续页时带上上页的 snapshot，并用 next 作为 offset。过期时从第一页重新查。"
+          },
           "offset": {
             "type": "integer",
             "minimum": 0,

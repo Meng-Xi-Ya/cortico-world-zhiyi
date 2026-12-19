@@ -162,7 +162,8 @@ try{
     assert.equal((await recall.run('vectorStatus')).today,2);
 
     cfg.dailyRequests=20;cfg.embeddingEnabled=true;
-    assert.equal((await recall.run('reindex')).ok,true);
+    const confirmation = await recall.run('vectorStatus', { rebuild: true });
+    assert.equal((await recall.run('reindex', { confirmation })).ok,true);
     const hybrid=await search();assert.equal(hybrid.mode,'hybrid');assert.equal(hybrid.rerank.status,'applied');
     assert.deepEqual(requests.at(-2).body.input,[query]);assert.equal(last().address,url);
   });

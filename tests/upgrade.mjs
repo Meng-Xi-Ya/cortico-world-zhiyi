@@ -9,8 +9,13 @@ import {KEY,RERANK_KEY} from '../src/config.js';
 const root=mkdtempSync(join(tmpdir(),'zhiyi-upgrade-')), keys=new Map(),host={store:{latestCursor:()=>0,range:()=>[]},log:console};
 const create=()=>{const cfg=def.defaults();return def.create({cfg,botDir:root,dataDir:root,secret:k=>keys.get(k),storeSecret:(k,v)=>keys.set(k,v),persist:p=>Object.assign(cfg,p)})};
 assert.equal(def.id,'zhiyi');assert(def.describe.events.every(e=>e.type.startsWith('zhiyi.')));
-const notice=()=>w.webUi().invoke('quality','upgradeNotice');
-let w=create();await w.start(host);assert.equal(await notice(),null);assert.equal(w.settings().migrationWarning,'');await w.invoke('ownerSave',{patch:{displayName:'测试档案'}});await w.stop();
+const oldNotice = 'upgrade:0.2.0';
+let w = create();
+await w.start(host);
+assert.equal(w.getMeta(oldNotice), undefined);
+assert.equal(w.settings().migrationWarning, '');
+await w.invoke('ownerSave', { patch: { displayName: '测试档案' } });
+await w.stop();
 const folder=id=>join(root,id),file=id=>join(folder(id),'memory.sqlite');renameSync(folder('zhiyi'),folder('shiyi-public'));
 writeFileSync(join(root,'config.json'),JSON.stringify({worlds:{'shiyi-public':{memoryRead:true,ownerRead:true,embeddingEnabled:true,baseUrl:'https://old.invalid',maxNewDay:12},zhiyi:{memoryRead:false}}}));
 const old=new DatabaseSync(file('shiyi-public'));old.exec("PRAGMA journal_mode=WAL;INSERT OR REPLACE INTO meta VALUES('endpoint','old-key-binding'),('test-wal','committed')");
@@ -18,7 +23,7 @@ w=create();await w.start(host);try{
  assert.equal(w.cfg.ownerRead,true);assert.equal(w.cfg.maxNewDay,12);assert.equal(w.cfg.embeddingEnabled,false);assert.equal(w.cfg.baseUrl,'');
  assert.equal(w.backups().filter(n=>n.startsWith('legacy-')).length,1);
  assert.equal(w.getMeta('test-wal'),'committed');assert.equal(w.getMeta('endpoint'),undefined);
- assert.deepEqual(await notice(),{key:'upgrade:0.2.0',memories:0,edges:0,revisions:0,owner:1});
+ assert.equal(w.getMeta(oldNotice), undefined);
  assert.equal((await w.invoke('ownerRead',{})).displayName,'测试档案');assert.equal(w.cfg.memoryRead,false);
  await w.invoke('ownerSave',{patch:{displayName:'新档案'}});await w.invoke('restoreBackup',{name:w.backups().find(n=>n.startsWith('legacy-'))});assert.equal((await w.invoke('ownerRead',{})).displayName,'测试档案');
  const save=p=>w.invoke('saveSettings',p);for(const p of [{rerankEnabled:true},{rerankUrl:'http://example.com/rerank'},{rerankCandidates:101},{rerankModel:'a b'},{rerankLimit:0},{rerankTimeoutMs:0}])await assert.rejects(save(p));
@@ -35,10 +40,16 @@ w=create();await w.start(host);try{
  await w.invoke('ownerSave',{patch:{displayName:'新版'}});
 }finally{await w.stop()}
 assert.equal(old.prepare("SELECT v FROM meta WHERE k='endpoint'").get().v,'old-key-binding');old.close();w=create();await w.start(host);assert.equal((await w.invoke('ownerRead',{})).displayName,'新版');await w.stop();
-w=create();await w.start(host);assert.equal((await notice()).owner,1);
-await assert.rejects(w.webUi().invoke('library','ackUpgrade',[{key:'wrong'}]));
-await w.webUi().invoke('library','ackUpgrade',[{key:(await notice()).key}]);await w.stop();
-w=create();await w.start(host);assert.equal(await notice(),null);await w.stop();
+w = create();
+await w.start(host);
+w.setMeta(oldNotice, '{}');
+await w.stop();
+w = create();
+await w.start(host);
+await assert.rejects(w.webUi().invoke('quality', 'upgradeNotice', []));
+await assert.rejects(w.webUi().invoke('library', 'ackUpgrade', [{ key: oldNotice }]));
+assert.equal(w.getMeta(oldNotice), '{}');
+await w.stop();
 const invalid=mkdtempSync(join(tmpdir(),'zhiyi-invalid-'));for(const id of ['zhiyi','shiyi-public'])mkdirSync(join(invalid,id));new DatabaseSync(join(invalid,'shiyi-public','memory.sqlite')).close();await assert.rejects(prepareDatabase(invalid));assert(!existsSync(join(invalid,'zhiyi','memory.sqlite')));
 const legacySetup=async()=>{
   const dir=mkdtempSync(join(tmpdir(),'zhiyi-migration-'));

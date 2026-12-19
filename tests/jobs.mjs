@@ -3,9 +3,22 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {defaults} from '../src/config.js';
 import {Jobs,nextCheck} from '../src/jobs.js';
+import { beijingDay, beijingMidnight, beijingDateString } from '../src/time.js';
 
 const DAY=86400000, START=Date.parse('2026-01-01T10:00+08:00');
 const enabled={memoryRead:true,memoryWrite:true,scheduleEnabled:true,reflectionEnabled:true};
+
+test('Beijing quota day, clock scheduling and date key agree at the year boundary', () => {
+  const midnight = Date.parse('2025-12-31T16:00:00Z');
+  assert.equal(beijingMidnight(midnight - 1), midnight - DAY);
+  assert.equal(beijingMidnight(midnight), midnight);
+  assert.equal(beijingDay(midnight), beijingDay(midnight - 1) + 1);
+  assert.equal(beijingDateString(midnight - 1), '2025-12-31');
+  assert.equal(beijingDateString(midnight), '2026-01-01');
+  const cfg = { ...defaults(), ...enabled, scheduleMode: 'clock', clockTimes: '00:00' };
+  assert.equal(nextCheck(cfg, midnight - 1), midnight);
+  assert.equal(nextCheck(cfg, midnight), midnight + DAY);
+});
 
 function fixture(t,settings=enabled){
   const db=new DatabaseSync(':memory:'), cfg={...defaults(),...settings};
