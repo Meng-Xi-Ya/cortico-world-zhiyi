@@ -18,7 +18,9 @@ globalThis.fetch=(address,{body,headers,method,redirect,signal})=>{
 };
 
 async function fixture(run){
-  const db=new DatabaseSync(':memory:'), cfg={...defaults(),rerankUrl:url,rerankModel:'mock-rerank',rerankCandidates:2,rerankLimit:1};
+  const db=new DatabaseSync(':memory:'), cfg={
+    ...defaults(), memoryRead:false, rerankUrl:url, rerankModel:'mock-rerank', rerankCandidates:2, rerankLimit:1,
+  };
   const store=new Store(db,()=>cfg), recall=new Recall(db,store,()=>cfg,()=>'FAKE-EMBED-KEY'), key={value:secret};
   recall.getRerankKey=()=>key.value;
   const now=Date.now();

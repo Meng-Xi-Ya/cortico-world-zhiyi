@@ -10,9 +10,9 @@ mkdirSync('dist',{recursive:true});
 const contents=`
 import {mountQuality} from './ui/quality.js';
 import {mountLibrary,mountOwner} from './ui/library.js';
-import {mountLogs,mountJobs,mountModel,mountSettings} from './ui/admin.js';
+import {mountLogs,mountModel,mountSettings} from './ui/admin.js';
 import './ui/admin.css';import './ui/library.css';import './ui/motion.css';
-const mounts={library:mountLibrary,owner:mountOwner,quality:mountQuality,logs:mountLogs,jobs:mountJobs,model:mountModel,settings:mountSettings};
+const mounts={library:mountLibrary,owner:mountOwner,quality:mountQuality,settings:mountSettings,model:mountModel,logs:mountLogs};
 export default {panels:Object.fromEntries(Object.entries(mounts).map(([id,mount])=>[id,{
   async mount(ctx){
     const root=document.createElement('div');root.className='sy';root.dataset.panel=id;ctx.root.append(root);

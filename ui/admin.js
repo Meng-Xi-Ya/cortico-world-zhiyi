@@ -1,49 +1,7 @@
 import { el as dom, hint, bar, button, formatBeijingTime as time } from './dom.js';
 import { kinds as memoryKinds } from './labels.js';
 
-const textError = (e) => (e instanceof Error ? e.message : '操作失败，请重试');
-const stats = (box, items) => {
-  const grid = dom('dl', 'sa-stats');
-  for (const [name, value] of items) {
-    const item = dom('div', 'sa-stat');
-    item.append(dom('dt', '', name), dom('dd', '', value ?? '—'));
-    grid.append(item);
-  }
-  box.replaceChildren(grid);
-};
-const logModes = { hybrid: '混合检索', local: '本地检索', fallback: '已回退本地' };
-const rerankModes = { applied: '重排序已应用', fallback: '重排序已回退', skipped: '未执行重排序' };
-const rerankReasons = {
-  local: '本次仅使用本地检索',
-  automatic: '自动召回不执行重排序',
-  'empty-query': '检索词为空',
-  'insufficient-candidates': '符合发送条件的候选不足 2 条',
-  permission: '重排序未开启或授权已变更',
-  configuration: '请检查重排序地址、模型和密钥',
-  concurrency: '请求并发已满',
-  quota: '已用完今日模型请求额度',
-  timeout: '重排序请求超时',
-  request: '重排序接口请求失败',
-  response: '重排序接口响应无效',
-  'data-changed': '检索期间数据已变更',
-};
-const jobModes = {
-  auto: '自动',
-  cognition: '独立认知',
-  main: '主会话',
-  manual: '手动',
-  reflection: '记忆反思',
-  reminisce: '自主回忆',
-};
-const jobStates = {
-  completed: '已完成',
-  pending: '待处理',
-  failed: '失败',
-  reminded: '已提醒',
-  deferred: '已延后',
-  skipped: '已跳过',
-  cancelled: '已取消',
-};
+import { textError, logModes, jobModes, logCategories, logSources, rerankDiagnostics, operationRow } from './log-view.js';
 
 // A single queue across tabs prevents slow responses from overwriting newer edits.
 let writes = Promise.resolve();
@@ -483,191 +441,88 @@ function featureState(editor, parent, key, label, requirements) {
   editor.after.push(update);
 }
 
-function rerankDiagnostics(data) {
-  const box = dom('div', 'sa-rerank');
-  box.dataset.rerankStatus = data.status;
-  const meta = [
-    Number.isInteger(data.candidates) ? `${data.candidates} 条候选` : '',
-    Number.isFinite(data.elapsedMs) ? `${data.elapsedMs} ms` : '',
-  ].filter(Boolean);
-  box.append(
-    bar(dom('span', 'sy-pill', rerankModes[data.status] ?? '重排序状态未知'), hint(meta.join(' · ')))
-  );
-  if (data.status === 'fallback') box.append(hint('保留原检索排序，不影响本次结果。'));
-  if (data.reason && data.reason !== 'ok')
-    box.append(hint(rerankReasons[data.reason] ?? '当前未能执行重排序。'));
-  if (data.status !== 'applied') return box;
-  const changes = data.changes ?? [];
-  if (!changes.length) {
-    box.append(hint('本次重排序未改变位次。'));
-    return box;
-  }
-  const table = dom('table', 'sa-rerank-table');
-  table.append(dom('caption', '', '位次变化（未列出的候选位次不变）'));
-  const head = table.createTHead().insertRow();
-  for (const label of ['记忆编号', '重排序前', '重排序后']) {
-    const cell = dom('th', '', label);
-    cell.scope = 'col';
-    head.append(cell);
-  }
-  const rows = table.createTBody();
-  for (const { id, before, after } of changes) {
-    const row = rows.insertRow();
-    row.append(dom('td', '', id), dom('td', '', before), dom('td', '', after));
-  }
-  box.append(table);
-  return box;
-}
-
 export function mountLogs(ctx) {
-  return start(ctx, '召回记录', '查看命中原因与过滤统计，诊断记录不保存记忆正文。', async (page) => {
-    const body = page.card('近期召回'),
-      overview = dom('div'),
-      list = dom('div', 'sa-list');
-    const filter = selectOptions(
-      [
-        ['all', '全部方式'],
-        ['auto', '记忆注入'],
-        ['manual', '主动查询'],
-      ],
-      'all'
-    );
-    filter.setAttribute('aria-label', '筛选召回方式');
-    const clear = page.action(
-      '清空记录',
-      async () => {
-        await ctx.call('clearLogs', {});
-        await page.refresh();
-        return '召回记录已清空';
-      },
-      '仅清空召回诊断，不会删除记忆。此操作不能撤销。'
-    );
-    body.append(overview, bar(filter, clear), list);
-    let rows = [];
-    const render = () => {
-      list.replaceChildren();
-      const visible = rows.filter((r) => filter.value === 'all' || r.auto === (filter.value === 'auto'));
-      stats(overview, [
-        ['最近记录', visible.length],
-        ['返回记忆', visible.reduce((n, r) => n + r.returned, 0)],
-        ['回退本地', visible.filter((r) => r.mode === 'fallback').length],
-        ['重排序回退', visible.filter((r) => r.rerank?.status === 'fallback').length],
-      ]);
-      if (!visible.length) list.append(dom('div', 'sa-empty', '暂无匹配的召回记录。'));
-      for (const r of visible) {
-        const d = dom('details', 'sa-row');
-        d.append(
-          dom(
-            'summary',
-            '',
-            `${time(r.time)} · ${r.channel || '未知来源'} · ${r.auto ? '注入' : '查询'} · ${r.returned}/${r.candidates} 条`
-          )
-        );
-        d.append(
-          hint(
-            `${r.rerank ? '初始排序：' : ''}${logModes[r.mode] ?? r.mode} · ${r.chars} 字符 · ${r.elapsedMs} ms`
-          )
-        );
-        if (r.notice) d.append(dom('p', 'sa-note', r.notice));
-        if (r.rerank) d.append(rerankDiagnostics(r.rerank));
-        for (const h of r.hits ?? [])
-          d.append(dom('p', '', `${h.id} · 得分 ${Number(h.score).toFixed(3)} · ${h.reasons.join('、')}`));
-        const reasons = Object.entries(r.excluded ?? {}).map(([k, v]) => `${k} ${v}`);
-        if (reasons.length) d.append(hint('排除：' + reasons.join(' · ')));
-        list.append(d);
-      }
-    };
-    filter.onchange = render;
-    page.setRefresh(async () => {
-      rows = await ctx.call('recallLogs', { limit: 100 });
-      render();
+  return start(ctx, '操作日志', '从新到旧查看操作；时间按北京时间显示。日志不保存记忆正文。', async (page) => {
+    const editor = await settings(ctx, page);
+    if (page.dead) return;
+    const body = page.card('操作记录');
+    const list = dom('div', 'sa-list');
+    const filters = dom('div', 'sa-log-filters');
+    const category = selectOptions([['all', '全部分类'], ...Object.entries(logCategories)], 'all');
+    const source = selectOptions([['all', '全部来源'], ...Object.entries(logSources)], 'all');
+    field(filters, '筛选分类', category);
+    field(filters, '筛选来源', source);
+    const indicator = hint('');
+    indicator.setAttribute('role', 'status');
+    let generation = 0;
+    let clearing = false;
+    let position = 0;
+    let cursors = [null];
+    let nextCursor = null;
+    const previous = button('上一页', () => void load(position - 1));
+    const next = button('下一页', () => {
+      if (nextCursor == null) return;
+      cursors[position + 1] = nextCursor;
+      void load(position + 1);
     });
-  });
-}
+    body.append(filters, list, bar(previous, indicator, next));
 
-export function mountJobs(ctx) {
-  return start(ctx, '记忆整理', '跟踪每次增量整理，时间按北京时间显示。', async (page) => {
-    const top = page.card('整理进度'),
-      summary = dom('div'),
-      pending = dom('div'),
-      list = dom('div', 'sa-list');
-    const run = page.action(
-      '立即整理',
+    const controls = page.card('日志管理', '默认保留 30 天。超过保留期限的日志会自动清理。');
+    editor.add(grid(controls), 'logDays', '操作日志保留（天）', { min: 1, max: 3650 });
+    const clear = page.action(
+      '清空操作日志',
       async () => {
-        const r = await ctx.call('runNow', {});
-        await page.refresh();
-        return [jobStates[r.status] ?? r.status, r.reason].filter(Boolean).join(' · ');
-      },
-      '本次整理可能调用当前模型并产生费用，是否继续？',
-      true
-    );
-    top.append(summary, pending, bar(run));
-    const queue = dom('div', 'sa-list');
-    page
-      .card('待整理清单', '每组最多列出 20 项，可复制编号到记忆库查看和修订。相似不代表重复，不会自动合并。')
-      .append(queue);
-    page.card('整理记录', '仅展示最近 100 次任务的进度和结果。').append(list);
-    page.setRefresh(async () => {
-      const [s, logs, groups] = await Promise.all([
-        ctx.call('jobStatus', {}),
-        ctx.call('jobLogs', { limit: 100 }),
-        ctx.call('reviewQueue', {}),
-      ]);
-      queue.replaceChildren();
-      for (const g of groups) {
-        const d = dom('details', 'sa-row');
-        d.append(dom('summary', '', `${g.label} · ${g.count}`));
-        if (g.scanned !== undefined) {
-          const detail = g.truncated ? `仅显示前 ${g.items.length} 对，可到记忆质量页完整扫描并翻页。` : '';
-          d.append(hint(`已检查全部 ${g.scanned} 条活跃或模糊记忆。${detail}`));
+        clearing = true;
+        ++generation;
+        previous.disabled = next.disabled = true;
+        try {
+          await ctx.call('clearOperationLogs', { confirm: true });
+        } finally {
+          clearing = false;
+          await reload();
         }
-        for (const row of g.items) d.append(dom('p', '', row.title), hint(row.id));
-        if (!g.count) d.append(hint('暂无待处理事项。'));
-        queue.append(d);
-      }
-      stats(summary, [
-        ['今日整理', `${s.today} / ${s.limit}`],
-        ['今日新增', s.creates],
-        ['今日修订', s.updates],
-        ['自主回忆', s.reminisced],
-      ]);
-      pending.replaceChildren(hint(`下次整理：${time(s.nextAt)}　·　进度游标 ${s.cursor}`));
-      run.disabled = !!s.pending || !!s.busy;
-      if (s.pending) {
-        const p = s.pending;
-        pending.append(
-          bar(
-            dom('span', 'sy-pill', `进行中 · ${jobModes[p.mode] ?? p.mode} · ${p.count} 条来源`),
-            page.action(
-              '取消任务',
-              async () => {
-                const r = await ctx.call('cancelJob', { jobId: p.id });
-                await page.refresh();
-                return r.reason || '任务已取消';
-              },
-              '取消当前整理任务？已完成的写入仍会保留。'
-            )
-          )
-        );
-      } else if (s.busy) pending.append(hint('主会话忙碌中。'));
+        return '操作日志已清空';
+      },
+      '此操作将清空全部分类和来源的操作日志，不能撤销。不会删除记忆及其修订历史。'
+    );
+    controls.append(bar(clear));
+
+    async function load(index) {
+      if (page.dead || clearing) return;
+      const request = ++generation;
+      const args = { limit: 30, category: category.value, source: source.value };
+      if (cursors[index] != null) args.cursor = cursors[index];
+      const current = () => request === generation && !page.dead;
+      previous.disabled = next.disabled = true;
+      indicator.textContent = '正在读取…';
       list.replaceChildren();
-      if (!logs.length) list.append(dom('div', 'sa-empty', '还没有整理记录。'));
-      for (const r of logs) {
-        const row = dom('div', 'sa-row');
-        row.append(
-          bar(
-            dom('strong', '', jobModes[r.mode] ?? r.mode),
-            dom('span', 'sy-pill', jobStates[r.status] ?? r.status),
-            hint(time(r.at))
-          )
-        );
-        row.append(
-          hint(`来源 ${r.count} · 新增 ${r.creates} · 修订 ${r.updates}${r.reflection ? ' · 含反思' : ''}`)
-        );
-        if (r.reason) row.append(dom('p', '', r.reason));
-        list.append(row);
+      try {
+        const { items, nextCursor: upcoming } = await ctx.call('operationLogs', args);
+        if (!current()) return;
+        if (!items.length && index > 0) return reload();
+        const active = (node) => current() && list.contains(node);
+        list.replaceChildren(...items.map((row) => operationRow(ctx, row, active)));
+        if (!items.length) list.append(dom('div', 'sa-empty', '暂无匹配的操作日志。'));
+        position = index;
+        nextCursor = upcoming;
+        indicator.textContent = `第 ${index + 1} 页`;
+        previous.disabled = index === 0;
+        next.disabled = nextCursor == null;
+      } catch (e) {
+        if (!current()) return;
+        indicator.textContent = '读取失败';
+        list.replaceChildren(dom('p', 'sa-error', textError(e)), bar(button('重试', () => void load(index))));
       }
+    }
+    function reload() {
+      cursors = [null];
+      return load(0);
+    }
+    category.onchange = source.onchange = reload;
+    editor.after.push((_, key) => {
+      if (key === 'logDays') void reload();
     });
+    page.setRefresh(reload);
   });
 }
 
@@ -1043,7 +898,7 @@ export function mountSettings(ctx) {
   return start(
     ctx,
     '系统设置',
-    '织忆 · 修改后自动保存。默认仅在本地手动管理，模型访问和自动功能须按需开启。',
+    '修改后自动保存。新装启用后，模型可以读取、写入和管理记忆，三项权限可分别关闭。',
     async (page) => {
       const editor = await settings(ctx, page),
         { add } = editor;
@@ -1064,6 +919,10 @@ export function mountSettings(ctx) {
       add(permissions, 'ownerSuggest', '建议修改主人档案', {
         description: '模型只可提交建议，由你在主人档案页审核。',
       });
+      add(permissions, 'reminderEnabled', '启用会话约定提醒', {
+        description: '按设定时间提醒未完成的约定。关闭后停止待处理的提醒。',
+        confirm: '允许织忆为可管理的待办约定请求会话提醒。提醒可能进入会话上下文，不能保证主人收到。',
+      });
       const writing = grid(
         advanced(permissionCard, '高级设置 · 记忆写入限额', '记录的来源与确认依据会保留。')
       );
@@ -1072,7 +931,8 @@ export function mountSettings(ctx) {
 
       const schedule = page.card(
         '定时整理',
-        '读取记忆与定时整理须同时开启；整理产生写入时还需开启写入记忆。仅在有新内容时处理增量经历。'
+        '仅在有新内容时处理增量经历。定时整理需开启「读取记忆」，新增或修订还需开启「写入记忆」。' +
+          '关闭定时整理后，仍可在记忆库手动整理。'
       );
       const plan = grid(schedule);
       add(plan, 'scheduleEnabled', '启用定时整理');
@@ -1082,7 +942,7 @@ export function mountSettings(ctx) {
         ['scheduleEnabled', '定时整理'],
       ];
       featureState(editor, schedule, 'schedule', '定时整理', scheduleRequirements);
-      featureState(editor, schedule, 'scheduleWrite', '整理写入', [
+      featureState(editor, schedule, 'scheduleWrite', '定时整理写入', [
         ...scheduleRequirements,
         ['memoryWrite', '写入记忆'],
       ]);
@@ -1130,7 +990,7 @@ export function mountSettings(ctx) {
         description: '近期可信消息中提到相关线索时，回顾尚未完成的约定。',
       });
       reminisce.append(
-        hint('四种场景均关闭时，自主回忆仍可随机回顾较早的普通记忆；关闭「允许自主回忆与分享」即可完全停用。')
+        hint('四种场景均关闭时，自主回忆仍可随机回顾较早的普通记忆；关闭「允许随会话静默回忆」即可完全停用。')
       );
       const revisitLimits = grid(
         advanced(reminisce, '高级设置 · 回忆冷却与去重', '填 0 表示不限制相应间隔。')
@@ -1145,19 +1005,18 @@ export function mountSettings(ctx) {
       const recall = grid(recallCard);
       add(recall, 'autoRecall', '启用记忆注入');
       number(add, recall, 'recallLimit', '召回条数上限（交接最多 3 条）', 1, 50);
-      const recallLimits = grid(advanced(recallCard, '高级设置 · 注入预算和诊断记录'));
+      const recallLimits = grid(advanced(recallCard, '高级设置 · 注入预算'));
       number(add, recallLimits, 'recallChars', '总字符预算', 100, 16000);
       number(add, recallLimits, 'summaryChars', '单条摘要上限', 20, 2000);
       number(add, recallLimits, 'coreChars', '置顶记忆预算', 0, 8000);
       number(add, recallLimits, 'repeatMinutes', '重复抑制（分钟）', 0, 1440);
-      number(add, recallLimits, 'logDays', '诊断记录保留（天）', 1, 3650);
-
       const decayCard = page.card(
         '自然遗忘',
-        '下列数值为各类记忆的基础半衰期，单位为天。珍贵和锁定记忆不自动清理。'
+        '开启后，普通记忆会随时间逐渐模糊，淡忘并经过缓冲期后归档。归档不等于删除。'
       );
-      const decay = grid(decayCard);
-      add(decay, 'decayEnabled', '启用自然遗忘');
+      add(grid(decayCard), 'decayEnabled', '启用自然遗忘');
+      const decay = grid(advanced(decayCard, '高级设置 · 遗忘速度',
+        '各类记忆的基础半衰期以天为单位，数值越大，遗忘越慢。珍贵、锁定的记忆和未完成的约定不会自然衰减。'));
       number(add, decay, 'graceDays', '淡出后缓冲天数', 0, 3650);
       for (const [kind, label] of Object.entries(memoryKinds))
         number(add, decay, 'halfLives.' + kind, label, 1, 3650);

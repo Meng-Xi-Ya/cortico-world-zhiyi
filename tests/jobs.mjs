@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {defaults} from '../src/config.js';
 import {Jobs,nextCheck} from '../src/jobs.js';
+import {operationLogs} from '../src/logs.js';
+import {Recall} from '../src/recall.js';
+import {Reminders} from '../src/reminders.js';
+import {Store} from '../src/store.js';
+import {tools} from '../src/tools.js';
 import { beijingDay, beijingMidnight, beijingDateString } from '../src/time.js';
 
 const DAY=86400000, START=Date.parse('2026-01-01T10:00+08:00');
@@ -29,7 +34,7 @@ function fixture(t,settings=enabled){
     events.push(event);
     return event.cursor;
   };
-  const host={store:{latestCursor:()=>events.length,range:({fromCursor,toCursor,source,origin})=>{
+  const host={store:{latestCursor:()=>events.length,get:(cursor)=>events[cursor-1],range:({fromCursor,toCursor,source,origin})=>{
     ranges++;
     assert.ok(source==='console'&&origin==='internal'||source==='desktop-pet'&&origin==='external');
     return events.filter(e=>fromCursor<=e.cursor&&e.cursor<=toCursor&&e.source===source&&e.origin===origin);
@@ -37,7 +42,7 @@ function fixture(t,settings=enabled){
   const start=()=>{j?.stop();j=new Jobs({db,host,store:{all:()=>rows},getConfig:()=>cfg,now:()=>now,random:()=>.5});j.start();};
   const set=patch=>{Object.assign(cfg,patch);j.changed(patch);};
   t.after(()=>{j?.stop();db.close();});
-  return {cfg,host,add,start,set,pushed,rows,get j(){return j;},get ranges(){return ranges;},
+  return {db,cfg,host,add,start,set,pushed,rows,get j(){return j;},get ranges(){return ranges;},
     run:()=>j.run('runNow'),status:()=>j.run('jobStatus'),tick:()=>j.check(false),day:()=>{now+=DAY;}};
 }
 
@@ -111,9 +116,9 @@ test('only supported trusted events are exposed and writes require the current b
   f.day(); assert.equal(f.status().today,0);
 });
 
-test('manual jobs require authorization and re-enabling skips opt-out messages',async t=>{
+test('scheduled jobs are revoked and do not revisit opt-out messages after re-enabling',async t=>{
   const f=fixture(t); f.start();
-  f.add('待处理'); const task=await f.run();
+  f.add('待处理'); const task=await f.tick();
   f.j.run('pending',task); assert.equal(f.status().cursor,0);
   f.set({scheduleEnabled:false});
   assert.equal(f.status().pending,null);
@@ -124,13 +129,13 @@ test('manual jobs require authorization and re-enabling skips opt-out messages',
   assert.throws(()=>f.j.run('finish',task),/失效/);
   f.add('授权关闭期间');
   const reads=f.ranges;
-  assert.equal((await f.run()).status,'skipped');
+  assert.equal((await f.tick()).status,'skipped');
   assert.equal(f.ranges,reads);
-  f.set({scheduleEnabled:true,jobMode:'manual'});
+  f.set({scheduleEnabled:true,jobMode:'main'});
+  assert.equal((await f.tick()).status,'skipped');
   assert.equal(f.status().cursor,2);
-  assert.equal((await f.run()).status,'skipped');
   const newCursor=f.add('重新授权后');
-  const next=await f.run();
+  const next=await f.tick();
   assert.equal(f.j.run('pending',next).events[0].cursor,newCursor);
   f.pushed.at(-1).render(); f.set({memoryRead:false});
   assert.equal(f.status().pending,null);
@@ -143,8 +148,122 @@ test('manual jobs require authorization and re-enabling skips opt-out messages',
   assert.equal(f.status().cursor,lastOff);
 });
 
+test('panel runs one manual batch with the schedule off and model tools retain their permissions', async (t) => {
+  const f = fixture(t, {
+    ...enabled, scheduleEnabled: false, jobCreates: 1, dailyJobs: 1, memoryManage: true,
+    ownerRead: true, ownerSuggest: true,
+  });
+  const store = new Store(f.db, () => f.cfg);
+  f.db.exec('CREATE TABLE writes(ts INTEGER,evidence TEXT,exempt INTEGER);');
+  const w = { db: f.db, cfg: f.cfg, store, host: f.host, get jobs() { return f.j; }, running: true };
+  w.recall = new Recall(f.db, store, () => f.cfg, () => '');
+  w.reminders = new Reminders(w);
+  w.reminders.start();
+  t.after(() => w.reminders.stop());
+  const handlers = new Map(tools(w).map(({ name, handler }) => [name, handler]));
+  const call = async (name, args) => {
+    const result = await handlers.get(`public_memory_${name}`)(args);
+    if (result.failed) throw Error(result.text);
+    return JSON.parse(result);
+  };
+
+  f.add('首次启动水位之前'); f.start();
+  assert.equal(f.status().organizeNextAt, null);
+  assert.equal((await f.tick()).status, 'skipped');
+  assert.equal(f.ranges, 0);
+  const evidence = '我们在栈道上听见了雨声。';
+  const cursor = f.add(evidence);
+  const { jobId } = await f.run();
+  f.set({ scheduleEnabled: true });
+  f.set({ scheduleEnabled: false });
+  assert.equal(f.status().pending.trigger, 'manual');
+  assert.equal(f.status().cursor, cursor - 1);
+
+  await assert.rejects(call('reflect', { action: 'finish', jobId }), /先读取/);
+  await assert.rejects(call('reflect', { action: 'pending', jobId: '假的任务' }), /失效/);
+  await assert.rejects(call('write', { action: 'create', content: '非任务写入' }), /jobId/);
+  await assert.rejects(call('manage', { action: 'archive', id: 'M0000000000000001' }), /整理期间/);
+  await assert.rejects(call('owner', { action: 'suggest' }), /整理期间/);
+  const pending = await call('reflect', { action: 'pending', jobId });
+  assert.deepEqual(pending.events.map((event) => event.cursor), [cursor]);
+  assert.equal(pending.reflection, true);
+  const input = { action: 'create', jobId, cursor, evidence, content: '一次雨天散步' };
+  await assert.rejects(call('write', { ...input, jobId: '假的任务' }), /jobId/);
+  await assert.rejects(call('write', { ...input, evidence: '错误摘录' }), /可信原文/);
+  const { id } = await call('write', input);
+  assert.equal(store.raw(id).source, `手动整理 ${jobId} · console:${cursor}`);
+  await assert.rejects(call('write', { ...input, content: '第二条' }), /写入上限/);
+  assert.equal((await call('reflect', { action: 'finish', jobId })).status, 'completed');
+  assert.equal(f.status().cursor, cursor);
+  const logs = f.j.run('jobLogs').filter((record) => record.id === jobId);
+  assert.deepEqual(logs.map(({ source, action, status }) => [source, action, status]), [
+    ['owner', 'manualOrganize', 'completed'], ['owner', 'manualOrganize', 'pending'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(logs), /雨声|栈道/);
+
+  await call('search', { action: 'read', id });
+  await call('search', { action: 'search', query: '雨天散步' });
+  await call('owner', { action: 'suggest', patch: { notes: '栈道观察笔记' }, cursor, evidence });
+  await call('owner', { action: 'read' });
+  await call('reflect', { action: 'commitments' });
+  const commitment = store.run('create', { kind: 'commitment', content: '未来整理观察笔记' });
+  await call('manage', { action: 'set_reminder', id: commitment.id, remindAt: Date.now() + 60_000 });
+  await call('manage', { action: 'reminder_status', id: commitment.id });
+  await call('manage', { action: 'cancel_reminder', id: commitment.id });
+  await call('manage', { action: 'cancel_reminder', id: commitment.id }); // No-op; no lifecycle row.
+  const recorded = operationLogs(f.db, { source: 'model', limit: 100 }).items;
+  const statuses = (category, action) => recorded.filter((row) => row.category === category && row.action === action)
+    .map((row) => row.status).sort();
+  assert.deepEqual(statuses('memory', 'create'), ['failed', 'failed', 'failed', 'failed', 'success']);
+  assert.equal(recorded.find((row) => row.action === 'create' && row.status === 'success').id, id);
+  assert.deepEqual(statuses('memory', 'read'), ['success']);
+  assert.deepEqual(statuses('owner', 'suggest'), ['failed', 'success']);
+  assert.deepEqual(statuses('owner', 'read'), ['success']);
+  assert.deepEqual(statuses('system', 'commitments'), ['success']);
+  assert.deepEqual(statuses('system', 'pending'), ['failed']);
+  assert.deepEqual(statuses('system', 'finish'), ['failed']);
+  assert.deepEqual(statuses('recall', 'recall'), ['local']);
+  assert.deepEqual(statuses('memory', 'search'), []);
+  assert.deepEqual(statuses('reminder', 'setReminder'), ['scheduled']);
+  assert.deepEqual(statuses('memory', 'set_reminder'), []);
+  assert.deepEqual(statuses('reminder', 'cancelReminder'), ['cancelled']);
+  assert.deepEqual(statuses('memory', 'cancel_reminder'), ['success']);
+  assert.deepEqual(statuses('memory', 'reminder_status'), ['success']);
+  assert.doesNotMatch(JSON.stringify(recorded), /雨天散步|雨声|栈道|观察笔记|错误摘录|假的任务/);
+
+  f.start();
+  assert.equal(f.status().cursor, cursor);
+  assert.equal((await f.run()).reason, '达到每日整理上限');
+  f.day();
+  assert.equal((await f.run()).reason, '没有新内容');
+  f.set({ memoryRead: false });
+  f.add('读取未授权期间');
+  const reads = f.ranges;
+  assert.equal((await f.run()).status, 'skipped');
+  assert.equal(f.ranges, reads);
+  f.cfg.memoryRead = true;
+  f.start();
+  assert.equal((await f.run()).reason, '没有新内容');
+});
+
+test('legacy job state and log shape still load conservatively when scheduling is off', async (t) => {
+  const f = fixture(t, { ...enabled, scheduleEnabled: false });
+  f.db.exec('CREATE TABLE job_state(id INTEGER PRIMARY KEY, data TEXT NOT NULL);' +
+    'CREATE TABLE job_logs(at INTEGER NOT NULL, data TEXT NOT NULL);');
+  f.add('原定时授权的水位');
+  const legacy = { id: 'legacy', status: 'completed', mode: 'cognition' };
+  f.db.prepare('INSERT INTO job_state VALUES(1,?)').run(JSON.stringify({ organize: true, cursor: 1, nextAt: null }));
+  f.db.prepare('INSERT INTO job_logs VALUES(?,?)').run(START, JSON.stringify(legacy));
+  const cursor = f.add('上次成功整理之后');
+  f.start();
+  assert.deepEqual(f.j.run('jobLogs'), [legacy]);
+  assert.equal(f.status().cursor, 1);
+  const task = await f.run();
+  assert.deepEqual(f.j.run('pending', task).events.map((event) => event.cursor), [cursor]);
+});
+
 test('manual cancellation and write revocation do not commit the pending batch',async t=>{
-  const f=fixture(t); f.start(); f.add();
+  const f=fixture(t,{...enabled,scheduleEnabled:false}); f.start(); f.add();
   const cancelled=await f.run();
   assert.equal(f.j.run('cancelJob',cancelled).status,'failed');
   assert.equal(f.status().cursor,0);
@@ -162,7 +281,7 @@ test('manual cancellation and write revocation do not commit the pending batch',
 });
 
 test('cognition tools are least-privilege and authorization revocation cancels access immediately',async t=>{
-  const f=fixture(t,{...enabled,jobMode:'cognition'}); f.start(); f.add();
+  const f=fixture(t,{...enabled,scheduleEnabled:false,jobMode:'cognition'}); f.start(); f.add();
   assert.equal((await f.run()).status,'failed');
   assert.equal(f.status().cursor,0);
   let started,finish,aborted;
@@ -198,7 +317,7 @@ test('cognition tools are least-privilege and authorization revocation cancels a
 });
 
 test('reminiscence is opt-in, piggyback only, and invalidated before delivery',async t=>{
-  const f=fixture(t,{reminisceEnabled:true}); f.start();
+  const f=fixture(t,{reminisceEnabled:true,memoryRead:false}); f.start();
   assert.equal((await f.tick()).status,'skipped');
   assert.equal(f.pushed.length,0);
   f.set({memoryRead:true,reminisceDaily:1});

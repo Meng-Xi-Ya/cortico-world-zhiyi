@@ -3,9 +3,11 @@ import { readFile } from 'node:fs/promises';
 // Only serve the source modules requested by the test, with no network fallback.
 export async function loadSourcePage(page, names, html, unexpected) {
   const resources = new Map();
-  for (const name of ['dom.js', 'labels.js', ...names]) {
+  for (const name of new Set(['dom.js', 'labels.js', 'organize.js', 'library-controls.js',
+    'memory-detail.js', 'graph-layout.js', 'log-view.js', ...names])) {
     resources.set('/' + name, await readFile(new URL('../ui/' + name, import.meta.url)));
   }
+  resources.set('/src/trust.js', await readFile(new URL('../src/trust.js', import.meta.url)));
   const origin = 'http://shiyi.test';
   await page.route('**/*', (route) => {
     const url = new URL(route.request().url());

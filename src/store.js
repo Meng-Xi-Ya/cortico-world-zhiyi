@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { kinds } from './config.js';
 import { allowed } from './permissions.js';
-import { DAY } from './time.js';
+import { DAY, beijingDay } from './time.js';
 
 export { DAY };
 export const tiers = Object.freeze(['normal', 'important', 'precious']);
@@ -65,6 +65,12 @@ const canonical = (s) =>
 const flags = ['locked', 'pinned', 'sensitive', 'localOnly', 'suppressed', 'done'];
 const statuses = ['active', 'candidate', 'conflict', 'superseded', 'archived'];
 const edgeTypes = ['related', 'cause', 'next', 'supersedes', 'conflict', 'supports'];
+const eventRelations = ['supplement', 'conflict'];
+const uncheckedSource = '未核实补记';
+const backfillLimit = 0.5;
+const versionId = /^[a-f0-9]{32}$/;
+const newVersion = () => randomUUID().replaceAll('-', '');
+const editedAt = (old, now) => Math.min(8640000000000000, Math.max(now, old.updatedAt + 1));
 const emptyOwner = () => Object.fromEntries(ownerFields.map((k) => [k, '']));
 function cleanOwnerPatch(patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('主人档案格式错误');
@@ -129,6 +135,29 @@ function clean(input) {
   m.restoredAt = stamp(input.restoredAt ?? 0);
   if (input.previous) m.previous = pick(input.previous, statuses);
   if (input.lastEvidence) m.lastEvidence = str(input.lastEvidence, 2000);
+  if (input.historicalEntry === true) m.historicalEntry = true;
+  if (input.confirmationStale === true) m.confirmationStale = true;
+  if (input.backfill !== undefined && typeof input.backfill !== 'boolean') throw Error('补记标记无效');
+  if (input.backfill === true || m.source === uncheckedSource) {
+    if (
+      input.backfill !== true ||
+      m.source !== uncheckedSource ||
+      !(m.status === 'candidate' || (m.status === 'archived' && m.previous === 'candidate')) ||
+      m.pinned || m.evidence || m.lastEvidence || m.provider || m.confirmedAt || m.confirmCount ||
+      m.confidence > backfillLimit
+    ) throw Error('未核实补记不能包含正式状态、置顶或核验证据');
+    m.backfill = true;
+  }
+  if (input.eventRoot !== undefined || input.eventRelation !== undefined || input.eventVersion !== undefined) {
+    if (!validId(input.eventRoot, 'M') || input.eventRoot === m.id) throw Error('无效的同事件主条');
+    m.eventRoot = input.eventRoot;
+    m.eventRelation = pick(input.eventRelation, eventRelations);
+    if (input.eventVersion !== undefined) {
+      if (typeof input.eventVersion !== 'string' || !versionId.test(input.eventVersion))
+        throw Error('无效的同事件版本');
+      m.eventVersion = input.eventVersion;
+    }
+  }
   return m;
 }
 function checkEdge(e, ids) {
@@ -136,10 +165,58 @@ function checkEdge(e, ids) {
   return { from: e.from, to: e.to, type: pick(e.type, edgeTypes) };
 }
 const edgeKey = (e) => `${e.from}:${e.to}:${e.type}`;
+function nextGraph(edges) {
+  const graph = new Map();
+  const add = ({ from, to, type }) => {
+    if (type !== 'next') return;
+    if (!graph.has(from)) graph.set(from, []);
+    graph.get(from).push(to);
+  };
+  for (const e of edges) add(e);
+  return {
+    add,
+    loops({ from, to, type }) {
+      if (type !== 'next') return false;
+      const pending = [to], seen = new Set();
+      while (pending.length) {
+        const key = pending.pop();
+        if (key === from) return true;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        for (const endpoint of graph.get(key) ?? []) pending.push(endpoint);
+      }
+      return false;
+    },
+  };
+}
+// A grouped child keeps all of its source fields and status. Only these three
+// metadata fields are owned by the reversible group operation.
+function withoutEvent({ eventRoot, eventRelation, eventVersion, ...m }) {
+  return m;
+}
+function sameEventChild(m, root, relation) {
+  return { ...m, eventRoot: root.id, eventRelation: relation, eventVersion: newVersion() };
+}
+function updatableEventMember(store, m) {
+  return !m.locked && (active(store.view(m)) || m.status === 'conflict' || (m.backfill && m.status === 'candidate'));
+}
+function requireEventRoot(store, root, childId) {
+  if (root.id === childId) throw Error('不能把记忆合并到自身');
+  if (root.eventRoot) throw Error('同事件子条不能作为主条，请先撤销原归属');
+  if (!updatableEventMember(store, root)) throw Error('同事件主条已锁定或当前不可用');
+}
+function relationPair(from, to) {
+  if (!validId(from, 'M') || !validId(to, 'M') || from === to) throw Error('无效的关联端点');
+  return from < to ? { from, to } : { from: to, to: from };
+}
 function findDuplicate(db, m, norm = canonical(m.content)) {
-  return readRows(db, 'SELECT data FROM memories WHERE canonical=? AND id<>?', norm, m.id).find(
-    (x) => x.kind === m.kind && x.subject === m.subject
-  );
+  const date = (row) => row.occurredAt > 0 && row.occurredAt !== row.createdAt ? beijingDay(row.occurredAt) : null;
+  const day = m.historicalEntry || m.backfill ? date(m) : null;
+  return readRows(db, 'SELECT data FROM memories WHERE canonical=? AND id<>?', norm, m.id).find((x) => {
+    if (x.kind !== m.kind || x.subject !== m.subject) return false;
+    const other = date(x);
+    return day === null || other === null || day === other;
+  });
 }
 export class Store {
   constructor(db, getConfig) {
@@ -163,6 +240,16 @@ export class Store {
       CREATE TABLE IF NOT EXISTS revisions(id TEXT REFERENCES memories ON DELETE CASCADE,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS versions_idx ON revisions(id);
       CREATE TABLE IF NOT EXISTS edges(src TEXT REFERENCES memories ON DELETE CASCADE,dst TEXT REFERENCES memories ON DELETE CASCADE,type TEXT,PRIMARY KEY(src,dst,type));
+      CREATE TABLE IF NOT EXISTS edge_versions(
+        src TEXT,dst TEXT,type TEXT,version TEXT NOT NULL,PRIMARY KEY(src,dst,type),
+        FOREIGN KEY(src,dst,type) REFERENCES edges ON DELETE CASCADE);
+      CREATE TRIGGER IF NOT EXISTS edge_version_insert AFTER INSERT ON edges BEGIN
+        INSERT INTO edge_versions VALUES(new.src,new.dst,new.type,lower(hex(randomblob(16)))); END;
+      INSERT OR IGNORE INTO edge_versions SELECT src,dst,type,lower(hex(randomblob(16))) FROM edges;
+      CREATE TABLE IF NOT EXISTS relation_ignored(
+        src TEXT REFERENCES memories ON DELETE CASCADE,dst TEXT REFERENCES memories ON DELETE CASCADE,
+        PRIMARY KEY(src,dst));
+      CREATE INDEX IF NOT EXISTS memory_event_idx ON memories(json_extract(data,'$.eventRoot'));
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(id UNINDEXED,body,tokenize='trigram');
       CREATE TRIGGER IF NOT EXISTS mi AFTER INSERT ON memories BEGIN INSERT INTO memory_fts(rowid,id,body) VALUES(new.rowid,new.id,json_extract(new.data,'$.title')||' '||json_extract(new.data,'$.content')); END;
       CREATE TRIGGER IF NOT EXISTS md AFTER DELETE ON memories BEGIN DELETE FROM memory_fts WHERE rowid=old.rowid; END;
@@ -208,7 +295,24 @@ export class Store {
     return readRows(this.db, 'SELECT data FROM owner_suggestions ORDER BY rowid DESC');
   }
   edges() {
-    return this.db.prepare('SELECT src AS "from",dst AS "to",type FROM edges').all();
+    return this.db.prepare('SELECT src AS "from",dst AS "to",type,version FROM edge_versions').all();
+  }
+  ignoredRelations() {
+    return this.db.prepare('SELECT src AS "from",dst AS "to" FROM relation_ignored ORDER BY src,dst').all();
+  }
+  ignoreRelation(from, to) {
+    const e = relationPair(from, to);
+    this.db.prepare('INSERT OR IGNORE INTO relation_ignored VALUES(?,?)').run(e.from, e.to);
+    return e;
+  }
+  eventChildren(id) {
+    return readRows(
+      this.db, "SELECT data FROM memories WHERE json_extract(data,'$.eventRoot')=? ORDER BY rowid", id
+    );
+  }
+  eventDetails(id) {
+    const row = this.raw(id), root = row.eventRoot ? this.raw(row.eventRoot) : row;
+    return { id: root.id, items: [root, ...this.eventChildren(root.id)].map((m) => this.view(m)) };
   }
   raw(id) {
     const r = this.db.prepare('SELECT data FROM memories WHERE id=?').get(str(id));
@@ -252,6 +356,10 @@ export class Store {
   save(m, old) {
     const row = clean(m),
       db = this.db;
+    // A same-millisecond edit must not inherit confirmation of the previous wording.
+    if (old?.confirmedAt && row.confirmCount === old.confirmCount &&
+        ['title', 'content', 'summary', 'subject', 'kind', 'occurredAt'].some(k => row[k] !== old[k]))
+      row.confirmationStale = true;
     if (old) db.prepare('INSERT INTO revisions VALUES(?,?)').run(old.id, JSON.stringify(old));
     db.prepare(
       'INSERT INTO memories VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,canonical=excluded.canonical'
@@ -266,6 +374,7 @@ export class Store {
         'replace',
         'purge',
         'restoreVersion',
+        'confirmBackfill',
         'ownerSave',
         'ownerSuggestions',
         'ownerApprove',
@@ -279,16 +388,19 @@ export class Store {
       return readRows(this.db, 'SELECT data FROM revisions WHERE id=? ORDER BY rowid DESC', str(a.id));
     if (action === 'ownerRead') return this.owner();
     if (action === 'ownerSuggestions') return this.ownerSuggestions();
-    if (action === 'export')
+    if (action === 'export') {
+      const ignored = this.ignoredRelations();
       return {
         format: 'shiyi-2',
         exportedAt: Date.now(),
         owner: this.owner(),
         ownerSuggestions: this.ownerSuggestions().reverse(),
         rows: readRows(this.db, 'SELECT data FROM memories'),
-        edges: this.edges(),
+        edges: this.edges().map(({ from, to, type }) => ({ from, to, type })),
         versions: readRows(this.db, 'SELECT data FROM revisions ORDER BY rowid'),
+        ...(ignored.length ? { ignoredRelations: ignored } : {}),
       };
+    }
     return transaction(this.db, () => this.modify(action, a, admin));
   }
   modify(action, a, admin) {
@@ -315,12 +427,40 @@ export class Store {
       if (x.locked || y.locked) throw Error('记忆已锁定');
       const e = checkEdge(a, new Set([x.id, y.id]));
       if (e.type === 'supersedes') throw Error('请用替代操作建立新旧关系');
-      db.prepare(
-        action === 'link'
-          ? 'INSERT OR IGNORE INTO edges VALUES(?,?,?)'
-          : 'DELETE FROM edges WHERE src=? AND dst=? AND type=?'
-      ).run(e.from, e.to, e.type);
-      return e;
+      const get = db.prepare('SELECT version FROM edge_versions WHERE src=? AND dst=? AND type=?');
+      const key = [e.from, e.to, e.type], version = get.get(...key)?.version;
+      if (action === 'unlink') {
+        if (a.version !== undefined && (!version || a.version !== version)) throw Error('关联已变更，请刷新后撤销');
+        db.prepare('DELETE FROM edges WHERE src=? AND dst=? AND type=?').run(...key);
+        return { ...e, ...(version ? { version } : {}) };
+      }
+      // A recommendation was generated only for an unlinked pair. Do not
+      // hand out an undo for a relationship someone else made after that scan.
+      if (a.requireNew === true && db.prepare(
+        'SELECT 1 FROM edges WHERE (src=? AND dst=?) OR (src=? AND dst=?) LIMIT 1'
+      ).get(e.from, e.to, e.to, e.from))
+        throw Error('关联已存在，请刷新');
+      if (version) return { ...e, version };
+      if (e.type === 'next' && nextGraph(this.edges()).loops(e)) throw Error('后续关联不能形成循环');
+      db.prepare('INSERT INTO edges VALUES(?,?,?)').run(...key);
+      return { ...e, version: get.get(...key).version };
+    }
+    if (action === 'mergeEvent' || action === 'unmergeEvent') {
+      const root = this.raw(a.id), child = this.raw(a.to);
+      if (root.locked || child.locked) throw Error('记忆已锁定，请先在面板解锁');
+      if (action === 'unmergeEvent') {
+        if (child.eventRoot !== root.id || (a.version !== undefined && a.version !== child.eventVersion))
+          throw Error('同事件归属已变更，请刷新后撤销');
+        this.save(withoutEvent(child), child);
+        return { id: root.id, to: child.id };
+      }
+      requireEventRoot(this, root, child.id);
+      if (!updatableEventMember(this, child)) throw Error('同事件子条当前不可用');
+      if (child.eventRoot) throw Error('子条已在同事件组内，请先撤销原归属');
+      if (this.eventChildren(child.id).length) throw Error('另一个同事件主条不能直接作为子条');
+      const relation = pick(a.relation === undefined ? 'supplement' : a.relation, eventRelations);
+      const next = this.save(sameEventChild(child, root, relation), child);
+      return { id: root.id, to: child.id, relation, version: next.eventVersion };
     }
     const old = action === 'create' ? null : this.raw(a.id);
     if (old?.locked && !(admin && action === 'update' && a.locked === false))
@@ -328,8 +468,9 @@ export class Store {
     if (action === 'restoreVersion') {
       const prior = Number.isSafeInteger(a.index) && this.run('history', a)[a.index];
       if (!prior) throw Error('版本不存在');
+      if (prior.backfill && !old.backfill) throw Error('不能把未核实版本恢复为正式记忆，请保留它作为历史');
       // Revert content, not usage counters, protections or supersession state.
-      const restored = { ...old, updatedAt: now };
+      const restored = { ...old, updatedAt: old.backfill ? editedAt(old, now) : now };
       for (const field of [
         'title',
         'content',
@@ -346,14 +487,59 @@ export class Store {
       ])
         restored[field] = prior[field];
       for (const flag of ['sensitive', 'localOnly', 'suppressed']) restored[flag] ||= prior[flag];
+      if (old.backfill) {
+        restored.evidence = '';
+        restored.confidence = Math.min(backfillLimit, restored.confidence);
+      }
       const dup = findDuplicate(db, restored);
       if (dup) throw Error('记忆重复：' + dup.id);
       return this.save(restored, old);
     }
     if (action === 'purge') {
+      for (const child of this.eventChildren(old.id)) this.save(withoutEvent(child), child);
       db.prepare('DELETE FROM memories WHERE id=?').run(old.id);
       return { deleted: old.id };
     }
+    if (action === 'confirmBackfill' || action === 'verifyBackfill') {
+      if (!old.backfill || old.status !== 'candidate') throw Error('只有当前未核实补记可以确认');
+      if (a.expectedUpdatedAt !== undefined && a.expectedUpdatedAt !== old.updatedAt)
+        throw Error('补记已改动，请刷新后确认');
+      const next = { ...old, status: 'active', updatedAt: now, confirmedAt: now };
+      delete next.backfill;
+      delete next.confirmationStale;
+      if (action === 'confirmBackfill') {
+        next.source = '主人面板确认的补记';
+      } else {
+        const evidence = str(a.evidence ?? '', 2000);
+        if (!evidence) throw Error('补记核实需要新的可信原话');
+        const histories = [old, ...this.run('history', { id: old.id })];
+        if (histories.some((m) => m.lastEvidence === evidence || m.evidence === evidence))
+          throw Error('此依据已使用');
+        next.summary = '';
+        next.title = '';
+        for (const key of ['content', 'title', 'summary', 'occurredAt', 'provider'])
+          if (a[key] !== undefined) next[key] = a[key];
+        next.source = '可信原话核实的补记';
+        if (a.eventKey !== undefined) {
+          const match = typeof a.eventKey === 'string' && /^(console|desktop-pet):([1-9]\d{0,15})$/.exec(a.eventKey);
+          if (!match || match[1] !== next.provider || !Number.isSafeInteger(Number(match[2])))
+            throw Error('补记核实的原话来源无效');
+          next.source += ' · ' + a.eventKey;
+        }
+        next.evidence = evidence;
+        next.mood = '';
+        next.tags = [];
+        next.confirmCount++;
+        next.confidence = Math.min(1, next.confidence + 0.1);
+      }
+      const norm = canonical(str(next.content, 16000));
+      if (!norm) throw Error('请填写记忆正文');
+      const dup = findDuplicate(db, next, norm);
+      if (dup) throw Error('记忆重复：' + dup.id);
+      return this.save(next, old);
+    }
+    if (old?.backfill && ['confirm', 'supersede', 'complete', 'cancel'].includes(action))
+      throw Error('未核实补记需要主人确认或可信的新原话，不能执行此操作');
     const fresh = !old || action === 'supersede';
     const m = fresh
       ? {
@@ -380,7 +566,7 @@ export class Store {
           suppressed: old?.suppressed ?? false,
         }
       : { ...old };
-    m.updatedAt = now;
+    m.updatedAt = old?.backfill ? editedAt(old, now) : now;
     switch (action) {
       case 'create':
       case 'update':
@@ -414,9 +600,24 @@ export class Store {
           }
         }
         if (fresh && !admin && a.source) m.source = a.source;
-        if (['candidate', 'conflict'].includes(a.status)) m.status = a.status;
-        if (admin && a.status === 'active' && ['candidate', 'conflict'].includes(m.status))
-          m.status = 'active';
+        if (action === 'create' && (a.backfill === true || (!admin && a.historicalEntry === true)))
+          m.historicalEntry = true;
+        if ((action === 'create' && a.backfill === true) || old?.backfill) {
+          m.backfill = true;
+          m.source = uncheckedSource;
+          m.pinned = false;
+          m.evidence = '';
+          m.provider = '';
+          if (Number.isFinite(m.confidence)) m.confidence = Math.min(backfillLimit, m.confidence);
+          if (action === 'create') {
+            m.status = 'candidate';
+            m.occurredAt = a.occurredAt ?? 0;
+          }
+        } else {
+          if (['candidate', 'conflict'].includes(a.status)) m.status = a.status;
+          if (admin && a.status === 'active' && ['candidate', 'conflict'].includes(m.status))
+            m.status = 'active';
+        }
         const norm = canonical(str(m.content, 16000));
         if (!norm) throw Error('请填写记忆正文');
         pick(m.subject, subjects);
@@ -443,6 +644,7 @@ export class Store {
           throw Error('此依据已使用');
         m.lastEvidence = evidence;
         m.confirmedAt = now;
+        delete m.confirmationStale;
         m.confirmCount++;
         m.status = 'active';
         m.confidence = Math.min(1, m.confidence + 0.1);
@@ -477,7 +679,15 @@ export class Store {
       default:
         throw Error('不支持的记忆操作');
     }
-    const result = this.save(m, fresh ? null : old);
+    let final = m;
+    if (action === 'create' && !admin && (a.eventRoot !== undefined || a.eventRelation !== undefined)) {
+      const root = this.raw(a.eventRoot);
+      requireEventRoot(this, root, m.id);
+      if (!updatableEventMember(this, m)) throw Error('同事件子条当前不可用');
+      const relation = pick(a.eventRelation === undefined ? 'supplement' : a.eventRelation, eventRelations);
+      final = sameEventChild(m, root, relation);
+    }
+    const result = this.save(final, fresh ? null : old);
     if (action === 'supersede') {
       if (old.status !== 'active') throw Error('仅能替代当前有效条目');
       this.save({ ...old, status: 'superseded', updatedAt: now }, old);
@@ -495,14 +705,23 @@ export class Store {
       suggestions = data.ownerSuggestions.map(cleanSuggestion);
     const rows = data.rows.map(clean),
       versions = data.versions.map(clean),
-      mids = new Set(rows.map((m) => m.id));
+      byId = new Map(rows.map((m) => [m.id, m])),
+      mids = new Set(byId.keys());
     if (
       mids.size !== rows.length ||
       new Set(suggestions.map((s) => s.id)).size !== suggestions.length ||
       versions.some((v) => !mids.has(v.id))
     )
       throw Error('备份包含重复或无效引用');
+    if (rows.some((m) => m.eventRoot && (!byId.has(m.eventRoot) || byId.get(m.eventRoot).eventRoot)))
+      throw Error('备份包含无效或嵌套的同事件归属');
     const edges = data.edges.map((e) => checkEdge(e, mids));
+    if (data.ignoredRelations !== undefined && !Array.isArray(data.ignoredRelations))
+      throw Error('备份中的已忽略关联无效');
+    const ignored = (data.ignoredRelations ?? []).map((pair) => {
+      if (!mids.has(pair?.from) || !mids.has(pair?.to)) throw Error('备份中的已忽略关联端点无效');
+      return relationPair(pair.from, pair.to);
+    });
     const existing = new Map(
       (replace ? [] : readRows(this.db, 'SELECT data FROM memories')).map((m) => [m.id, m])
     );
@@ -510,7 +729,6 @@ export class Store {
     const knownSuggestions = new Set(replace ? [] : this.ownerSuggestions().map((s) => s.id));
     const insertSuggestions = suggestions.filter((s) => !knownSuggestions.has(s.id));
     const merged = Object.fromEntries(ownerFields.map((k) => [k, current[k] || owner[k]]));
-    const insert = rows.filter((m) => !existing.has(m.id));
     // Reuse a local endpoint only if it still represents the same memory.
     const conflicting = new Set(
       rows
@@ -522,8 +740,22 @@ export class Store {
         })
         .map((m) => m.id)
     );
-    const seenEdges = new Set((replace ? [] : this.edges()).map(edgeKey)),
-      insertEdges = [];
+    let skippedEventLinks = 0;
+    const insert = rows.filter((m) => !existing.has(m.id)).map((m) => {
+      if (!m.eventRoot) return m;
+      const localRoot = existing.get(m.eventRoot), originalRoot = byId.get(m.eventRoot);
+      // Do not attach imported children to a locally edited or re-grouped root.
+      if (
+        conflicting.has(m.eventRoot) || localRoot?.eventRoot ||
+        (localRoot && !!localRoot.backfill !== !!originalRoot.backfill)
+      ) {
+        skippedEventLinks++;
+        return withoutEvent(m);
+      }
+      return sameEventChild(m, originalRoot, m.eventRelation);
+    });
+    const localEdges = replace ? [] : this.edges(), seenEdges = new Set(localEdges.map(edgeKey));
+    const graph = nextGraph(localEdges), insertEdges = [];
     let duplicateEdges = 0,
       skippedEdges = 0;
     for (const e of edges) {
@@ -536,9 +768,20 @@ export class Store {
         duplicateEdges++;
         continue;
       }
+      if (graph.loops(e)) {
+        skippedEdges++;
+        continue;
+      }
+      graph.add(e);
       seenEdges.add(key);
       insertEdges.push(e);
     }
+    const knownIgnored = new Set((replace ? [] : this.ignoredRelations()).map(({ from, to }) => `${from}/${to}`));
+    const insertIgnored = ignored.filter(({ from, to }) => {
+      if (conflicting.has(from) || conflicting.has(to) || knownIgnored.has(`${from}/${to}`)) return false;
+      knownIgnored.add(`${from}/${to}`);
+      return true;
+    });
     if (!preview) {
       if (replace) this.db.exec('DELETE FROM memories;DELETE FROM owner_suggestions');
       this.setOwner(merged);
@@ -550,6 +793,7 @@ export class Store {
           this.db.prepare('INSERT INTO revisions VALUES(?,?)').run(v.id, JSON.stringify(v));
       for (const e of insertEdges)
         this.db.prepare('INSERT INTO edges VALUES(?,?,?)').run(e.from, e.to, e.type);
+      for (const e of insertIgnored) this.ignoreRelation(e.from, e.to);
     }
     return {
       added: insert.length,
@@ -560,6 +804,8 @@ export class Store {
       ownerFields: ownerFields.filter((k) => merged[k] !== current[k]).length,
       ownerSuggestions: insertSuggestions.length,
       preview: !!preview,
+      ...(skippedEventLinks ? { skippedEventLinks } : {}),
+      ...(insertIgnored.length ? { ignoredRelations: insertIgnored.length } : {}),
     };
   }
 }

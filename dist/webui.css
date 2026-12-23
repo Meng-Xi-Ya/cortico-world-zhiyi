@@ -274,16 +274,56 @@
 .sy .sa-row:last-child {
   padding-bottom: 0;
 }
-.sy .sa-row summary {
+.sy .sa-row > summary {
   cursor: pointer;
   overflow-wrap: anywhere;
   font-weight: 550;
 }
-.sy .sa-row[open] summary {
+.sy .sa-row[open] > summary {
   margin-bottom: 9px;
 }
 .sy .sa-row p {
   margin: 4px 0;
+}
+.sy .sa-log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.sy .sa-log-filters .sa-field {
+  flex: 1 1 120px;
+  max-width: 230px;
+}
+.sy .sa-log-entry > summary > * {
+  margin-inline-end: 8px;
+}
+.sy .sa-log-entry > summary > .sy-pill {
+  margin-block: 1px;
+}
+.sy .sa-log-time {
+  display: inline-block;
+}
+.sy .sa-log-detail {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+  padding-inline-start: 14px;
+}
+.sy .sa-log-hit {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.sy .sa-log-history > .sa-body {
+  gap: 8px;
+}
+.sy .sa-log-revision > div {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sy .sa-log-revision + .sa-log-revision {
+  border-top: 1px solid var(--sy-line);
+  padding-top: 8px;
 }
 .sy .sa-status {
   border: 1px solid var(--sy-line);
@@ -502,10 +542,12 @@
 .sy .sl-notice:empty {
   display: none !important;
 }
-.sy .sl-library {
+.sy .sl-library,
+.sy .sl-dialog {
   --sl-titlebar-bottom:max(var(--titlebar-height,0px),env(safe-area-inset-top,0px),calc(env(titlebar-area-y,0px) + env(titlebar-area-height,0px)));
 }
-.sy .sl-library .sl-btn {
+.sy .sl-library .sl-btn,
+.sy .sl-dialog .sl-btn {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -730,6 +772,10 @@
 .sy .sl-entry + .sl-entry {
   border-top: 1px solid var(--sy-line);
 }
+.sy .sl-event-list {
+  flex: 1;
+  padding-bottom: 9px;
+}
 .sy .sl-btn.sl-line {
   display: grid;
   flex: 1;
@@ -759,6 +805,10 @@
   border: none;
   display: grid;
   justify-items: end;
+}
+.sy .sl-line .sl-list-source {
+  max-width: 17em;
+  overflow-wrap: anywhere;
 }
 .sy .sl-check {
   display: inline-flex;
@@ -818,7 +868,9 @@
   border-bottom: 1px solid var(--sy-line);
   background: var(--sy-card);
 }
-.sy .sl-library .sl-text {
+.sy .sl-library .sl-text,
+.sy .sl-dialog .sl-text,
+.sy .sl-event-preview .sl-text {
   white-space: pre-wrap;
   font-size: 14px;
   line-height: 1.8;
@@ -837,6 +889,20 @@
 }
 .sy .sl-dialog .sl-data dd {
   font-size: 13px;
+  margin: 0;
+}
+.sy .sl-event-preview {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16em), 1fr));
+}
+.sy .sl-event-preview .sl-data {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  gap: 4px 9px;
+  margin: 0;
+}
+.sy .sl-event-preview .sl-data dd {
   margin: 0;
 }
 .sy .sl-box {
@@ -1102,7 +1168,7 @@
   pointer-events: none;
 }
 .sy .sl-belongs {
-  opacity: 0.24;
+  opacity: 0.085;
   pointer-events: none;
 }
 .sy .sl-edge-supports {
@@ -1166,14 +1232,14 @@
   opacity: 0.12;
 }
 .sy .sl-belongs.sl-wash {
-  opacity: 0.05;
+  opacity: 0.025;
 }
 .sy .sl-edge.sl-lit {
   opacity: 0.95;
   stroke-width: 2.8;
 }
 .sy .sl-belongs.sl-lit {
-  opacity: 0.6;
+  opacity: 0.34;
   stroke-width: 1.3;
 }
 .sy .sl-tooltip {
@@ -1264,7 +1330,8 @@
   .sy .sl-filters .sl-input:last-child {
     grid-column: 1/-1;
   }
-  .sy .sl-top > .sl-row {
+  .sy .sl-top > .sl-row,
+  .sy .sl-library-actions {
     gap: 5px;
   }
   .sy .sl-tabs .sl-btn {
@@ -1292,6 +1359,9 @@
 }
 .sy .sl-graph-header > button {
   margin-left: auto;
+}
+.sy .sl-edge.sl-bridge:not(.sl-lit) {
+  opacity: 0.12;
 }
 
 /* ui/motion.css */

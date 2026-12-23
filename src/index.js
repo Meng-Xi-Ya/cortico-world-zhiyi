@@ -11,25 +11,34 @@ import {
 } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { randomUUID, createHmac } from 'node:crypto';
-import { defaults, KEY, RERANK_KEY, validate } from './config.js';
-import { prepareDatabase, legacySettings, pendingKey, warningKey } from './migration.js';
+import { configOf, hostDefaults, KEY, RERANK_KEY, validate } from './config.js';
+import { prepareDatabase, prepareSettings, finishLegacySettings, pendingKey, warningKey } from './migration.js';
 import { Store, active, eligible, transaction } from './store.js';
 import { DAY, beijingDay } from './time.js';
 import { Quality } from './quality.js';
 import { Recall, eligibleForProactive } from './recall.js';
 import { Jobs } from './jobs.js';
+import { Reminders } from './reminders.js';
+import { relationCandidates, ignoreRelation } from './relations.js';
+import { eventAction } from './events.js';
 import { allowed } from './permissions.js';
 import { tools, declarations } from './tools.js';
 import { duplicatePage } from './similarity.js';
+import { initLogs, recordOperation, operationLogs, clearOperationLogs, pruneOperationLogs } from './logs.js';
+
+const auditActions = new Map(Object.entries({
+  memory: 'create update archive restore restoreVersion confirm supersede supplement complete cancel link unlink suppress purge mergeEvent unmergeEvent ignoreRelation confirmBackfill qualityMerge qualityRestore',
+  owner: 'ownerSave ownerApprove ownerReject',
+  system: 'saveSettings storeKey storeRerankKey backup restoreBackup import export',
+}).flatMap(([category, names]) => names.split(' ').map(name => [name, category])));
 
 const panels = [
   ['library', '记忆库'],
   ['owner', '主人档案'],
   ['quality', '记忆质量'],
-  ['logs', '召回记录'],
-  ['jobs', '记忆整理'],
-  ['model', '模型设置'],
   ['settings', '系统设置'],
+  ['model', '模型设置'],
+  ['logs', '操作日志'],
 ].map(([id, title]) => ({ id, title }));
 const prompt = {
   key: 'worlds.zhiyi.envPrompt',
@@ -48,20 +57,13 @@ const beforeClose = (fn) =>
     .then(fn)
     .catch(() => {});
 const migrationRetry = '旧版权限和设置尚未继承，下次启动织忆时会重试。请在系统设置中核对权限。';
-function configOf(ctx) {
-  const schema = defaults(),
-    input = {};
-  for (const k of Object.keys(schema)) if (k !== 'enabled' && ctx.cfg[k] !== undefined) input[k] = ctx.cfg[k];
-  const cfg = validate(schema, input);
-  delete cfg.enabled;
-  return cfg;
-}
 class Zhiyi {
   id = 'zhiyi';
   running = false;
   constructor(ctx) {
     this.ctx = ctx;
-    this.cfg = configOf(ctx);
+    this.cfg = configOf(ctx.cfg);
+    this.saving = Promise.resolve();
   }
   tools() {
     return tools(this);
@@ -74,7 +76,49 @@ class Zhiyi {
       invoke: async (panel, method, args = []) => {
         if (!panels.some((p) => p.id === panel)) throw Error('未知织忆面板');
         if (!this.running) throw Error('织忆尚未启用，请先在 World 扩展中启用');
-        if (panel === 'quality') return this.quality.run(method, args[0] ?? {});
+        if (method === 'operationLogs' || method === 'clearOperationLogs') {
+          if (panel !== 'logs') throw Error('请在操作日志页管理记录');
+          if (method === 'clearOperationLogs') {
+            if (args[0]?.confirm !== true) throw Error('请确认清空操作日志');
+            return clearOperationLogs(this.db);
+          }
+          pruneOperationLogs(this.db, this.cfg.logDays);
+          return operationLogs(this.db, args[0] ?? {});
+        }
+        const input = args[0] ?? {};
+        const category = auditActions.get(method);
+        const db = this.db;
+        let result, status = 'failed';
+        try {
+          result = await this.panelCall(panel, method, args);
+          status = 'success';
+          return result;
+        } finally {
+          if (category && db?.isOpen && !(method === 'import' && input.preview === true)) {
+            try {
+              recordOperation(db, { category, source: 'owner', action: method, status,
+                id: result?.id ?? input.id ?? input.from ?? input.mainId });
+            } catch { this.host?.log?.warn?.('织忆操作日志写入失败'); }
+          }
+        }
+      },
+    };
+  }
+  async panelCall(panel, method, args) {
+        if (panel === 'quality' && method === 'update') {
+          const input = args[0] ?? {};
+          const old = this.store.raw(input.id);
+          if (!old.backfill || old.locked || old.status !== 'candidate' || input.expectedUpdatedAt !== old.updatedAt)
+            throw Error('补记已变更或不可编辑，请刷新后重试');
+          const { id, title, content, occurredAt } = input;
+          return this.invoke('update', { id, title, content, occurredAt });
+        }
+        if (panel === 'quality' && !['history', 'confirmBackfill', 'reviewQueue', 'relationCandidates', 'ignoreRelation', 'link', 'unlink',
+          'mergeEvent', 'unmergeEvent', 'eventDetails'].includes(method)) {
+          const result = await this.quality.run(method, args[0] ?? {});
+          if (method === 'qualityMerge' || method === 'qualityRestore') this.reminders?.changed();
+          return result;
+        }
         if (method === 'clearData') {
           if (panel !== 'settings' || args[0]?.confirm !== '清空织忆数据')
             throw Error('请在系统设置确认清空');
@@ -87,13 +131,13 @@ class Zhiyi {
               'DELETE FROM memories;DELETE FROM owner;DELETE FROM owner_suggestions;DELETE FROM writes;DELETE FROM recall_logs;DELETE FROM job_logs'
             );
             this.jobs.resetProactive();
+            this.reminders.reset();
+            clearOperationLogs(this.db);
           });
           this.quality.previews.clear();
           return backup;
         }
         return this.invoke(method, args[0] ?? {});
-      },
-    };
   }
   envPromptVars() {
     if (!this.running) return null;
@@ -126,8 +170,10 @@ class Zhiyi {
   async start(host) {
     if (this.running) throw Error('织忆已经启动');
     this.host = host;
-    this.cfg = configOf(this.ctx);
     this.cancel = new AbortController();
+    const prepared = await prepareSettings(this.ctx, this.cancel.signal);
+    this.cfg = prepared.cfg;
+    this.settingsWarning = prepared.warning;
     const dir = resolve(this.ctx.dataDir, 'zhiyi');
     this.backupDir = join(dir, 'backups');
     mkdirSync(this.backupDir, { recursive: true, mode: 0o700 });
@@ -142,34 +188,27 @@ class Zhiyi {
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS writes(ts INTEGER,evidence TEXT,exempt INTEGER);`);
       db.prepare("INSERT OR IGNORE INTO meta VALUES('localScope',?)").run(randomUUID());
-      if (this.getMeta(pendingKey) === '1') {
+      const legacy = await finishLegacySettings(this.ctx, db, this.cfg, () => {
         if (!this.backups().some((n) => n.startsWith('legacy-'))) this.backup('legacy');
-        try {
-          const { patch, next, skipped } = legacySettings(this.ctx, this.cfg);
-          if (Object.keys(patch).length) await this.ctx.persist(patch);
-          transaction(db, () => {
-            if (skipped.length)
-              this.setMeta(
-                warningKey,
-                `部分旧版设置无效或因依赖的限制无效而未继承：${skipped.join('、')}。请核对当前设置。`
-              );
-            else db.prepare('DELETE FROM meta WHERE k=?').run(warningKey);
-            db.prepare('DELETE FROM meta WHERE k=?').run(pendingKey);
-          });
-          this.cfg = next;
-        } catch {
-          this.host.log?.warn?.(`织忆：${migrationRetry}`);
-        }
-      }
+      }, this.cancel.signal);
+      this.cfg = legacy.cfg;
+      if (legacy.pending) this.host.log?.warn?.(`织忆：${migrationRetry}`);
       this.quality = new Quality(this.store);
       this.recall = new Recall(db, this.store, config, () => this.boundKey());
       this.recall.getRerankKey = () => this.boundRerankKey();
       this.jobs = new Jobs({ db, store: this.store, getConfig: config, host });
+      this.reminders = new Reminders(this);
+      initLogs(db);
       this.running = true;
       await this.jobs.start();
+      this.reminders.start();
       this.maintenance = setInterval(() => this.tick(), 3600000);
       this.maintenance.unref?.();
-      this.tick();
+      // First run of this settings policy: leave indexing and archival to the normal timer.
+      if (!legacy.pending && !this.settingsWarning) {
+        if (this.getMeta('settings:independent-v1') === '1') this.tick();
+        else this.setMeta('settings:independent-v1', '1');
+      }
     } catch (error) {
       await this.stop();
       throw error;
@@ -179,6 +218,9 @@ class Zhiyi {
     this.running = false;
     clearInterval(this.maintenance);
     this.cancel?.abort();
+    await this.saving;
+    await beforeClose(() => this.reminders?.stop());
+    this.reminders = null;
     await beforeClose(() => this.jobs?.stop());
     if (this.inProgress) await this.inProgress;
     if (this.db?.isOpen) this.db.close();
@@ -251,7 +293,9 @@ class Zhiyi {
           this.backup('auto');
           this.setMeta('backupDay', String(today));
         }
-        this.store.maintain();
+        const { archived, purged } = this.store.maintain();
+        if (archived || purged) recordOperation(this.db, { category: 'system', source: 'system', action: 'maintenance', status: 'success' });
+        pruneOperationLogs(this.db, this.cfg.logDays);
         this.db.prepare('DELETE FROM writes WHERE ts<?').run(Date.now() - 2 * DAY);
         await this.recall.run('prune');
         if (this.running && allowed(this.cfg, 'index'))
@@ -293,7 +337,7 @@ class Zhiyi {
       ...structuredClone(this.cfg),
       keySet: !!this.boundKey(),
       rerankKeySet: !!this.boundRerankKey(),
-      migrationWarning,
+      migrationWarning: [this.settingsWarning, migrationWarning].filter(Boolean).join(' '),
     };
   }
   backups() {
@@ -324,35 +368,33 @@ class Zhiyi {
     return { name };
   }
   async invoke(action, a) {
+    if (action === 'relationCandidates') {
+      const store = this.store;
+      return relationCandidates(this, a, () => {
+        if (!this.running || this.store !== store) throw Error('织忆已重启，请重新扫描');
+      });
+    }
+    if (action === 'ignoreRelation') return ignoreRelation(this, a);
+    if (['mergeEvent', 'unmergeEvent', 'eventDetails', 'confirmBackfill'].includes(action)) {
+      const result = eventAction(this, action, a, true);
+      if (action !== 'eventDetails') this.reminders.changed();
+      return result;
+    }
+    if (['setReminder', 'snoozeReminder', 'cancelReminder', 'reminderStatus'].includes(action))
+      return this.reminders.run(action, a);
     if (!a || typeof a !== 'object' || Array.isArray(a)) throw Error('面板参数无效');
     switch (action) {
       case 'readSettings':
         return this.settings();
       case 'saveSettings': {
-        const previous = this.cfg,
-          patch = {};
-        // Validate the new destination before applying the enable flags. Clearing an active field is valid.
-        const next = validate({ ...previous, embeddingEnabled: false, rerankEnabled: false }, a);
-        const vectorEndpoint = next.baseUrl !== previous.baseUrl || next.provider !== previous.provider;
-        const rankEndpoint = next.rerankUrl !== previous.rerankUrl;
-        for (const [key, changed] of [
-          ['embeddingEnabled', vectorEndpoint || next.model !== previous.model],
-          ['rerankEnabled', rankEndpoint || next.rerankModel !== previous.rerankModel],
-        ]) {
-          if (previous[key] && changed) next[key] = false;
-          else if (!Object.hasOwn(a, key)) next[key] = previous[key];
-        }
-        for (const k of Object.keys(next))
-          if (JSON.stringify(next[k]) !== JSON.stringify(previous[k])) patch[k] = next[k];
-        if (Object.keys(patch).length) {
-          this.ctx.persist(patch);
-          this.cfg = next;
-          if (vectorEndpoint) this.db.prepare("DELETE FROM meta WHERE k='endpoint'").run();
-          if (rankEndpoint) this.db.prepare("DELETE FROM meta WHERE k='rerankEndpoint'").run();
-          this.recall.configChanged();
-          this.jobs.changed(patch);
-        }
-        return this.settings();
+        const signal = this.cancel.signal;
+        const requested = structuredClone(a);
+        const save = this.saving.then(() => {
+          signal.throwIfAborted();
+          return this.saveSettings(requested, signal);
+        });
+        this.saving = save.catch(() => {});
+        return save;
       }
       case 'storeRerankKey': {
         if (!this.cfg.rerankUrl) throw Error('请先保存精排接口地址');
@@ -397,7 +439,8 @@ class Zhiyi {
         );
         signal.throwIfAborted();
         const groups = [
-          ['待确认与冲突', rows.filter((m) => ['candidate', 'conflict'].includes(m.status))],
+          ['待确认与冲突', rows.filter((m) => ['candidate', 'conflict'].includes(m.status))
+            .sort((a, b) => Number(!!b.backfill) - Number(!!a.backfill) || b.updatedAt - a.updatedAt)],
           ['逐渐淡忘', rows.filter((m) => ['fuzzy', 'faded'].includes(m.status))],
           ['有效期已过', rows.filter((m) => m.status === 'expired')],
           [
@@ -417,7 +460,7 @@ class Zhiyi {
           complete: matches.complete,
           truncated: matches.truncated,
           items: matches.items.map((p) => ({
-            id: p.from + ' / ' + p.to,
+            id: p.from + ' / ' + p.to, from: p.from, to: p.to,
             title: `${p.similarity} · ${byId.get(p.from)} ↔ ${byId.get(p.to)}`,
           })),
         });
@@ -430,7 +473,6 @@ class Zhiyi {
       case 'reindex':
       case 'vectorStatus':
       case 'recallLogs':
-      case 'clearLogs':
         return this.recall.run(action, { ...a, signal: this.cancel.signal });
       case 'jobStatus':
       case 'jobLogs':
@@ -447,7 +489,11 @@ class Zhiyi {
         const data = JSON.parse(readFileSync(this.checkedBackup(a.name), 'utf8'));
         this.store.run('replace', { data, preview: true }, true);
         this.backup('before');
-        const report = this.store.run('replace', { data }, true);
+        const report = transaction(this.db, () => {
+          const result = this.store.modify('replace', { data }, true);
+          this.reminders.reset();
+          return result;
+        });
         this.quality.previews.clear();
         this.jobs.resetProactive();
         this.recall.configChanged();
@@ -459,7 +505,9 @@ class Zhiyi {
           this.store.run('import', { data: a.data, preview: true }, true);
           this.backup('before');
         }
-        return this.store.run('import', a, true);
+        const result = this.store.run('import', a, true);
+        if (!a.preview) this.reminders.changed();
+        return result;
       case 'ownerRead':
       case 'ownerSave':
       case 'ownerSuggestions':
@@ -482,20 +530,56 @@ class Zhiyi {
       case 'unlink':
       case 'suppress':
       case 'purge':
-        return this.store.run(action, a, true);
+        {
+          const result = this.store.run(action, a, true);
+          if (['update', 'restoreVersion', 'archive', 'restore', 'purge', 'complete', 'cancel', 'supersede', 'suppress'].includes(action))
+            this.reminders.changed();
+          return result;
+        }
       default:
         throw Error('未知的织忆操作');
     }
+  }
+  async saveSettings(a, signal) {
+    const previous = this.cfg, patch = {};
+    const next = validate({ ...previous, embeddingEnabled: false, rerankEnabled: false }, a);
+    const vectorEndpoint = next.baseUrl !== previous.baseUrl || next.provider !== previous.provider;
+    const rankEndpoint = next.rerankUrl !== previous.rerankUrl;
+    for (const [key, changed] of [
+      ['embeddingEnabled', vectorEndpoint || next.model !== previous.model],
+      ['rerankEnabled', rankEndpoint || next.rerankModel !== previous.rerankModel],
+    ]) {
+      if (previous[key] && changed) next[key] = false;
+      else if (!Object.hasOwn(a, key)) next[key] = previous[key];
+    }
+    for (const k of Object.keys(next))
+      if (JSON.stringify(next[k]) !== JSON.stringify(previous[k])) patch[k] = next[k];
+    if (!Object.keys(patch).length) return this.settings();
+    await this.ctx.persist(patch);
+    signal.throwIfAborted();
+    this.cfg = next;
+    if (vectorEndpoint) this.db.prepare("DELETE FROM meta WHERE k='endpoint'").run();
+    if (rankEndpoint) this.db.prepare("DELETE FROM meta WHERE k='rerankEndpoint'").run();
+    this.recall.configChanged();
+    this.jobs.changed(patch);
+    if (next.logDays < previous.logDays) pruneOperationLogs(this.db, next.logDays);
+    this.reminders.changed();
+    return this.settings();
   }
 }
 export default {
   id: 'zhiyi',
   label: '织忆',
-  defaults,
+  defaults: hostDefaults,
   create: (ctx) => new Zhiyi(ctx),
   describe: {
     tools: declarations,
     events: [
+      {
+        type: 'zhiyi.reminder',
+        trigger: 'flush',
+        description: { zh: '到时向会话提交约定提醒。', en: 'Deliver a due reminder to the conversation.' },
+      },
       {
         type: 'zhiyi.organize',
         description: { zh: '回顾增量经历并整理记忆。', en: 'Review new experiences and maintain memories.' },

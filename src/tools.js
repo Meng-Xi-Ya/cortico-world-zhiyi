@@ -2,7 +2,15 @@ import { kinds } from './config.js';
 import { active, ownerFields, subjects, tiers } from './store.js';
 import { beijingMidnight } from './time.js';
 import { duplicatePage } from './similarity.js';
-import { allowed, requirePermission, trustedText } from './permissions.js';
+import { allowed, requirePermission } from './permissions.js';
+import { eventAction } from './events.js';
+import { findExisting, ignoreRelation, relationCandidates } from './relations.js';
+import { recordOperation } from './logs.js';
+import {
+  backfillMode, changedEvidence, EvidenceError, evidenceFact, evidenceFor, evidenceKey, evidenceStamp,
+  hasEvidenceInput, recentEvidenceEvent, requireMemoryRequest, sameEvidence, sharesDetail, supportedOccurrence,
+} from './evidence.js';
+import { isUnverifiedBackfill as uncertain, trustLabel } from './trust.js';
 
 const ownerLabels = {
   displayName: '姓名',
@@ -35,6 +43,9 @@ const text = { type: 'string' },
   offset = { ...number, description: '分页从 0 开始，续页用上次返回的 next。' },
   jobId = { ...text, description: '整理任务编号，仅任务中使用，取自事件。' },
   id = { ...text, description: '记忆编号' },
+  relation = { ...text, enum: ['supplement', 'conflict'], description: '同事件附录：补充或矛盾视角。' },
+  version = { ...text, maxLength: 36, description: '撤销必须提供原关系版本；提醒可带上原计划版本。' },
+  occurredAt = { ...number, description: '事件实际发生时间，Unix 毫秒；不知道就省略。' },
   subject = {
     ...text,
     enum: subjects,
@@ -44,7 +55,7 @@ const text = { type: 'string' },
     type: 'integer',
     minimum: 1,
     description:
-      '控制台或桌宠原始用户事件的真实游标。整理时必填；普通对话没有游标可留空，须凭 evidence 在最近 50 条全局事件、最近 10 分钟内唯一核对，不要猜测',
+      '控制台或桌宠原始用户事件的真实游标，旧原话也可用。无游标时须凭 evidence 在最近 50 条全局事件、10 分钟内唯一核对。整理时必填；不要猜测。',
   },
   evidence = {
     ...text,
@@ -80,7 +91,7 @@ export const declarations = [
   declare(
     'public_memory_search',
     'search read recent history related timeline stats',
-    '检索织忆。search 用 query；read/history/related 需 id；recent 按最近更新，timeline 按发生时间，stats 查看条数。from/to 为毫秒时间戳。归档和旧说法仅在明确查历史时参考。',
+    '检索织忆。search 用 query，未核实补记在 uncertain 中；trust 表示记录的依据，不是命中分数。read/history/related 需 id，read 附同事件各原始视角。recent 按最近更新，timeline 按发生时间，stats 查看条数。归档和旧说法只在查历史时参考。',
     {
       query: { ...text, description: 'search 必填，用事件或关键词，不含秘密。' },
       id,
@@ -98,24 +109,25 @@ export const declarations = [
   ),
   declare(
     'public_memory_write',
-    'create update confirm supersede supplement',
-    '先查重，一条一事。create 新增；update 修订；confirm 用独立证据强化；supersede 用新事实替代；supplement 补充。写入 owner/shared、明确要求、确认和整理必须提供可核对的逐字原文 evidence。',
+    'create update confirm supersede supplement backfill',
+    '先查重，一条一事。create 新增；update 修订；confirm 用独立原话证实；supersede 替代；supplement 补充。backfill 补旧事。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理仍须可信原话。',
     {
-      id: { ...text, description: 'create 不传；其他操作必填目标记忆编号。' },
+      id: { ...text, description: 'create 不传；backfill 可填已确认是同一事件的主条编号；其他操作必填。' },
+      relation,
       subject: { ...subject, description: subject.description + '；新建默认 self，不可变更已有主体' },
       kind: type,
       tier,
-      title: { ...text, description: '新建或替代时主动概括，建议 4～12 字，最多 16 个字符，不写经过。' },
+      title: { ...text, description: '新增时主动概括，建议 4～12 字，最多 16 个字符，不写经过。' },
       summary: { ...text, description: '一句话概括事实或结果，建议 20～50 字。' },
       content: {
         ...text,
         description:
-          'create、supersede、supplement 必填，补充只写新增部分。以我的第一人称叙述，区分主人与我。',
+          'create、supersede、supplement、backfill 必填，补充只写新增部分。确认补记时可用新原话纠正正文。',
       },
       tags: { ...strings, description: '少量便于检索的主题短词；纪念日可标 anniversary。' },
       mood: { ...text, description: '当时的真实感受，不确定则省略。' },
       evidence,
-      occurredAt: { ...number, description: '事件实际发生时间，Unix 毫秒，不猜日期。' },
+      occurredAt,
       expiresAt: { ...number, description: '仅有明确失效时间时填 Unix 毫秒，长期事实省略。' },
       status: {
         ...text,
@@ -126,6 +138,10 @@ export const declarations = [
       localOnly: { ...bool, description: '不送向量和重排序服务；不等于禁止授权读取。' },
       suppressed: { ...bool, description: '禁止自动召回，仍保留记录。' },
       requested: { ...bool, description: '仅在主人明确要求记住时为 true，原文需包含要求；不要用于整理任务' },
+      saveUnverified: {
+        ...bool,
+        description: '普通新增或补记核验失败后，可保留原记录参数，只设为 true 即重试为未核实；忽略原游标与摘录。不用于明确要求或整理。',
+      },
       cursor,
       jobId,
     },
@@ -133,12 +149,19 @@ export const declarations = [
   ),
   declare(
     'public_memory_manage',
-    'archive restore link unlink complete cancel suppress',
-    'archive 归档、restore 恢复、complete 完成约定、cancel 取消约定、suppress 禁止自动召回，均传 id。link/unlink 传 from、to 两个记忆编号及 type；新事实替代请改用 public_memory_write。整理任务不能调用。',
+    'archive restore link unlink complete cancel suppress merge_event unmerge_event ignore_relation set_reminder snooze_reminder cancel_reminder reminder_status',
+    '归档/恢复/完成或取消约定/禁止自动召回传 id。link/unlink 传 from、to、type，撤销需 version。merge_event/unmerge_event 传 id（主条）、to（子条），不改原文；ignore_relation 传 from、to。提醒只用于正式待办，取消提醒不取消约定。整理任务不能调用。',
     {
       id,
       from: { ...text, description: '关联起点记忆编号。' },
-      to: { ...text, description: '关联终点记忆编号。' },
+      to: { ...text, description: '关联终点或同事件子条编号。' },
+      relation,
+      version,
+      remindAt: { ...number, description: '设置或推迟提醒时必填。提醒时刻是未来的 Unix 毫秒。' },
+      dueAt: {
+        anyOf: [number, { type: 'null' }],
+        description: '约定截止时刻，Unix 毫秒。省略保留，null 清除截止时间。',
+      },
       type: {
         ...text,
         enum: ['related', 'cause', 'next', 'conflict', 'supports'],
@@ -157,14 +180,24 @@ export const declarations = [
   ),
   declare(
     'public_memory_reflect',
-    'pending finish duplicates conflicts fading expired commitments',
-    'pending 获取整理任务的待处理经历；按其中说明写入后才可 finish 提交 jobId、summary。duplicates 查相似项，conflicts 查候选冲突，fading 查淡忘，expired 查过期，commitments 查未完成约定。',
+    'pending finish duplicates conflicts fading expired commitments relation_candidates find_existing',
+    'pending 获取整理任务的待处理经历，finish 提交 jobId、summary。duplicates 严格查重；relation_candidates 只读发现关联线索；find_existing 按补记内容查既有条目；conflicts 查候选冲突，fading 查淡忘，expired 查过期，commitments 查未完成约定。',
     {
       jobId,
       summary: { ...text, description: 'finish 时简述整理结果，无新增也要如实说明。' },
-      snapshot: { ...text, maxLength: 64, description: 'duplicates 续页时带上上页的 snapshot，并用 next 作为 offset。过期时从第一页重新查。' },
+      snapshot: {
+        ...text,
+        maxLength: 64,
+        description: 'duplicates 和 relation_candidates 续页时带上上页 snapshot，用 next 作为 offset。',
+      },
+      title: text,
+      content: { ...text, description: 'find_existing 必填，拟补录的正文。' },
+      tags: strings,
+      kind: type,
+      subject,
+      occurredAt,
       offset,
-      limit,
+      limit: { ...limit, description: '关联候选和补录查询默认 5，其余默认 8。' },
     },
     'read',
     'write'
@@ -176,6 +209,8 @@ const object = (v) =>
   !Array.isArray(v) &&
   [null, Object.prototype].includes(Object.getPrototypeOf(v));
 function valid(f, v) {
+  if (f.anyOf) return f.anyOf.some((option) => valid(option, v));
+  if (f.type === 'null') return v === null;
   if (f.enum && !f.enum.includes(v)) return false;
   if (f.type === 'integer')
     return Number.isSafeInteger(v) && v >= f.minimum && v <= (f.maximum ?? Number.MAX_SAFE_INTEGER);
@@ -202,6 +237,13 @@ function validate(def, a) {
   if (a.jobId !== undefined && !a.jobId.trim()) throw Error('任务编号不能为空');
 }
 const subjectOf = (m) => m.subject ?? 'self';
+const applicable = (m) => active(m) || (m.status === 'candidate' && uncertain(m));
+const eventPerspective = (m) => applicable(m) || m.status === 'conflict';
+const unrestricted = (m) => !m.sensitive && !m.localOnly && !m.suppressed;
+const timeOf = (m) => m.occurredAt || null;
+function annotate(m) {
+  return { ...m, occurredAt: timeOf(m), uncertain: uncertain(m), trust: trustLabel(m) };
+}
 const brief = (m) => ({
   id: m.id,
   title: m.title,
@@ -210,7 +252,9 @@ const brief = (m) => ({
   kind: m.kind,
   tier: m.tier,
   status: m.status,
-  occurredAt: m.occurredAt,
+  occurredAt: timeOf(m),
+  uncertain: uncertain(m),
+  trust: trustLabel(m),
   updatedAt: m.updatedAt,
   source: m.source,
   sensitive: m.sensitive,
@@ -225,75 +269,6 @@ function page(rows, a, project = brief) {
     items,
     next: start + items.length < rows.length ? start + items.length : null,
   };
-}
-const memoryRequest =
-  /(?:^|[。！？.!?；;\n])\s*(?:(?:请你|请|帮我|麻烦你|你要|一定要)\s*)*(?:记住|记下(?:来)?|记一下|记牢|别忘(?:了)?|不要忘(?:了)?|把[^。！？；;\n]{1,100}?(?:记住|记下来|记一下|记到|写进)|(?:please\s+)?remember\b)/iu;
-const evidenceTailLimit = 50,
-  evidenceMaxAge = 10 * 60_000;
-const eventTimestamp =
-  /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-]\d{2}:?\d{2})$/;
-const unverifiedEvidence = '没有可核对的原始事件或摘录';
-function recentEvidenceEvent(event, now) {
-  const ts = event?.ts;
-  if (typeof ts !== 'string' || !eventTimestamp.test(ts)) return false;
-  const at = Date.parse(ts);
-  return (
-    at >= now - evidenceMaxAge &&
-    at <= now &&
-    new Date(ts.slice(0, 10)).getUTCDate() === Number(ts.slice(8, 10))
-  );
-}
-function evidenceFor(host, a, required) {
-  const excerpt = a.evidence?.trim();
-  let cursor = a.cursor,
-    match;
-  if (cursor === undefined) {
-    if (!required) return null;
-    if (!excerpt || a.jobId) throw Error('此操作需要可信来源的原始事件游标及逐字摘录');
-    const now = Date.now();
-    let tail;
-    try {
-      tail = host.store.range({ limit: evidenceTailLimit }).slice(-evidenceTailLimit);
-    } catch {
-      throw Error(unverifiedEvidence);
-    }
-    for (const event of tail) {
-      if (!recentEvidenceEvent(event, now)) continue;
-      const body = trustedText(event);
-      if (!body.includes(excerpt)) continue;
-      if (match) throw Error(unverifiedEvidence + '：近期原文不唯一，请提供真实游标或更完整的逐字摘录');
-      match = {
-        cursor: event.cursor,
-        source: event.source,
-        type: event.type,
-        origin: event.origin,
-        ts: event.ts,
-        body,
-      };
-    }
-    if (!match) throw Error(unverifiedEvidence);
-    cursor = match.cursor;
-  }
-  let event;
-  try {
-    event = host.store.get(cursor);
-  } catch {
-    throw Error(unverifiedEvidence);
-  }
-  const body = trustedText(event);
-  if (
-    event?.cursor !== cursor ||
-    !excerpt ||
-    !body.includes(excerpt) ||
-    (match &&
-      (event.source !== match.source ||
-        event.type !== match.type ||
-        event.origin !== match.origin ||
-        event.ts !== match.ts ||
-        body !== match.body))
-  )
-    throw Error(unverifiedEvidence);
-  return { event, excerpt, body };
 }
 function noSecrets(texts) {
   if (
@@ -316,6 +291,140 @@ function mutate(canRead, fn) {
     throw e;
   }
 }
+function newMemoryQuota(w, now, exempt) {
+  if (exempt) return;
+  const count = (t) => w.db.prepare('SELECT count(*) n FROM writes WHERE ts>=? AND exempt=0').get(t).n;
+  if (count(now - 3600000) >= w.cfg.maxNewHour || count(beijingMidnight(now)) >= w.cfg.maxNewDay)
+    throw Error('已达自主记录额度，请稍后再记录');
+}
+function recordWrite(w, now, key, exempt) {
+  w.db.prepare('INSERT INTO writes VALUES(?,?,?)').run(now, key, exempt ? 1 : 0);
+}
+function eventTarget(w, id, eligible = applicable) {
+  if (!id?.trim()) throw Error('缺少目标记忆编号');
+  const row = w.store.run('read', { id });
+  if (!eligible(row) || !unrestricted(row)) throw Error(unreadableOperation);
+  return row;
+}
+async function backfillMemory(w, a, mode, check) {
+  if (a.jobId) throw Error('整理任务不能补录旧事');
+  if (!a.content?.trim()) throw Error('请填写记忆正文');
+  if (a.relation !== undefined && !a.id) throw Error('请提供同事件主条编号');
+  noSecrets([a.title, a.summary, a.content, a.mood, ...(a.tags ?? [])]);
+  if (mode === 'verify') noSecrets([a.evidence]);
+  let proof = mode === 'verify' ? evidenceFor(w.host, a, true) : null;
+  if (a.requested) requireMemoryRequest(proof);
+  if (a.id !== undefined) {
+    requirePermission(w.cfg, 'memoryRead');
+    requirePermission(w.cfg, 'memoryManage');
+    eventTarget(w, a.id, eventPerspective);
+  }
+  const data = {
+    historicalEntry: true,
+    kind: a.kind ?? 'experience',
+    subject: a.subject ?? 'self',
+    occurredAt: a.occurredAt ?? 0,
+    content: a.content,
+    title: a.title,
+    summary: a.summary,
+    tags: a.tags,
+    mood: a.mood,
+    tier: a.tier,
+    expiresAt: a.expiresAt,
+    sensitive: a.sensitive,
+    localOnly: a.sensitive ? true : a.localOnly,
+    suppressed: a.suppressed,
+  };
+  if (allowed(w.cfg, 'memoryRead')) {
+    const checkScan = () => {
+      check();
+      requirePermission(w.cfg, 'memoryRead');
+      if (a.id !== undefined) requirePermission(w.cfg, 'memoryManage');
+    };
+    const stamp = proof && evidenceStamp(proof.event, proof.body);
+    const existing = await findExisting(w, data, checkScan);
+    checkScan();
+    if (stamp) {
+      proof = evidenceFor(w.host, a, true);
+      if (!sameEvidence(stamp, proof.event, proof.body)) throw changedEvidence();
+    }
+    const exact = existing.items.find((m) => m.exact);
+    if (exact) return { ok: true, duplicate: true, id: exact.id, ...(a.id && { attached: false }) };
+  }
+  check();
+  if (a.id !== undefined) {
+    requirePermission(w.cfg, 'memoryRead');
+    requirePermission(w.cfg, 'memoryManage');
+    eventTarget(w, a.id, eventPerspective);
+    data.eventRoot = a.id;
+    data.eventRelation = a.relation ?? 'supplement';
+  }
+  const now = Date.now(),
+    key = evidenceKey(proof?.event),
+    exempt = a.requested === true && recentEvidenceEvent(proof?.event, now) &&
+      !w.db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(key);
+  newMemoryQuota(w, now, exempt);
+  if (proof) {
+    data.evidence = proof.excerpt;
+    data.provider = proof.event.source;
+    data.source = '可信原话补记 · ' + key;
+    data.status = a.status;
+    if (a.status) data.confidence = 0.35;
+    if (a.requested && !data.tier) data.tier = 'important';
+  } else {
+    data.backfill = true;
+  }
+  const canRead = allowed(w.cfg, 'memoryRead');
+  const saved = mutate(canRead, () => w.store.run('create', data));
+  if (saved.duplicate) {
+    if (!canRead || !unrestricted(saved)) return { ok: true };
+    return { ok: true, duplicate: true, id: saved.id, ...(a.id && { attached: false }) };
+  }
+  recordWrite(w, now, key, exempt);
+  if (saved.kind === 'commitment') w.reminders?.changed();
+  return {
+    ok: true,
+    id: saved.id,
+    uncertain: uncertain(saved),
+    ...(a.id && { attached: true, version: saved.eventVersion }),
+  };
+}
+function confirmBackfill(w, a, old) {
+  if (old.status === 'archived') throw Error('请先恢复未核实补记');
+  if (a.jobId || a.requested) throw Error('请在普通对话中用可信新原话确认补记');
+  const proof = evidenceFor(w.host, a, true);
+  if (!recentEvidenceEvent(proof.event, Date.now()) || Date.parse(proof.event.ts) <= old.updatedAt)
+    throw Error('补记确认需要晚于最近修改、近 10 分钟内的可信新原话');
+  const content = a.content?.trim() ?? old.content;
+  const fact = evidenceFact(proof.excerpt);
+  // An arbitrary excerpt can omit a negation, and corroborates only what the owner actually said.
+  if (proof.excerpt !== proof.body.trim() || !fact || evidenceFact(content) !== fact)
+    throw Error('请用整条新原话直接证实补记正文；若原话纠正旧说法，用原话修订正文');
+  if (!sharesDetail(evidenceFact(old.content), fact))
+    throw Error('新原话找不到可以对照的旧事细节，请在面板核对');
+  const key = evidenceKey(proof.event);
+  if ([old, ...w.store.run('history', { id: old.id })].some((m) =>
+    m.source?.endsWith(' · ' + key) || m.lastEvidence === proof.excerpt || m.evidence === proof.excerpt))
+    throw Error('此依据已使用');
+  // A title clipped from the middle of a correction could reverse what it means.
+  const supported = (s) => typeof s === 'string' && evidenceFact(s) === fact;
+  if ([a.title, a.summary].some((s) => s !== undefined && !supported(s)))
+    throw Error('确认的标题和摘要须沿用新原话；不适合时请省略');
+  if (a.occurredAt && !supportedOccurrence(a.occurredAt, fact))
+    throw Error('新原话未证实此发生时间，不明确时请省略日期');
+  const saved = w.store.run('verifyBackfill', {
+    id: old.id,
+    content,
+    title: Array.from(fact).length <= 16 ? (a.title ?? fact).slice(0, 40) : '已核实补记',
+    summary: a.summary ?? content.slice(0, 1200),
+    occurredAt: a.occurredAt ?? (supportedOccurrence(old.occurredAt, fact) ? old.occurredAt : 0),
+    evidence: proof.excerpt,
+    provider: proof.event.source,
+    eventKey: key,
+  });
+  if (saved.kind === 'commitment') w.reminders?.changed();
+  return { ok: true, id: old.id, uncertain: false };
+}
 function writeMemory(w, a, act) {
   const { db, store, cfg, host, jobs } = w;
   const canRead = allowed(cfg, 'memoryRead'),
@@ -324,58 +433,98 @@ function writeMemory(w, a, act) {
   if (['create', 'supplement', 'supersede'].includes(act) && !a.content?.trim())
     throw Error('请填写记忆正文');
   if (act !== 'create' && !a.id) throw Error('缺少目标记忆编号');
-  if (act === 'create' && a.id !== undefined) throw Error('创建记忆不能指定既有编号');
   noSecrets([a.title, a.summary, a.content, a.evidence, a.mood, ...(a.tags ?? [])]);
+  const job = a.jobId ? jobs.evidence(a.jobId, a.cursor, a.evidence) : null;
   const old = act === 'create' ? null : mutate(canRead, () => store.run('read', { id: a.id }));
   if (old && a.subject !== undefined && a.subject !== subjectOf(old))
     throw Error(canRead ? '模型不能修改记忆主体' : unreadableOperation);
   // Omitting or redefining subject must not bypass the evidence check on an existing record.
   const subj = old ? subjectOf(old) : (a.subject ?? 'self');
-  const proof = evidenceFor(host, a, explicit || subj !== 'self' || act === 'confirm' || !!a.jobId);
-  if (a.jobId) jobs.evidence(a.jobId, a.cursor, proof.excerpt);
-  // Evaluate the original too: a clipped excerpt must not turn “别记住……” into a request.
-  if (explicit && (!memoryRequest.test(proof.body) || !memoryRequest.test(proof.excerpt)))
-    throw Error('原文摘录须含主人明确要求记住的措辞');
+  if (uncertain(old) && act === 'confirm') {
+    if (!canRead) throw Error(unreadableOperation);
+    return confirmBackfill(w, a, old);
+  }
+  const correcting = canRead && uncertain(old) && act === 'update' && !explicit && !a.jobId;
+  const proof = evidenceFor(host, a, !correcting && (explicit || subj !== 'self' || act === 'confirm' || !!a.jobId));
+  if (explicit) requireMemoryRequest(proof);
   const { event: ev, excerpt } = proof ?? {};
-  const { action, requested, cursor: _cursor, jobId: _jobId, ...data } = { ...a, subject: subj };
+  const { action, requested, saveUnverified, cursor: _cursor, jobId: _jobId, evidence: _evidence, ...data } = a;
+  data.subject = subj;
   if (proof) data.evidence = excerpt;
   if (explicit && !a.tier && act === 'create') data.tier = 'important';
-  const eventKey = ev ? `${ev.source}:${ev.cursor}` : '';
-  data.source = a.jobId ? '定时整理 ' + a.jobId : explicit ? '用户要求（模型标注）' : '模型主动';
+  const eventKey = evidenceKey(ev);
+  data.source = job
+    ? (job.trigger === 'manual' ? '手动整理 ' : '定时整理 ') + job.id
+    : explicit ? '用户要求（模型标注）' : '模型主动';
   if (ev) {
     data.source += ' · ' + eventKey;
     data.provider = ev.source;
   }
   if (a.sensitive) data.localOnly = true;
   if (a.status) data.confidence = 0.35;
-  const now = Date.now(),
-    midnight = beijingMidnight(now);
+  const now = Date.now();
   // Historical cursors remain valid evidence, but only a fresh request can
   // bypass the new-memory quota, even after maintenance prunes the write log.
   const exempt =
     explicit &&
     recentEvidenceEvent(ev, now) &&
     !db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(eventKey);
-  if (!a.jobId && !exempt && ['create', 'supersede'].includes(act)) {
-    const count = (t) => db.prepare('SELECT count(*) n FROM writes WHERE ts>=? AND exempt=0').get(t).n;
-    if (count(now - 3600000) >= cfg.maxNewHour || count(midnight) >= cfg.maxNewDay)
-      throw Error('已达自主记录额度，请稍后再记录');
-  }
+  if (!a.jobId && ['create', 'supersede'].includes(act)) newMemoryQuota(w, now, exempt);
   const m = jobs.write(a.jobId, act, () => mutate(canRead, () => store.run(act, data)));
   if (!m.duplicate && ['create', 'supersede'].includes(act))
-    db.prepare('INSERT INTO writes VALUES(?,?,?)').run(now, eventKey, exempt || a.jobId ? 1 : 0);
+    recordWrite(w, now, eventKey, exempt || !!a.jobId);
+  if (!m.duplicate && (m.kind === 'commitment' || old?.kind === 'commitment')) w.reminders?.changed();
   if (m.duplicate) return canRead ? { ok: true, duplicate: true, id: m.id } : { ok: true };
   return ['create', 'supersede'].includes(act) ? { ok: true, id: m.id } : { ok: true };
 }
-async function execute(w, name, a, ctx) {
+function readDetail(w, row) {
+  const { eventRoot, eventRelation, eventVersion, ...base } = annotate(row);
+  if (!eventPerspective(row) || !unrestricted(row)) return base;
+  const event = eventAction(w, 'eventDetails', { id: row.id });
+  const items = event.items.filter((m) => eventPerspective(m) && unrestricted(m));
+  if (items.length < 2 || items[0].id !== event.id) return base;
+  return {
+    ...base,
+    ...(eventRoot ? { eventRoot, eventRelation, eventVersion } : {}),
+    event: {
+      id: event.id,
+      total: items.length,
+      items: items.slice(0, 8).map((m) => ({
+        ...brief(m),
+        content: m.content.slice(0, 1200),
+        eventRelation: m.eventRelation,
+        eventVersion: m.eventVersion,
+      })),
+    },
+  };
+}
+const reminderActions = Object.freeze({
+  set_reminder: 'setReminder',
+  snooze_reminder: 'snoozeReminder',
+  cancel_reminder: 'cancelReminder',
+  reminder_status: 'reminderStatus',
+});
+const versionAvailable = (s) => /^[0-9a-f]{32}$/u.test(s ?? '');
+async function execute(w, name, a, ctx, audit) {
   const { store, recall, jobs, cfg } = w,
     act = a.action;
   const matches = (m) => !a.subject || subjectOf(m) === a.subject;
   const organizing = () => jobs.inJobScope?.() ?? !!jobs.job;
   const startedJob = jobs.job;
   const checkReadScope = () => {
-    if (!w.running || (startedJob && jobs.job !== startedJob) || (organizing() && !jobs.job))
+    if (
+      !w.running ||
+      (startedJob && (jobs.job !== startedJob || jobs.authorized?.(startedJob) === false)) ||
+      (organizing() && !jobs.job)
+    )
       throw Error('织忆已停止或整理任务已结束');
+  };
+  const checkScan = () => {
+    ctx.signal?.throwIfAborted();
+    startedJob?.token?.signal?.throwIfAborted();
+    requirePermission(w.cfg, 'memoryRead');
+    checkReadScope();
+    if (store !== w.store) throw Error('织忆已重新启动，请重新检查');
   };
   switch (name) {
     case 'public_memory_search': {
@@ -384,7 +533,7 @@ async function execute(w, name, a, ctx) {
       if (act === 'read') {
         const row = store.run('read', a);
         if (!matches(row)) throw Error('记忆不存在');
-        return row;
+        return readDetail(w, row);
       }
       if (act === 'history')
         return page(store.run('history', a).filter(matches), a, (v) => ({
@@ -402,11 +551,12 @@ async function execute(w, name, a, ctx) {
           rerankAutomatic: !!startedJob,
           signal,
         });
+        audit.covered = true; // Recall owns the search record.
         signal?.throwIfAborted();
-        requirePermission(w.cfg, 'memoryRead');
-        checkReadScope();
+        checkScan();
         return {
           items: result.rows.filter(matches).map(brief),
+          uncertain: (result.uncertain ?? []).filter((m) => matches(m) && uncertain(m)).slice(0, 2).map(brief),
           note: result.degraded ? '已降级为本地查询' : undefined,
         };
       }
@@ -429,7 +579,7 @@ async function execute(w, name, a, ctx) {
       }
       const rows = all.filter(
         (m) =>
-          (a.includeArchived || active(m)) &&
+          (a.includeArchived || (applicable(m) && (!m.eventRoot || a.subject || uncertain(m)))) &&
           (!a.kind || a.kind === m.kind) &&
           (!a.tag || m.tags.includes(a.tag)) &&
           (!a.tier || m.tier === a.tier) &&
@@ -444,14 +594,64 @@ async function execute(w, name, a, ctx) {
     }
     case 'public_memory_write': {
       requirePermission(cfg, 'memoryWrite');
-      if (a.jobId) requirePermission(cfg, 'organize');
-      if (organizing() && !a.jobId) throw Error('请先读取整理任务并使用对应的 jobId');
-      return writeMemory(w, a, act);
+      if (act === 'create' && a.id !== undefined) throw Error('创建记忆不能指定既有编号');
+      if (act !== 'backfill' && a.relation !== undefined) throw Error('只有补记可指定同事件附录类型');
+      try {
+        const mode = backfillMode(a);
+        if (mode) {
+          const check = () => {
+            ctx.signal?.throwIfAborted();
+            requirePermission(w.cfg, 'memoryWrite');
+            if (!w.running || store !== w.store) throw Error('织忆已停止或重新启动，请重新检查');
+            if (organizing()) throw Error('整理任务不能补录旧事');
+          };
+          check();
+          return await backfillMemory(w, a, mode, check);
+        }
+        if (a.jobId) requirePermission(cfg, 'memoryRead');
+        if (organizing() && !a.jobId) throw Error('请先读取整理任务并使用对应的 jobId');
+        return writeMemory(w, a, act);
+      } catch (e) {
+        if (e instanceof EvidenceError && ['create', 'backfill'].includes(act) && !a.requested && !a.jobId &&
+          hasEvidenceInput(a)) {
+          throw Error(`${e.message}。未保存；保留原录入参数，仅加 saveUnverified: true 可改存未核实补记。`);
+        }
+        throw e;
+      }
     }
     case 'public_memory_manage': {
       requirePermission(cfg, 'memoryManage');
       if (organizing()) throw Error('整理期间不能执行记忆管理');
-      mutate(allowed(cfg, 'memoryRead'), () => store.run(act, a));
+      if (Object.hasOwn(reminderActions, act)) {
+        requirePermission(cfg, 'memoryRead');
+        const row = eventTarget(w, a.id);
+        if (!active(row) || row.kind !== 'commitment' || row.done || row.locked)
+          throw Error('只有可管理的正式待办约定可以设置或查询提醒');
+        const before = act === 'cancel_reminder' ? w.reminders.row(a.id)?.status : null;
+        const result = w.reminders.run(reminderActions[act], a, { model: true });
+        audit.covered = act === 'set_reminder' || act === 'snooze_reminder' ||
+          ['scheduled', 'claimed', 'queued'].includes(before);
+        return result;
+      }
+      if (act === 'ignore_relation' || act === 'link' || act === 'unlink') {
+        requirePermission(cfg, 'memoryRead');
+        eventTarget(w, a.from);
+        eventTarget(w, a.to);
+        if (act === 'ignore_relation') return ignoreRelation(w, a);
+        if (act === 'unlink' && !versionAvailable(a.version)) throw Error('请提供原关联的有效版本');
+        return { ok: true, ...store.run(act, act === 'link' ? { ...a, requireNew: true } : a) };
+      }
+      if (act === 'merge_event' || act === 'unmerge_event') {
+        requirePermission(cfg, 'memoryRead');
+        eventTarget(w, a.id, eventPerspective);
+        eventTarget(w, a.to, eventPerspective);
+        if (act === 'unmerge_event' && !versionAvailable(a.version)) throw Error('请提供原同事件附录的有效版本');
+        const result = eventAction(w, act === 'merge_event' ? 'mergeEvent' : 'unmergeEvent', a);
+        w.reminders?.changed();
+        return { ok: true, ...result };
+      }
+      const changed = mutate(allowed(cfg, 'memoryRead'), () => store.run(act, a));
+      if (changed.kind === 'commitment') w.reminders?.changed();
       return { ok: true };
     }
     case 'public_memory_owner': {
@@ -470,23 +670,33 @@ async function execute(w, name, a, ctx) {
     }
     case 'public_memory_reflect': {
       if (act === 'pending' || act === 'finish') {
-        requirePermission(cfg, 'organize');
+        requirePermission(cfg, 'memoryRead');
         if (!a.jobId) throw Error('请提供当前整理任务编号');
-        return jobs.run(act, a);
+        const result = jobs.run(act, a);
+        audit.covered = true; // Job allocation and completion already have lifecycle records.
+        return result;
       }
       requirePermission(cfg, 'memoryRead');
       checkReadScope();
+      if (act === 'relation_candidates') {
+        const result = await relationCandidates(w, a, checkScan);
+        checkScan();
+        return result;
+      }
+      if (act === 'find_existing') {
+        if (!a.content?.trim()) throw Error('请填写拟补录的正文');
+        noSecrets([a.title, a.summary, a.content, ...(a.tags ?? [])]);
+        const result = await findExisting(w, a, checkScan);
+        checkScan();
+        return {
+          ...result,
+          items: result.items.map((m) => ({ ...m, occurredAt: timeOf(m), uncertain: m.status === 'candidate' })),
+        };
+      }
       const rows = store.all();
       if (act === 'duplicates') {
-        const check = () => {
-          ctx.signal?.throwIfAborted();
-          startedJob?.token?.signal?.throwIfAborted();
-          requirePermission(w.cfg, 'memoryRead');
-          checkReadScope();
-          if (store !== w.store) throw Error('织忆已重新启动，请重新检查');
-        };
-        const result = await duplicatePage(store, rows.filter(active), a, check, rows);
-        check();
+        const result = await duplicatePage(store, rows.filter(active), a, checkScan, rows);
+        checkScan();
         return result;
       }
       return page(
@@ -508,14 +718,39 @@ export function tools(w) {
   return declarations.map((def) => ({
     ...def,
     handler: async (args, ctx = {}) => {
+      const db = w.db;
+      const audit = { covered: false };
+      let action, result;
+      const log = (status) => {
+        if (!action || audit.covered || !w.running || db !== w.db) return;
+        const category = def.name === 'public_memory_owner' ? 'owner' :
+          def.name === 'public_memory_reflect' ? 'system' : 'memory';
+        try {
+          recordOperation(db, {
+            category, source: 'model', action,
+            id: result?.id ?? args.id ?? args.from ?? args.jobId,
+            status,
+          });
+        } catch {
+          // A diagnostic failure must not make a committed mutation look retryable.
+          w.host?.log?.warn?.('织忆操作日志未写入');
+        }
+      };
       try {
         if (!w.running) throw Error('织忆尚未启动');
+        if (
+          object(args) && Object.hasOwn(args, 'action') && def.parameters.properties.action.enum.includes(args.action)
+        )
+          action = args.action;
         ctx.signal?.throwIfAborted();
         validate(def, args);
-        const result = await execute(w, def.name, args, ctx);
+        result = await execute(w, def.name, args, ctx, audit);
         if (result === undefined) throw Error('操作没有返回结果');
-        return JSON.stringify(result);
+        const serialized = JSON.stringify(result);
+        log('success');
+        return serialized;
       } catch (e) {
+        log('failed');
         return { failed: true, text: String(e.message || '操作失败').slice(0, 260) };
       }
     },

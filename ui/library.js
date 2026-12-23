@@ -1,6 +1,17 @@
-import { mountMotion, orbitPoint, orbitTrack } from './motion.js';
-import { el, wrap as block, button } from './dom.js';
+import { mountMotion, orbitPoint } from './motion.js';
+import { el, wrap as block } from './dom.js';
 import { kinds, subjects, tiers, states, relations, protections } from './labels.js';
+
+import { btn, box, check, input, label, memoryDrawer, option, pill } from './library-controls.js';
+import { organization } from './organize.js';
+import {
+  createLibraryDetail, badge, cut, fmt, listed, memoTitle, occurred, pct, sourceText, unverified,
+} from './memory-detail.js';
+import {
+  boundNode, clamp, graphHeight, graphHighlight, graphLayout, graphTimeMarks, graphWidth,
+  memorySubject, parseGraphLayout, rowsAt,
+} from './graph-layout.js';
+export { graphHighlight, graphLayout, graphTimeMarks, parseGraphLayout, rowsAt } from './graph-layout.js';
 
 const viewNames = { graph: '星图', list: '列表' };
 const limit = 24;
@@ -8,18 +19,6 @@ const nf = (v) =>
   String(v ?? '')
     .normalize('NFKC')
     .toLowerCase();
-const pct = (n) => `${Math.round((n ?? 0) * 100)}%`;
-const fmt = (ms) =>
-  ms
-    ? new Date(ms).toLocaleString('zh-CN', {
-        hour12: false,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    : '—';
 const arr = (s) => [
   ...new Set(
     s
@@ -28,78 +27,11 @@ const arr = (s) => [
       .filter(Boolean)
   ),
 ];
-const cut = (s, n) => {
-  const a = Array.from(s || '');
-  return a.length > n ? a.slice(0, n).join('') + '…' : a.join('');
-};
-function label(text, x) {
-  const l = el(x.tagName === 'DIV' ? 'div' : 'label', 'sl-field');
-  l.append(el('span', '', text), x);
-  return l;
-}
-function option(name, options, value) {
-  const s = el('select', 'sy-input sl-input');
-  s.setAttribute('aria-label', name);
-  for (const [k, v] of Object.entries(options)) s.add(new Option(v, k));
-  s.value = value ?? s.options[0]?.value ?? '';
-  return s;
-}
-function input(type, value = '', hint = '') {
-  const e = el(type === 'textarea' ? 'textarea' : 'input', 'sy-input sl-input');
-  if (type !== 'textarea') e.type = type;
-  e.value = value ?? '';
-  e.placeholder = hint;
-  return e;
-}
-function btn(text, fn, cls = '') {
-  const b = button(text, fn);
-  b.className += ` sl-btn ${cls}`;
-  return b;
-}
-function check(text, checked = false) {
-  const x = input('checkbox');
-  x.className = '';
-  x.checked = !!checked;
-  const l = el('label', 'sl-check');
-  l.append(x, text);
-  return [l, x];
-}
-function pill(value, strong = false) {
-  return el('span', 'sl-pill' + (strong ? ' sl-contrast' : ''), value);
-}
-function box(title, ...nodes) {
-  return block('sl-box', el('h3', 'sl-h', title), ...nodes);
-}
 function localTime(stamp) {
   if (!stamp) return '';
   const d = new Date(stamp);
   return new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
 }
-function badge(m) {
-  return block(
-    'sl-pills',
-    pill(subjects[m.subject] || subjects.self),
-    pill(kinds[m.kind] || '记忆'),
-    pill(tiers[m.tier], m.tier === 'precious'),
-    ...(m.status === 'active' ? [] : [pill(states[m.status])]),
-    ...(m.done ? [pill('已完成')] : []),
-    ...Object.entries(protections)
-      .filter(([k]) => m[k])
-      .map(([, s]) => pill(s))
-  );
-}
-function memoTitle(m) {
-  return m.title || m.summary || cut(m.content, 38) || '无标题';
-}
-function listed(m) {
-  return m.status !== 'archived' && m.status !== 'superseded';
-}
-
-const graphWidth = 960,
-  graphHeight = 540,
-  graphCap = 200;
-const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
-const memorySubject = (m) => (m.subject === 'owner' || m.subject === 'shared' ? m.subject : 'self');
 const validScope = (value) =>
   typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 function presentation(scope) {
@@ -132,39 +64,6 @@ function presentation(scope) {
     },
   };
 }
-const storedPoint = (point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
-function boundNode(x, y) {
-  return [clamp(x, 34, graphWidth - 34), clamp(y, 28, graphHeight - 43)];
-}
-export function parseGraphLayout(raw) {
-  let state;
-  try {
-    state = typeof raw === 'string' && raw.length <= 60000 ? JSON.parse(raw) : null;
-  } catch {}
-  const viewport = state?.viewport;
-  const points = new Map();
-  if (Array.isArray(state?.points))
-    for (const entry of state.points.slice(-1200)) {
-      if (!Array.isArray(entry) || entry.length !== 2) continue;
-      const [id, point] = entry;
-      if (typeof id === 'string' && /^M[a-f0-9]{16}$/.test(id) && storedPoint(point))
-        points.set(id, boundNode(...point));
-    }
-  return {
-    scale: Number.isFinite(viewport?.scale) ? clamp(viewport.scale, 0.35, 5) : 1,
-    x: Number.isFinite(viewport?.x) ? clamp(viewport.x, -graphWidth * 5, graphWidth) : 0,
-    y: Number.isFinite(viewport?.y) ? clamp(viewport.y, -graphHeight * 5, graphHeight) : 0,
-    points,
-  };
-}
-const dated = (n) => Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000;
-export function graphTimeMarks(rows) {
-  return [...new Set(rows.map((m) => m.occurredAt).filter(dated))].sort((a, b) => a - b);
-}
-export function rowsAt(rows, cutoff) {
-  return cutoff === null ? rows : rows.filter((m) => dated(m.occurredAt) && m.occurredAt <= cutoff);
-}
-
 // Invalidate pending requests on edit, but filter only committed text.
 function localSearch(field, results, apply, invalidate = () => {}) {
   let timer;
@@ -206,16 +105,17 @@ export function mountLibrary(ctx) {
   const base = el('section', 'sl-library');
   ctx.root.append(base);
   let data = { rows: [], edges: [] },
-    byId = new Map();
+    byId = new Map(),
+    eventChildren = new Map();
   let stopped = false,
     request = 0,
     searchVersion = 0,
     writing = false,
-    dialogSeq = 0,
     page = 0,
     tab = 'graph',
     focusId = '',
-    rank = null;
+    rank = null,
+    uncertainHits = [];
   const graphView = { ...parseGraphLayout(), connected: false, cutoff: null };
   let graphMount,
     loaded = false,
@@ -230,8 +130,8 @@ export function mountLibrary(ctx) {
   const stats = block('sl-stats'),
     sub = el('span', 'sl-sub'),
     views = block('sl-row sl-tabs');
-  const dialog = el('dialog', 'sl-dialog');
-  dialog.setAttribute('aria-label', '记忆详情');
+  const detail = memoryDrawer(inactive);
+  const { dialog, close, show: drawer, editForm, confirmAction, isCurrent } = detail;
   const overlay = el('dialog', 'sl-graph-overlay'),
     expandedGraph = block('sl-graph-main');
   overlay.setAttribute('aria-label', '记忆星图全屏');
@@ -242,17 +142,17 @@ export function mountLibrary(ctx) {
     e.preventDefault();
     exitGraph();
   };
-  const problem = el('div', 'sl-notice');
-  for (const n of [notice, problem]) n.setAttribute('role', 'status');
+  notice.setAttribute('role', 'status');
   const title = el('h2', 'sl-title', '记忆库');
   const create = btn('＋ 新建记忆', () => memoryForm(), 'sy-primary sl-primary');
+  const organize = organization(ctx, inactive);
   top.append(
     block('sl-head', title, sub),
     block(
       'sl-row',
       views,
       btn('刷新', () => refresh()),
-      create
+      block('sl-row sl-library-actions', create, organize.trigger)
     )
   );
   const search = input('search', '', '搜索记忆、标签或编号');
@@ -285,13 +185,14 @@ export function mountLibrary(ctx) {
     button.dataset.view = key;
     views.append(button);
   }
-  base.append(top, stats, toolbar, notice, output, overlay, dialog);
+  base.append(top, stats, toolbar, notice, output, overlay, dialog, organize.dialog);
   const resetFilters = () => {
     filter.cancel();
     appliedQuery = '';
     for (const x of [search, kind, tier, subject, state]) x.value = '';
     sort.value = 'recent';
     rank = null;
+    uncertainHits = [];
     focusId = '';
     selected.clear();
     page = 0;
@@ -308,6 +209,7 @@ export function mountLibrary(ctx) {
     selected.clear();
     focusId = '';
     rank = null;
+    uncertainHits = [];
     searchVersion++;
     tell('');
     draw();
@@ -319,31 +221,9 @@ export function mountLibrary(ctx) {
   });
   for (const x of [kind, tier, subject, state, sort]) x.onchange = refreshResults;
   function tell(message, isError = false) {
-    const n = dialog.open ? problem : notice;
-    n.textContent = message;
-    n.dataset.error = String(isError);
-  }
-  function close() {
-    if (dialog.open) dialog.close();
-    dialogSeq++;
-    problem.textContent = '';
-  }
-  dialog.oncancel = (e) => {
-    if (writing) e.preventDefault();
-    else dialogSeq++;
-  };
-  dialog.onclick = (e) => {
-    if (e.target === dialog && !writing) close();
-  };
-  function drawer(name, ...parts) {
-    if (inactive()) return;
-    dialogSeq++;
-    problem.textContent = '';
-    const header = block('sl-row sl-dialoghead', el('h2', 'sl-title', name), btn('关闭', close));
-    dialog.replaceChildren(block('sl-inside', header, problem, ...parts));
-    if (!dialog.open) dialog.showModal();
-    dialog.scrollTop = 0;
-    return dialogSeq;
+    if (dialog.open) return detail.tell(message, isError);
+    notice.textContent = message;
+    notice.dataset.error = String(isError);
   }
   function expandMount() {
     graphMount.full.hidden = true;
@@ -380,6 +260,7 @@ export function mountLibrary(ctx) {
       'layout',
       JSON.stringify({
         viewport: { scale: graphView.scale, x: graphView.x, y: graphView.y },
+        pad: graphView.pad || 0,
         points: [...graphView.points].slice(-1200),
       })
     );
@@ -434,7 +315,14 @@ export function mountLibrary(ctx) {
     data = view;
     commitQuery();
     byId = new Map(data.rows.map((m) => [m.id, m]));
+    eventChildren = new Map();
+    for (const m of data.rows) {
+      if (!m.eventRoot || !byId.has(m.eventRoot)) continue;
+      if (!eventChildren.has(m.eventRoot)) eventChildren.set(m.eventRoot, []);
+      eventChildren.get(m.eventRoot).push(m);
+    }
     rank = null;
+    uncertainHits = [];
     searchVersion++;
     selected.clear();
     draw();
@@ -465,12 +353,18 @@ export function mountLibrary(ctx) {
         ...(subject.value && { subject: subject.value }),
       });
       if (inactive() || id !== searchVersion) return;
-      rank = new Map(res.rows.map((m, i) => [m.id, i]));
+      uncertainHits = (res.uncertain ?? []).flatMap(({ id }) => {
+        const row = byId.get(id);
+        return row && unverified(row) && (!state.value || state.value === 'all' || state.value === 'candidate')
+          ? [row] : [];
+      });
+      const unverifiedIds = new Set(uncertainHits.map((m) => m.id));
+      rank = new Map(res.rows.flatMap((m, i) => unverifiedIds.has(m.id) ? [] : [[m.id, i]]));
       page = 0;
       selected.clear();
       focusId = '';
       draw();
-      tell('按相关度展示 · 最多 50 条。修改检索条件后恢复本地筛选。');
+      tell('按相关度展示 · 最多 50 条，另列相关的未核实补记。修改检索条件后恢复本地筛选。');
     } catch (e) {
       if (!inactive() && id === searchVersion) tell('检索失败：' + String(e.message || e), true);
     }
@@ -487,7 +381,8 @@ export function mountLibrary(ctx) {
       committed = true;
       if (inactive()) return;
       close();
-      if (!(await load())) return;
+      const closedSeq = detail.revision;
+      if (!(await load()) || !isCurrent(closedSeq)) return;
       after?.(result);
       tell(result?.duplicate ? '已存在相同记忆，已打开原条目。' : ok);
     } catch (e) {
@@ -532,7 +427,7 @@ export function mountLibrary(ctx) {
     const previous = removeGraph(backTo === 'timeline' || backTo === 'play');
     output.replaceChildren();
     stats.replaceChildren();
-    const list = rows();
+    let list = rows();
     sub.textContent = `${data.rows.length} 条记忆 · ${data.edges.length} 条关联`;
     if (tab !== 'graph') exitGraph(false);
     for (const b of views.children) b.setAttribute('aria-pressed', String(tab === b.dataset.view));
@@ -556,6 +451,15 @@ export function mountLibrary(ctx) {
       x.append(el('span', '', name), el('strong', '', n));
       x.setAttribute('aria-pressed', String(k === state.value && tier.value === t));
       stats.append(x);
+    }
+    if (uncertainHits.length) {
+      const matches = uncertainHits.map((m) => btn('', () => memoryDetail(m.id), 'sl-line'));
+      matches.forEach((button, i) => {
+        const m = uncertainHits[i];
+        button.append(badge(m), el('strong', 'sl-name', memoTitle(m)), listSource(m));
+      });
+      output.append(box('相关但未核实的补记', el('p', 'sl-sub', '这些印象未经确认，不视为已核实的记忆。'),
+        block('sl-lines', ...matches)));
     }
     if (tab === 'graph' && loaded) {
       const current = rowsAt(list, graphView.cutoff);
@@ -591,6 +495,15 @@ export function mountLibrary(ctx) {
       else output.append(graphMount.graph);
       graphMount.control(backTo)?.focus({ preventScroll: true });
       return;
+    }
+    const matching = new Set(list.map((m) => m.id));
+    const grouped = new Map();
+    if (!rank) {
+      for (const m of list) {
+        const children = eventChildren.get(m.id)?.filter((child) => matching.has(child.id));
+        if (children?.length) grouped.set(m.id, children);
+      }
+      list = list.filter((m) => !m.eventRoot || !grouped.has(m.eventRoot));
     }
     if (!list.length) {
       const empty = !data.rows.length;
@@ -648,12 +561,14 @@ export function mountLibrary(ctx) {
     output.append(lines);
     for (const m of current) {
       const x = btn('', () => memoryDetail(m.id), 'sl-line');
+      const when = occurred(m);
       x.append(badge(m), el('strong', 'sl-name', memoTitle(m)));
       x.append(
         block(
           'sl-meta',
-          el('span', '', fmt(m.occurredAt)),
-          el('span', '', m.permanent ? '不衰减' : '强度 ' + pct(m.strength))
+          el('span', '', when === '未知' ? '发生未知' : when),
+          el('span', '', m.permanent ? '不衰减' : '强度 ' + pct(m.strength)),
+          listSource(m)
         )
       );
       const [label, checkbox] = check('', selected.has(m.id));
@@ -663,8 +578,22 @@ export function mountLibrary(ctx) {
         checkbox.checked ? selected.add(m.id) : selected.delete(m.id);
         syncSelection();
       };
-      lines.append(block('sl-entry', label, x));
+      const children = grouped.get(m.id);
+      if (children?.length) {
+        const event = el('details', 'sl-box');
+        const members = block('sl-stack');
+        event.append(el('summary', 'sl-h', `展开同事件子条 · ${children.length} 条`), members);
+        for (const child of children) {
+          const item = btn('', () => memoryDetail(child.id), 'sl-line');
+          item.append(badge(child), el('strong', 'sl-name', memoTitle(child)), listSource(child));
+          members.append(item);
+        }
+        lines.append(block('sl-entry', label, block('sl-stack sl-event-list', x, event)));
+      } else lines.append(block('sl-entry', label, x));
     }
+  }
+  function listSource(m) {
+    return el('span', 'sl-sub sl-list-source', '来源：' + cut(sourceText(m), 38));
   }
   async function batchChange(restore) {
     const subset = [...selected]
@@ -709,22 +638,6 @@ export function mountLibrary(ctx) {
       el('p', 'sl-text', message),
       block('sl-row sl-footer', btn('取消', onBack), btn('确认删除', onDelete, 'sy-primary sl-primary'))
     );
-  }
-  function editForm(title, fields, onSave, onBack) {
-    const form = el('form', 'sl-form');
-    form.append(...fields);
-    const submit = btn('保存', null, 'sy-primary sl-primary');
-    submit.type = 'submit';
-    form.onsubmit = (e) => {
-      e.preventDefault();
-      try {
-        onSave();
-      } catch (err) {
-        tell(err.message, true);
-      }
-    };
-    form.append(block('sl-row sl-wide sl-footer', btn('取消', onBack), submit));
-    drawer(title, form);
   }
   function memoryForm(m, replace = false, initialSubject = 'self') {
     const editing = m && !replace;
@@ -815,165 +728,26 @@ export function mountLibrary(ctx) {
       m ? () => memoryDetail(m.id) : close
     );
   }
-  function memoryDetail(id) {
-    const m = byId.get(id);
-    if (!m) return;
-    const actions = block('sl-row sl-actions'),
-      links = block('sl-stack');
-    const run = (action, payload = {}, ok) => mutate(action, { id, ...payload }, () => memoryDetail(id), ok);
-    const modify = (patch) => run('update', patch);
-    actions.append(btn(m.locked ? '解锁' : '锁定', () => modify({ locked: !m.locked })));
-    if (!m.locked) {
-      actions.prepend(btn('编辑', () => memoryForm(m), 'sy-primary sl-primary'));
-      actions.append(
-        btn(m.pinned ? '取消置顶' : '置顶', () => modify({ pinned: !m.pinned })),
-        btn(m.suppressed ? '允许自动召回' : '禁止自动召回', () => modify({ suppressed: !m.suppressed }))
-      );
-      if (m.status === 'archived') actions.append(btn('恢复', () => run('restore')));
-      else actions.append(btn('归档', () => run('archive')));
-      if (listed(m)) {
-        if (m.kind === 'commitment' && !m.done) actions.append(btn('标记完成', () => run('complete')));
-        if (m.status === 'active') actions.append(btn('替代', () => memoryForm(m, true)));
-        const evidence = input('textarea', '', '说明这次确认的新依据');
-        evidence.required = true;
-        evidence.maxLength = 2000;
-        actions.append(
-          btn('确认并强化', () =>
-            editForm(
-              '确认并强化',
-              [label('独立确认依据', evidence)],
-              () => run('confirm', { evidence: evidence.value }),
-              () => memoryDetail(id)
-            )
-          )
-        );
-      }
-      actions.append(
-        btn('永久删除', () => {
-          confirmDelete(
-            '永久删除记忆',
-            `删除「${memoTitle(m)}」及其修订记录和关联？此操作无法撤销。`,
-            () => mutate('purge', { id }, null, '已永久删除'),
-            () => memoryDetail(id)
-          );
-        })
-      );
-    }
-    actions.append(
-      btn('在星图中定位', () => {
-        close();
-        resetFilters();
-        state.value = 'all';
-        tab = 'graph';
-        graphView.connected = false;
-        graphView.cutoff = null;
-        focusId = id;
-        draw();
-      })
-    );
-    const info = el('dl', 'sl-data');
-    for (const [key, value] of [
-      ['发生', fmt(m.occurredAt)],
-      ['到期', fmt(m.expiresAt)],
-      ['更新', fmt(m.updatedAt)],
-      ['强度', m.permanent ? '不衰减' : pct(m.strength)],
-      ['最近确认', fmt(m.confirmedAt)],
-      ['确认次数', m.confirmCount],
-      ['召回次数', m.recallCount],
-      ['可信度', pct(m.confidence)],
-      ['情绪', m.mood],
-      ['来源', m.source],
-      ['提供者', m.provider],
-      ['依据', m.evidence],
-      ['标签', m.tags.join(' · ')],
-      ['编号', id],
-    ]) {
-      if (value !== undefined && value !== '') info.append(el('dt', '', key), el('dd', 'sl-text', value));
-    }
-    for (const edge of data.edges.filter((e) => e.from === id || e.to === id)) {
-      const other = byId.get(edge.from === id ? edge.to : edge.from);
-      if (!other) continue;
-      const row = block(
-        'sl-row',
-        btn((edge.from === id ? '→ ' : '← ') + relations[edge.type] + ' · ' + memoTitle(other), () =>
-          memoryDetail(other.id)
-        )
-      );
-      if (edge.type !== 'supersedes' && !m.locked && !other.locked)
-        row.append(btn('解除', () => mutate('unlink', edge, () => memoryDetail(id), '已解除关联')));
-      links.append(row);
-    }
-    if (!links.childElementCount) links.append(el('p', 'sl-sub', '尚无关联记忆。'));
-    if (!m.locked) {
-      const choices = data.rows.filter((x) => x.id !== id && !x.locked);
-      if (choices.length) {
-        const target = option(
-          '目标记忆',
-          Object.fromEntries(choices.map((x) => [x.id, `${cut(memoTitle(x), 40)} · ${x.id.slice(-5)}`]))
-        );
-        const type = option(
-          '关系类型',
-          Object.fromEntries(Object.entries(relations).filter(([k]) => k !== 'supersedes'))
-        );
-        links.append(
-          block(
-            'sl-linker',
-            type,
-            target,
-            btn('添加关联', () =>
-              mutate('link', { from: id, to: target.value, type: type.value }, () => memoryDetail(id))
-            )
-          )
-        );
-      }
-    }
-    const versions = el('details', 'sl-box');
-    versions.append(el('summary', 'sl-h', '修订历史'));
-    const seq = drawer(
-      '记忆详情',
-      badge(m),
-      el('h3', 'sl-name', memoTitle(m)),
-      el('p', 'sl-text', m.content),
-      actions,
-      info,
-      box('关联记忆', links),
-      versions
-    );
-    versions.ontoggle = async () => {
-      if (!versions.open || versions.childElementCount > 1) return;
-      const v = block('sl-stack');
-      versions.append(v);
-      v.textContent = '读取中…';
-      try {
-        const items = await ctx.call('history', { id });
-        if (seq !== dialogSeq || inactive()) return;
-        v.replaceChildren();
-        if (!items.length) v.textContent = '暂无修订。';
-        for (const [index, row] of items.entries()) {
-          const item = block(
-            'sl-version',
-            el('strong', '', row.title),
-            el('span', 'sl-sub', fmt(row.updatedAt)),
-            el('div', 'sl-text', row.content)
-          );
-          if (!m.locked)
-            item.append(
-              btn('还原此版本', () => {
-                if (confirm('用这份历史版本替换当前记忆？当前版本仍可在修订历史中查看。'))
-                  run('restoreVersion', { index }, '已还原历史版本');
-              })
-            );
-          v.append(item);
-        }
-      } catch (e) {
-        v.textContent = String(e.message || e);
-      }
-    };
-  }
+  const memoryDetail = createLibraryDetail(ctx, {
+    lookup: (id) => byId.get(id), view: () => data, hasChildren: (id) => eventChildren.has(id),
+    drawer, isCurrent, mutate,
+    confirmAction, editForm, confirmDelete, memoryForm,
+    locate(id) {
+      close();
+      resetFilters();
+      state.value = 'all';
+      tab = 'graph';
+      graphView.connected = false;
+      graphView.cutoff = null;
+      focusId = id;
+      draw();
+    },
+  });
   refresh();
   const dispose = () => {
     stopped = true;
     filter.cancel();
+    organize.dispose();
     removeGraph();
     close();
     exitGraph(false);
@@ -1680,133 +1454,14 @@ export function mountOwner(ctx) {
   return { dispose };
 }
 
-// A bounded galaxy: local circles circle their own core; shared memories follow
-// nested ellipses that enclose both cores. The same orbit seeds draw the static view.
-const personalRings = [
-  [105, 105],
-  [73, 73],
-  [134, 134],
-  [52, 52],
-  [160, 160],
-];
-const sharedRings = [
-  [400, 210],
-  [374, 184],
-  [425, 225],
-  [350, 161],
-  [440, 226],
-];
-export function graphLayout(
-  rows,
-  edges,
-  { focus = '', connected = false, points = new Map(), orbitRows = rows } = {}
-) {
-  const sid = new Set(rows.map((m) => m.id));
-  const graphEdges = edges.filter((e) => sid.has(e.from) && sid.has(e.to));
-  const neighbors = new Map();
-  for (const { from, to } of graphEdges) {
-    if (!neighbors.has(from)) neighbors.set(from, new Set());
-    if (!neighbors.has(to)) neighbors.set(to, new Set());
-    neighbors.get(from).add(to);
-    neighbors.get(to).add(from);
-  }
-  const near = neighbors.get(focus) || new Set();
-  const score = (m) =>
-    m.id === focus
-      ? 100
-      : near.has(m.id)
-        ? 50
-        : m.pinned
-          ? 4
-          : m.tier === 'precious'
-            ? 3
-            : m.tier === 'important'
-              ? 2
-              : 1;
-  const pool = rows.filter((m) => !connected || neighbors.has(m.id));
-  const included = pool.sort((a, b) => score(b) - score(a)).slice(0, graphCap);
-  const cores = [
-    { key: 'self', x: 285, y: 270, radius: 31 },
-    { key: 'owner', x: 675, y: 270, radius: 31 },
-  ];
-  const orbitPool = new Map(included.map((m) => [m.id, m]));
-  for (const m of orbitRows) {
-    if (orbitPool.size >= graphCap) break;
-    orbitPool.set(m.id, m);
-  }
-  const groups = { self: [], owner: [], shared: [] },
-    orbits = new Map();
-  for (const m of orbitPool.values()) groups[memorySubject(m)].push(m.id);
-  for (const [key, ids] of Object.entries(groups)) {
-    if (!ids.length) continue;
-    ids.sort();
-    const shared = key === 'shared',
-      owner = key === 'owner';
-    const { x, y } = shared ? { x: graphWidth / 2, y: graphHeight / 2 } : cores[owner ? 1 : 0];
-    const rings = shared ? sharedRings : personalRings;
-    const perRing = shared ? 9 : 7,
-      layers = Math.min(rings.length, Math.ceil(ids.length / perRing));
-    const slots = Math.ceil(ids.length / layers),
-      period = shared ? 210000 : owner ? 145000 : 132000;
-    const tracks = rings.slice(0, layers).map(([rx, ry]) => orbitTrack(x, y, rx, ry, period));
-    ids.forEach((id, i) => {
-      const phase = i / layers / slots + (shared ? 0.025 : owner ? 0.82 : 0.59);
-      orbits.set(id, { phase, track: tracks[i % layers] });
-    });
-  }
-  const nodes = included.map((m) => {
-    const key = memorySubject(m),
-      orbit = orbits.get(m.id),
-      radius = m.tier === 'precious' ? 13 : m.tier === 'important' ? 11 : 8;
-    const point = points.get(m.id),
-      fixed = storedPoint(point);
-    const [x, y] = fixed ? boundNode(...point) : orbitPoint(orbit);
-    return { m, key, radius, x, y, fixed, orbit };
-  });
-  const index = new Map(nodes.map((n) => [n.m.id, n]));
-  const possible = graphEdges.filter((e) => index.has(e.from) && index.has(e.to));
-  const connections = (
-    focus
-      ? possible.sort(
-          (a, b) => Number(b.from === focus || b.to === focus) - Number(a.from === focus || a.to === focus)
-        )
-      : possible
-  )
-    .slice(0, 900)
-    .map((e) => ({ ...e, a: index.get(e.from), b: index.get(e.to) }));
-  return { cores, nodes, index, connections, poolSize: pool.length, relationCount: possible.length };
-}
-
-export function graphHighlight(nodes, connections, active) {
-  const ids = new Set(),
-    cores = new Set();
-  if (!active) return { ids, cores };
-  if (active.core) {
-    cores.add(active.core);
-    for (const n of nodes) if (n.key === active.core || n.key === 'shared') ids.add(n.m.id);
-  } else {
-    ids.add(active.id);
-    for (const e of connections) {
-      if (e.from === active.id) ids.add(e.to);
-      if (e.to === active.id) ids.add(e.from);
-    }
-    for (const n of nodes)
-      if (ids.has(n.m.id)) {
-        if (n.key !== 'owner') cores.add('self');
-        if (n.key !== 'self') cores.add('owner');
-      }
-  }
-  return { ids, cores };
-}
-
 // Labels are anchored independently of the orbit angles. Collision checks are
 // in world coordinates, so a zoom or pan does not reshuffle the captions.
-function graphLabels(nodes, cores) {
+function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
   const ordered = [...nodes].sort(
     (a, b) =>
       Number(b.emphasis) - Number(a.emphasis) ||
       Number(b.m.pinned ?? false) - Number(a.m.pinned ?? false) ||
-      b.radius - a.radius
+      b.radius - a.radius || (b.m.strength ?? 1) - (a.m.strength ?? 1)
   );
   const all = [...nodes, ...cores];
   for (const n of all) {
@@ -1840,13 +1495,25 @@ function graphLabels(nodes, cores) {
   });
   const intersects = (a, b, gap) =>
     a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
+  let budget = Infinity;
+  function setScale(scale) {
+    budget = Math.max(8, Math.round(20 * scale ** 1.5));
+    const size = 13 * expansion / Math.sqrt(Math.max(1, scale));
+    for (const n of nodes) n.caption.style.fontSize = size + 'px';
+  }
   function paint(position = (n) => n, settle = false) {
+    let remaining = budget;
     const reserved = cores.map((c) => rectangle(c.captionBox, c.x, c.y + 51));
     const occupied = all.map((n) => {
       const { x, y } = position(n);
       return { n, x, y, r: (n.emphasis ? n.radius + 9 : n.radius + (n.m?.tier === 'precious' ? 4 : 0)) + 3 };
     });
     for (const n of ordered) {
+      if (remaining <= 0) {
+        if (n.labelVisible !== false) n.caption.setAttribute('visibility', 'hidden');
+        n.labelVisible = false;
+        continue;
+      }
       const { x, y } = position(n),
         b = n.captionBox,
         r = n.radius + (n.emphasis ? 9 : n.m.tier === 'precious' ? 4 : 0) + 6;
@@ -1873,7 +1540,8 @@ function graphLabels(nodes, cores) {
         if (slot === undefined || slot < 0) return false;
         const [dx, dy] = options[slot];
         rect = rectangle(b, x + dx, y + dy);
-        if (rect.left < 4 || rect.top < 4 || rect.right > graphWidth - 4 || rect.bottom > graphHeight - 4)
+        if (rect.left < 4 - padX || rect.top < 4 - padY ||
+          rect.right > graphWidth + padX - 4 || rect.bottom > graphHeight + padY - 4)
           return false;
         if (reserved.some((other) => intersects(rect, other, gap))) return false;
         return !occupied.some((p) => {
@@ -1898,6 +1566,7 @@ function graphLabels(nodes, cores) {
       n.labelCandidate = next;
       const visible = next >= 0 && (settle || n.labelVisible || n.labelReady >= 12);
       if (visible) {
+        remaining--;
         reserved.push(rect);
         if (
           previous !== next ||
@@ -1913,7 +1582,7 @@ function graphLabels(nodes, cores) {
       n.labelVisible = visible;
     }
   }
-  return { paint, measure };
+  return { paint, measure, setScale };
 }
 
 function constellation(
@@ -1933,7 +1602,7 @@ function constellation(
 ) {
   const width = graphWidth,
     height = graphHeight;
-  const { cores, nodes, index, connections, poolSize, relationCount } = graphLayout(rows, edges, {
+  const { bounds, cores, nodes, index, connections, poolSize, relationCount } = graphLayout(rows, edges, {
     ...view,
     focus,
     orbitRows: time.allRows,
@@ -1964,7 +1633,10 @@ function constellation(
     for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
     return n;
   };
-  const plot = svg('svg', { viewBox: `0 0 ${width} ${height}`, role: 'group', 'aria-label': '记忆星图' }),
+  const { dx, dy } = bounds;
+  const expansion = Math.max(1 + 2 * dx / width, 1 + 2 * dy / height);
+  const viewBox = [-dx, -dy, width + 2 * dx, height + 2 * dy].join(' ');
+  const plot = svg('svg', { viewBox, role: 'group', 'aria-label': '记忆星图' }),
     field = svg('g');
   const markerId = 'sl-arrow-' + Math.random().toString(36).slice(2);
   const defs = svg('defs'),
@@ -1990,6 +1662,8 @@ function constellation(
     }
   for (const e of connections) {
     e.el = svg('line', { class: `sl-edge sl-edge-${e.type}` });
+    const cluster = e.a.orbit.cluster;
+    if ((cluster || e.b.orbit.cluster) && cluster !== e.b.orbit.cluster) e.el.classList.add('sl-bridge');
     const label = svg('title');
     label.textContent = relations[e.type] || '关联记忆';
     e.el.append(label);
@@ -2000,7 +1674,14 @@ function constellation(
   const camera = { scale: view.scale, x: view.x, y: view.y },
     focal = index.get(focus);
   if (focal) Object.assign(camera, { scale: 1, x: width / 2 - focal.x, y: height / 2 - focal.y });
+  let projectedScale;
+  const dense = nodes.length > 32 || expansion > 1;
   function project() {
+    if (dense && projectedScale !== camera.scale) {
+      captions.setScale(camera.scale);
+      if (projectedScale !== undefined) measureCaptions();
+      projectedScale = camera.scale;
+    }
     field.setAttribute('transform', `translate(${camera.x} ${camera.y}) scale(${camera.scale})`);
   }
   function place() {
@@ -2089,6 +1770,9 @@ function constellation(
       role: 'button',
       'aria-label': memoTitle(m),
     }));
+    if (radius < 8) {
+      node.append(svg('rect', { x: -8, y: -8, width: 16, height: 16, rx: 8, fill: 'transparent' }));
+    }
     if (special) node.append(svg('circle', { r: radius + 9, class: 'sl-halo' }));
     if (m.tier === 'precious') node.append(svg('circle', { r: radius + 4 }));
     const shape = svg('circle', { r: radius });
@@ -2164,7 +1848,7 @@ function constellation(
     };
     field.append(g);
   }
-  const captions = graphLabels(nodes, cores);
+  const captions = graphLabels(nodes, cores, bounds, expansion);
   function begin(e, node) {
     if (e.button !== 0 || drag) return;
     e.stopPropagation();
@@ -2190,7 +1874,9 @@ function constellation(
     if (!drag.moved) return;
     if (drag.node) {
       const node = drag.node;
-      let [x, y] = boundNode(drag.x + dx / camera.scale, drag.y + dy / camera.scale);
+      let [x, y] = boundNode(drag.x + dx / camera.scale, drag.y + dy / camera.scale, Math.max(bounds.dx, bounds.dy));
+      x = clamp(x, 34 - bounds.dx, width - 34 + bounds.dx);
+      y = clamp(y, 28 - bounds.dy, height - 28 + bounds.dy);
       for (const c of cores) {
         const ox = x - c.x,
           oy = y - c.y,
@@ -2218,6 +1904,7 @@ function constellation(
       node.y = Math.round(node.y);
       motion.refresh(true);
       view.points.delete(node.m.id);
+      view.pad = Math.max(view.pad || 0, bounds.dx, bounds.dy);
       view.points.set(node.m.id, [node.x, node.y]);
       if (view.points.size > 1200) view.points.delete(view.points.keys().next().value);
       layoutStatus.textContent = saveLayout() ? '节点位置已保存在此设备。' : '节点位置仅在当前面板保留。';
@@ -2264,8 +1951,9 @@ function constellation(
   const save = btn('保存视角', () => {
     Object.assign(view, {
       scale: camera.scale,
-      x: clamp(camera.x, -width * 5, width),
-      y: clamp(camera.y, -height * 5, height),
+      pad: Math.max(view.pad || 0, dx, dy),
+      x: clamp(camera.x, -width * 5 - dx * 5, width + dx * 5),
+      y: clamp(camera.y, -height * 5 - dy * 5, height + dy * 5),
     });
     layoutStatus.textContent = saveLayout() ? '视角已保存在此设备。' : '视角仅在当前面板保留。';
   });
@@ -2389,14 +2077,14 @@ function constellation(
       el(
         'div',
         'sl-sub',
-        '个人记忆围绕自己的核心，共同记忆围绕两颗核心。悬停暂停；滚轮缩放，拖动平移或固定星点。单击打开详情，双击或 Shift+Enter 聚焦关联。最多显示 200 个节点。'
+        '有关联的记忆优先结成小星座，拖动固定的星点不自动归组。悬停暂停并查看标题；滚轮放大查看更多标题，拖动平移或固定星点。单击打开详情，双击或 Shift+Enter 聚焦关联。最多显示 200 个节点。'
       ),
       layoutStatus
     )
   );
   place();
-  captions.paint(undefined, true);
   project();
+  captions.paint(undefined, true);
   highlight();
   const motion = mountMotion({
     graph,

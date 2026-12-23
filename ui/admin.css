@@ -278,16 +278,56 @@
 .sy .sa-row:last-child {
   padding-bottom: 0;
 }
-.sy .sa-row summary {
+.sy .sa-row > summary {
   cursor: pointer;
   overflow-wrap: anywhere;
   font-weight: 550;
 }
-.sy .sa-row[open] summary {
+.sy .sa-row[open] > summary {
   margin-bottom: 9px;
 }
 .sy .sa-row p {
   margin: 4px 0;
+}
+.sy .sa-log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.sy .sa-log-filters .sa-field {
+  flex: 1 1 120px;
+  max-width: 230px;
+}
+.sy .sa-log-entry > summary > * {
+  margin-inline-end: 8px;
+}
+.sy .sa-log-entry > summary > .sy-pill {
+  margin-block: 1px;
+}
+.sy .sa-log-time {
+  display: inline-block;
+}
+.sy .sa-log-detail {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+  padding-inline-start: 14px;
+}
+.sy .sa-log-hit {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.sy .sa-log-history > .sa-body {
+  gap: 8px;
+}
+.sy .sa-log-revision > div {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sy .sa-log-revision + .sa-log-revision {
+  border-top: 1px solid var(--sy-line);
+  padding-top: 8px;
 }
 .sy .sa-status {
   border: 1px solid var(--sy-line);

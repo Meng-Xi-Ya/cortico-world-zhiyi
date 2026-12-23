@@ -1,16 +1,19 @@
 import {chromium} from 'playwright-core';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';import {join} from 'node:path';import {tmpdir} from 'node:os';import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';import {join} from 'node:path';import {tmpdir} from 'node:os';import assert from 'node:assert/strict';
 import def from '../src/index.js';
 const dir=mkdtempSync(join(tmpdir(),'shiyi-browser-')),cfg=def.defaults(),keys=new Map();
-const w=def.create({cfg,dataDir:dir,secret:k=>keys.get(k),storeSecret:(k,v)=>keys.set(k,v),persist:p=>Object.assign(cfg,p)});
+const persist=patch=>{Object.assign(cfg,patch);writeFileSync(join(dir,'config.json'),JSON.stringify({worlds:{zhiyi:cfg}}))};
+persist({enabled:true});
+const w=def.create({cfg,botDir:dir,dataDir:dir,secret:k=>keys.get(k),storeSecret:(k,v)=>keys.set(k,v),persist});
 let b;const errors=[];
 try{
   b=await chromium.launch({channel:'msedge',headless:true});
   await w.start({store:{latestCursor:()=>0,range:()=>[]},log:console});
   const ui=w.webUi('zh'),p=await b.newPage({offline:true,viewport:{width:1180,height:850}});p.setDefaultTimeout(4500);p.on('pageerror',e=>errors.push(e.message));
-  const panelIds=['library','owner','quality','logs','jobs','model','settings'];
+  const panelIds=['library','owner','quality','settings','model','logs'];
   assert.deepEqual(ui.panels.map(({id})=>id).sort(),[...panelIds].sort());
-  for(const [field,value] of Object.entries(cfg))if(typeof value==='boolean')assert.equal(value,false,field+' must default to off');
+  const newDefaults = ['memoryRead','memoryWrite','memoryManage','reminderEnabled'];
+  for(const [field,value] of Object.entries(w.cfg))if(typeof value==='boolean')assert.equal(value,newDefaults.includes(field),field+' default');
   const ids=[];
   for(const [kind,tier,title,content,subject] of [
    ['experience','precious','第一次共同设计记忆库','一起梳理了记忆从形成到淡忘的过程，也讨论了哪些经历值得长期保留。','shared'],
@@ -99,7 +102,7 @@ try{
   const kindLabels = await p.getByLabel('类型', { exact: true }).evaluate((select) =>
     Object.fromEntries([...select.options].filter(o => o.value).map(o => [o.value, o.textContent]))
   );
-  assert.deepEqual(Object.keys(kindLabels), Object.keys(cfg.halfLives));
+  assert.deepEqual(Object.keys(kindLabels), Object.keys(w.cfg.halfLives));
   assert.equal(kindLabels.preference, '喜好习惯');
   assert.equal(kindLabels.commitment, '待办约定');
   assert.equal(kindLabels.self, '自我经历');
@@ -197,7 +200,7 @@ try{
   assert.equal(await suggestion(approve).count(),0);assert.equal((await w.invoke('ownerRead',{})).displayName,approve);
   await plain(approve).waitFor();assert.equal(await p.locator('main img').count(),0);
 
-  for(const id of ['quality','logs','jobs','model','settings']){
+  for(const id of ['quality','logs','model','settings']){
     await tab(id);await check(id);
     if(id==='settings'){
       const a=await name('reminisceEnabled').boundingBox(),b=await name('reminisceDaily').boundingBox();
@@ -210,7 +213,7 @@ try{
       await name('model').blur();await saved();
       const keyInput=p.getByLabel('接口密钥',{exact:true});await keyInput.fill('FAKE-test-key');
       await button('保存密钥').first().click();await plain('密钥已绑定当前接口').waitFor();assert.equal(await keyInput.inputValue(),'');
-      await name('autoIndex').check();await saved();assert.equal(cfg.autoIndex,true);assert.equal(cfg.embeddingEnabled,false);
+      await name('autoIndex').check();await saved();assert.equal(cfg.autoIndex,true);assert.equal(w.cfg.embeddingEnabled,false);
       assert.match(await feature('autoIndex').innerText(),/需开启向量检索$/);
       await name('autoIndex').uncheck();await saved();
       assert.equal(await name('rerankEnabled').isChecked(),false);
@@ -227,22 +230,43 @@ try{
     }
   }
   const permissions=['memoryRead','memoryWrite','memoryManage','ownerRead','ownerSuggest'];
+  assert(await name('decayEnabled').isVisible());
+  assert(!await name('graceDays').isVisible());
+  assert(!await name('halfLives.experience').isVisible());
+  await plain('高级设置 · 遗忘速度').click();
+  assert.equal(await name('graceDays').inputValue(),'14');
+  assert.equal(await name('halfLives.experience').inputValue(),'30');
+  const halfLife = name('halfLives.experience');
+  await halfLife.fill('45');await halfLife.blur();await saved();
+  assert.equal(w.cfg.halfLives.experience,45);
+  assert.equal(w.cfg.halfLives.preference,60);
+  assert.equal(w.cfg.decayEnabled,false);
   await p.getByLabel('个人资料',{exact:true}).waitFor();
   for (const [kind, label] of Object.entries(kindLabels)) {
     const field = p.getByLabel(label, { exact: true });
     assert.equal(await field.getAttribute('name'), `halfLives.${kind}`);
   }
-  for(const key of [...permissions,'autoRecall','scheduleEnabled','reflectionEnabled','reminisceEnabled','decayEnabled','autoClean','backupEnabled'])assert.equal(await name(key).isChecked(),false,key);
+  for(const key of [...permissions,'autoRecall','scheduleEnabled','reflectionEnabled','reminisceEnabled','decayEnabled','autoClean','backupEnabled'])assert.equal(await name(key).isChecked(),newDefaults.includes(key),key);
+  await plain('高级设置 · 遗忘速度').click();
+  assert(!await halfLife.isVisible());
+  assert(await name('decayEnabled').isVisible());
+  await plain('高级设置 · 遗忘速度').click();
+  assert.equal(await halfLife.inputValue(),'45');
+  await plain('高级设置 · 遗忘速度').click();
+  for(const key of ['memoryRead','memoryWrite','memoryManage']){
+    await name(key).uncheck();await saved();assert.equal(cfg[key],false);
+    if(key==='memoryRead')assert(await name('memoryWrite').isChecked());
+  }
   for(const key of ['proactiveWrite','requestWrite','qqEnabled','qqTimeoutMs','readArchive','qqSemantic'])assert.equal(await name(key).count(),0,key);
   await p.getByLabel('启用记忆注入',{exact:true}).check();await saved();assert.equal(cfg.autoRecall,true);assert.equal(cfg.memoryRead,false);
   await name('scheduleEnabled').check();await saved();assert.match(await feature('schedule').innerText(),/需开启读取记忆$/);
   await name('memoryRead').check();await saved();assert.equal(cfg.memoryRead,true);assert.match(await feature('schedule').innerText(),/所需开关已全部开启$/);
   assert.match(await feature('scheduleWrite').innerText(),/需开启写入记忆$/);
   await name('memoryWrite').check();await saved();assert.equal(cfg.memoryWrite,true);assert.match(await feature('scheduleWrite').innerText(),/所需开关已全部开启$/);
-  await name('ownerSuggest').check();await saved();assert.equal(cfg.ownerSuggest,true);assert.equal(cfg.ownerRead,false);
+  await name('ownerSuggest').check();await saved();assert.equal(cfg.ownerSuggest,true);assert.equal(w.cfg.ownerRead,false);
   for(const key of ['memoryManage','ownerRead']){await name(key).check();await saved();assert.equal(cfg[key],true,key)}
   await name('recallLimit').fill('6');await name('recallLimit').blur();await saved();assert.equal(cfg.recallLimit,6);
-  await name('reminisceEnabled').click();await button('确认开启').waitFor();assert.equal(cfg.reminisceEnabled,false);
+  await name('reminisceEnabled').click();await button('确认开启').waitFor();assert.equal(w.cfg.reminisceEnabled,false);
   await name('recallLimit').fill('8');await name('recallLimit').blur();await plain('待保存 1 项').waitFor();assert.equal(cfg.recallLimit,8);
   await button('取消').click();await saved();assert.equal(await name('reminisceEnabled').isChecked(),false);
   await name('reminisceEnabled').click();await button('确认开启').click();await saved();assert.equal(cfg.reminisceEnabled,true);
@@ -379,5 +403,5 @@ try{
   assert(await allOnPage.evaluate(el => el.indeterminate));
   console.log('PASS IME, stale results, selection across pages, transfer notice, consent and offline rebuild');
   await p.emulateMedia({colorScheme:'dark'});for(const id of ['library','owner','settings']){await tab(id);await check(id+' dark')}
-  assert.deepEqual(errors,[]);console.log('PASS seven panels; graph/list and fullscreen titlebar clearance; subject filters/default; owner edit and review; 360/1180 light/dark; key, permissions, autosave and import preview');
+  assert.deepEqual(errors,[]);console.log('PASS six panels; graph/list and fullscreen titlebar clearance; subject filters/default; owner edit and review; 360/1180 light/dark; key, permissions, autosave and import preview');
 }finally{try{await b?.close()}finally{try{await w.stop()}finally{rmSync(dir,{force:true,recursive:true})}}}

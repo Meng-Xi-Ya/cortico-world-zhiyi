@@ -12,8 +12,17 @@ const model=graphLayout(fixture,edges);
 assert.deepEqual(model.cores.map(({key})=>key),['self','owner']);
 assert.equal(model.connections.length,3,'ignore unmatched endpoints');
 assert.deepEqual(graphLayout(fixture,edges),model,'layout is deterministic');
-for(const core of model.cores)for(const n of model.nodes.filter(n=>n.key===core.key)){
+const unlinked = graphLayout(fixture, []);
+for(const core of unlinked.cores)for(const n of unlinked.nodes.filter(n=>n.key===core.key)){
   assert(Math.abs(Math.hypot(n.x-core.x,n.y-core.y)-105)<.01,'personal memories circle their own core');
+}
+assert.equal(model.nodes.filter(n=>n.orbit.cluster).length,4);
+assert.equal(new Set(model.nodes.filter(n=>n.orbit.cluster).map(n=>n.orbit.cluster)).size,1);
+for(const e of model.connections){
+  for(const t of [0,10000,60000,120000]){
+    const [x,y]=orbitPoint(e.a.orbit,t),[u,v]=orbitPoint(e.b.orbit,t);
+    assert(Math.abs(Math.hypot(x-u,y-v)-Math.hypot(e.a.x-e.b.x,e.a.y-e.b.y))<1e-6);
+  }
 }
 const galaxyRows=[row(1),...Array.from({length:5},(_,i)=>row(i+2,{subject:'owner'})),
   ...Array.from({length:13},(_,i)=>row(i+7,{subject:'shared'}))];

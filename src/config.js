@@ -1,10 +1,17 @@
 export const KEY = 'ZHIYI_EMBED_API_KEY';
 export const RERANK_KEY = 'ZHIYI_RERANK_API_KEY';
 export const kinds = ['profile', 'preference', 'experience', 'relationship', 'emotion', 'commitment', 'self'];
-export function defaults() {
+
+// The host merges this object before create(), even for older deployments. Do not prefill feature settings here.
+export function hostDefaults() {
+  return { enabled: false };
+}
+
+export function legacyDefaults() {
   return {
     enabled: false,
     scheduleEnabled: false,
+    reminderEnabled: false,
     scheduleMode: 'random',
     intervalMinutes: 180,
     jitterPercent: 20,
@@ -70,6 +77,25 @@ export function defaults() {
   };
 }
 
+export function defaults() {
+  return {
+    ...legacyDefaults(),
+    memoryRead: true,
+    memoryWrite: true,
+    memoryManage: true,
+    reminderEnabled: true,
+    halfLives: {
+      profile: 180,
+      preference: 60,
+      experience: 30,
+      relationship: 120,
+      emotion: 21,
+      commitment: 90,
+      self: 60,
+    },
+  };
+}
+
 export const bounds = {
   intervalMinutes: [1, 10080],
   jitterPercent: [0, 90],
@@ -103,6 +129,27 @@ const options = {
   jobMode: ['auto', 'cognition', 'main', 'manual'],
   provider: ['openai', 'ollama'],
 };
+// If a saved limit is unusable, do not inherit its enable flag with a potentially broader limit.
+export const guardedLimits = [
+  [['maxNewHour', 'maxNewDay'], ['memoryWrite']],
+  [
+    ['scheduleMode', 'intervalMinutes', 'jitterPercent', 'clockTimes', 'sleep'],
+    ['scheduleEnabled', 'reflectionEnabled', 'reminisceEnabled'],
+  ],
+  [
+    ['dailyJobs', 'jobCreates', 'jobUpdates', 'jobMode'],
+    ['scheduleEnabled', 'reflectionEnabled'],
+  ],
+  [['reminisceDaily', 'reminisceCooldownMinutes', 'reminisceRepeatDays'], ['reminisceEnabled']],
+  [
+    ['sleep', 'reminisceCooldownMinutes', 'reminisceRepeatDays', 'recallLimit', 'recallChars', 'summaryChars',
+      'coreChars', 'repeatMinutes'],
+    ['autoRecall'],
+  ],
+  [['graceDays', 'halfLives'], ['decayEnabled']],
+  [['cleanDays'], ['autoClean']],
+  [['backupKeep'], ['backupEnabled']],
+];
 const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const validInt = (n, [lo, hi]) => Number.isSafeInteger(n) && n >= lo && n <= hi;
 
@@ -173,4 +220,47 @@ export function validate(current, patch) {
     next.sleep = pair.join('~');
   }
   return next;
+}
+
+// A saved deployment can predate fields or contain a malformed value. Recover independent values without
+// defaulting a whole section to new-install permissions or discarding other valid half-life choices.
+export function normalizeConfig(input) {
+  const base = legacyDefaults();
+  delete base.enabled;
+  let cfg = base;
+  const skipped = new Set();
+  const apply = (key, value) => {
+    try {
+      cfg = validate(cfg, { [key]: value });
+    } catch {
+      skipped.add(key);
+    }
+  };
+  const keys = Object.keys(base).sort((a, b) =>
+    Number(typeof base[a] === 'boolean') - Number(typeof base[b] === 'boolean')
+  );
+  for (const key of keys) {
+    if (!Object.hasOwn(input ?? {}, key) || input[key] === undefined) continue;
+    const value = input[key];
+    if (key === 'halfLives' && value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const kind of kinds) if (Object.hasOwn(value, kind)) apply(key, { [kind]: value[kind] });
+    } else if (key !== 'scheduleMode') apply(key, value);
+    else {
+      // An empty clock list is valid off clock mode; when switching to it, validate the list first.
+      if (value === 'clock' && input.clockTimes !== undefined) apply('clockTimes', input.clockTimes);
+      apply(key, value);
+    }
+  }
+  for (const [limits, flags] of guardedLimits) {
+    if (!limits.some((key) => skipped.has(key))) continue;
+    for (const key of flags) {
+      if (cfg[key]) skipped.add(key);
+      cfg[key] = false;
+    }
+  }
+  return { cfg, skipped: [...skipped] };
+}
+
+export function configOf(input) {
+  return normalizeConfig(input).cfg;
 }

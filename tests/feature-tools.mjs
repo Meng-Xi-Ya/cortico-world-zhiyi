@@ -1,0 +1,339 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { defaults } from '../src/config.js';
+import { Recall } from '../src/recall.js';
+import { Reminders } from '../src/reminders.js';
+import { Store } from '../src/store.js';
+import { declarations, tools } from '../src/tools.js';
+import { trustLabel } from '../src/trust.js';
+
+function fixture(t, settings = {}) {
+  let now = Date.parse('2026-12-20T08:00:00+08:00');
+  t.mock.method(Date, 'now', () => now);
+  const events = [];
+  const host = { store: { get: (cursor) => events[cursor - 1], range: () => [...events] } };
+  const db = new DatabaseSync(':memory:');
+  const cfg = { ...defaults(), memoryRead: true, memoryWrite: true, memoryManage: true, ...settings };
+  const store = new Store(db, () => cfg);
+  db.exec('CREATE TABLE writes(ts INTEGER,evidence TEXT,exempt INTEGER);');
+  const recall = new Recall(db, store, () => cfg, () => '');
+  const jobs = { write: (jobId, action, fn) => fn() };
+  const w = { cfg, store, db, recall, jobs, host, running: true };
+  w.reminders = new Reminders(w);
+  w.reminders.start();
+  t.after(() => { w.reminders.stop(); db.close(); });
+  const calls = new Map(tools(w).map((tool) => [tool.name, tool]));
+  async function call(name, action, input = {}, context) {
+    const result = await calls.get('public_memory_' + name).handler({ action, ...input }, context);
+    if (result.failed) throw Error(result.text);
+    return JSON.parse(result);
+  }
+  function push(text, patch = {}) {
+    const event = {
+      cursor: events.length + 1,
+      source: 'console',
+      origin: 'internal',
+      type: 'console.message',
+      ts: new Date(now).toISOString(),
+      meta: { body: text },
+      ...patch,
+    };
+    events.push(event);
+    return event.cursor;
+  }
+  return { call, cfg, store, w, push, now: () => now, advance: (ms) => { now += ms; } };
+}
+
+test('backfill checks evidence, quota, duplicate days and live write permission', async (t) => {
+  const { call, cfg, store, w, push, now } = fixture(t, { maxNewHour: 2 });
+  const content = '我们在松林营地第一次搭帐篷。';
+  const data = { subject: 'shared', content, occurredAt: now() - 86_400_000 };
+  await assert.rejects(call('write', 'create', { ...data, requested: true }), /可信|原始/);
+  await assert.rejects(call('write', 'backfill', { ...data, cursor: 999, evidence: content }), /没有可核对/);
+  await assert.rejects(call('write', 'backfill', { ...data, evidence: '' }), /可信|原始/);
+  await assert.rejects(call('write', 'backfill', { ...data, requested: true }), /可信|原始/);
+  assert.equal(store.all().length, 0);
+  const pending = call('write', 'backfill', data);
+  cfg.memoryWrite = false;
+  await assert.rejects(pending, /未授权/);
+  assert.equal(store.all().length, 0);
+  cfg.memoryWrite = true;
+  const first = await call('write', 'backfill', data);
+  assert.equal(first.uncertain, true);
+  assert.deepEqual(await call('write', 'backfill', data), { ok: true, duplicate: true, id: first.id });
+  assert.equal(store.raw(first.id).confirmCount, 0);
+  assert.equal(store.raw(first.id).evidence, '');
+  assert.equal(store.raw(first.id).confirmedAt, 0);
+
+  const sameTextOtherDay = { ...data, occurredAt: now() - 172_800_000 };
+  const hints = await call('reflect', 'find_existing', sameTextOtherDay);
+  assert.equal(hints.items.find((x) => x.id === first.id).exact, false);
+  const second = await call('write', 'backfill', { ...sameTextOtherDay, evidence: content, cursor: push(content) });
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.uncertain, false);
+  assert.equal(store.raw(second.id).evidence, content);
+  await assert.rejects(call('write', 'backfill', { content: '另一次从江滩出发。' }), /额度/);
+  assert.equal(store.all().length, 2);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM writes').get().n, 2);
+});
+
+test('ordinary no-evidence notes become protected candidates without widening write capabilities', async (t) => {
+  const { call, cfg, store, w, now } = fixture(t, { memoryRead: false, ownerSuggest: true });
+  const note = {
+    subject: 'owner', kind: 'preference', title: '彩绘素材', summary: '主人偏好彩绘瓷片。',
+    content: '主人收集用于彩绘的深蓝色瓷片。', tags: ['彩绘'], mood: '放松',
+    occurredAt: now() - 86_400_000, expiresAt: now() + 86_400_000,
+    tier: 'important', sensitive: true, localOnly: false, suppressed: true,
+  };
+  cfg.memoryWrite = false;
+  await assert.rejects(call('write', 'create', note), /未授权/);
+  cfg.memoryWrite = true;
+  const saved = await call('write', 'create', note);
+  assert.equal(saved.uncertain, true);
+  const row = store.raw(saved.id);
+  for (const [key, value] of Object.entries(note)) {
+    if (key === 'localOnly') assert.equal(row[key], true, 'sensitive notes remain local');
+    else assert.deepEqual(row[key], value, key);
+  }
+  assert.equal(row.status, 'candidate');
+  assert.equal(row.evidence, '');
+  assert.equal(row.provider, '');
+  assert.equal(row.confirmCount, 0);
+  assert.deepEqual(await call('write', 'create', note), { ok: true }, 'write-only duplicate does not reveal the id');
+  await assert.rejects(call('search', 'read', { id: saved.id }), /未授权/);
+  await assert.rejects(call('write', 'create', { ...note, requested: true, saveUnverified: true }), /不能用于/);
+  await assert.rejects(call('write', 'confirm', { id: saved.id, saveUnverified: true }), /不能用于/);
+  await assert.rejects(call('write', 'create', { ...note, jobId: 'synthetic-job', saveUnverified: true }), /不能用于/);
+  await assert.rejects(call('owner', 'suggest', { patch: { preferredName: '青花' } }), /原始/);
+  await assert.rejects(call('write', 'create', { ...note, id: saved.id, saveUnverified: true }), /既有编号/);
+  await assert.rejects(call('write', 'create', { ...note, content: 'API_KEY=TEST-not-a-real-key' }), /凭据/);
+  w.jobs.job = { id: 'synthetic-job' };
+  await assert.rejects(call('write', 'create', { ...note, content: '另一条偏好。' }), /整理任务/);
+  assert.equal(store.all().length, 1);
+  assert.deepEqual(w.db.prepare('SELECT evidence, exempt FROM writes').all().map((x) => ({ ...x })), [
+    { evidence: '', exempt: 0 },
+  ]);
+});
+
+test('old excerpts fail clearly, reuse input for unverified save, and old cursors can still verify', async (t) => {
+  const { call, store, push, now, advance } = fixture(t);
+  const old = '去年我们在山坡露台看过蓝色风车。';
+  const cursor = push(old);
+  advance(11 * 60_000);
+  const draft = {
+    subject: 'shared', title: '山坡露台', content: old, evidence: old, tags: ['风车'], occurredAt: now() - 86_400_000,
+  };
+  await assert.rejects(call('write', 'backfill', draft), (e) => {
+    assert.match(e.message, /不在最近 10 分钟内.*未保存.*saveUnverified: true/u);
+    assert(!e.message.includes(old));
+    return true;
+  });
+  assert.equal(store.all().length, 0);
+  const unverified = await call('write', 'backfill', { ...draft, saveUnverified: true });
+  const row = await call('search', 'read', { id: unverified.id });
+  assert.equal(row.content, draft.content);
+  assert.equal(row.occurredAt, draft.occurredAt);
+  assert.equal(row.title, draft.title);
+  assert.deepEqual(row.tags, draft.tags);
+  assert.equal(row.trust, '未核实补记');
+  assert.equal(row.evidence, '');
+  assert.equal(row.provider, '');
+
+  const verified = await call('write', 'backfill', { ...draft, cursor, occurredAt: draft.occurredAt - 86_400_000 });
+  const fromOriginal = await call('search', 'read', { id: verified.id });
+  assert.equal(fromOriginal.uncertain, false);
+  assert.equal(fromOriginal.evidence, old);
+  assert.equal(fromOriginal.source, `可信原话补记 · console:${cursor}`);
+  assert.equal(fromOriginal.trust, '普通记录', 'host provenance is not independent confirmation');
+
+  const recent = '今天我们新装了一座松木书架。';
+  push(recent);
+  const created = await call('write', 'create', { subject: 'shared', content: recent, evidence: recent });
+  assert.equal((await call('search', 'read', { id: created.id })).evidence, recent);
+  const invalid = { content: '黄铜摆件在钟楼展柜。', evidence: '工作区摘录，非宿主证据', suppressed: true };
+  await assert.rejects(call('write', 'create', invalid), /无可信匹配.*saveUnverified: true/u);
+  const fallback = await call('write', 'create', { ...invalid, saveUnverified: true });
+  const saved = store.raw(fallback.id);
+  assert.equal(saved.content, invalid.content);
+  assert.equal(saved.suppressed, true);
+  assert.equal(saved.evidence, '');
+});
+
+test('failed or changed host evidence cannot silently become a checked note', async (t) => {
+  const { call, store, w, push } = fixture(t);
+  const content = '我们在灰岩坡上搭了三脚架。';
+  const cursor = push(content);
+  push(content, { source: 'workspace', type: 'note' });
+  await assert.rejects(call('write', 'backfill', { content, evidence: content, cursor: 2 }), /非|不是可信/u);
+  push(content);
+  await assert.rejects(call('write', 'backfill', { content, evidence: content }), /不唯一/u);
+  const pending = call('write', 'backfill', { content, evidence: content, cursor });
+  const get = w.host.store.get;
+  w.host.store.get = (id) => ({ ...get(id), meta: { body: `不是原始版本：${content}` } });
+  await assert.rejects(pending, /核对期间已变化.*saveUnverified: true/u);
+  assert.equal(store.all().length, 0);
+});
+
+test('only whole, independent and relevant new words can confirm a revised backfill', async (t) => {
+  const { call, store, push, advance } = fixture(t);
+  const old = '我和主人在青山湖边第一次坐木船。';
+  const corrected = '我和主人在青山湖边第一次划皮艇。';
+  const previous = push(old);
+  advance(1000);
+  const { id } = await call('write', 'backfill', {
+    subject: 'shared', content: old, title: '第一次坐木船', tags: ['比赛'], mood: '兴奋',
+  });
+  assert.equal((await call('search', 'read', { id })).occurredAt, null);
+  await assert.rejects(call('write', 'confirm', { id }), /可信|原始/);
+  await assert.rejects(call('write', 'confirm', { id, evidence: old, cursor: previous }), /晚于最近修改/);
+  await assert.rejects(call('write', 'confirmBackfill', { id }), /无效参数/);
+  await call('write', 'update', { id, summary: '也可能是别的船。', status: 'conflict' });
+  for (let i = 0; i < 2; i++) {
+    const found = await call('search', 'search', { query: '青山湖边' });
+    assert(!found.items.some((m) => m.id === id));
+    assert(found.uncertain.some((m) => m.id === id && m.uncertain));
+  }
+  assert.equal(store.raw(id).status, 'candidate');
+  assert.equal(store.raw(id).confirmCount, 0);
+  advance(1000);
+  const negative = push('不对，不是' + old);
+  await assert.rejects(call('write', 'confirm', { id, evidence: old, cursor: negative }), /整条/);
+  const unrelated = '今天雨很大，办公室提前关门。';
+  await assert.rejects(call('write', 'confirm', { id, evidence: unrelated, content: unrelated,
+    cursor: push(unrelated) }), /旧事细节/);
+  const cursor = push(corrected);
+  await assert.rejects(call('write', 'confirm', { id, evidence: corrected, cursor, content: corrected,
+    summary: '木船比赛获胜' }), /标题和摘要/);
+  const result = await call('write', 'confirm', { id, evidence: corrected, cursor, content: corrected });
+  assert.equal(result.uncertain, false);
+  const updated = await call('search', 'read', { id });
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.confirmCount, 1);
+  assert.equal(updated.trust, '有确认依据');
+  assert.equal(updated.content, corrected);
+  assert(updated.source.endsWith(' · console:' + cursor));
+  assert.equal(updated.tags.length, 0);
+  assert.equal(updated.mood, '');
+  assert(!updated.title.includes('木船'));
+  assert(!updated.summary.includes('别的船'));
+  assert((await call('search', 'history', { id })).items.some((m) => m.content === old && m.uncertain));
+  await assert.rejects(call('write', 'confirm', { id, evidence: corrected, cursor }), /此依据已使用/);
+});
+
+test('search summaries, detail, history and event views share factual trust labels', async (t) => {
+  const { call, store, push, advance } = fixture(t);
+  const regular = store.run('create', { content: '星港钟亭有一只印花木箱。' }, true);
+  const conjecture = store.run('create', { content: '星港钟亭可能重新开放。', status: 'candidate' }, true);
+  const disputed = store.run('create', { content: '星港钟亭是不是上周迁址存在分歧。', status: 'conflict' }, true);
+  const draft = await call('write', 'backfill', { content: '星港钟亭曾经展示手摇木偶。' });
+  const proof = '我见过星港钟亭的那只印花木箱。';
+  advance(1000);
+  await call('write', 'confirm', { id: regular.id, evidence: proof, cursor: push(proof) });
+  const search = await call('search', 'search', { query: '星港钟亭' });
+  assert.equal(search.items.find((m) => m.id === regular.id).trust, '有确认依据');
+  assert.equal(search.uncertain.find((m) => m.id === draft.id).trust, '未核实补记');
+
+  await call('manage', 'merge_event', { id: regular.id, to: disputed.id, relation: 'conflict' });
+  const read = await call('search', 'read', { id: regular.id });
+  assert.equal(read.trust, trustLabel(store.raw(regular.id)));
+  assert.equal(trustLabel({ ...read, confirmationStale: true }), '可信度未明');
+  assert.equal(read.event.items.find((m) => m.id === disputed.id).trust, '争议');
+  assert.equal((await call('search', 'read', { id: conjecture.id })).trust, '推测');
+  assert.equal((await call('search', 'history', { id: regular.id })).items[0].trust, '普通记录');
+
+  advance(1000);
+  await call('write', 'update', { id: regular.id, content: '星港钟亭的箱子换成金属了。' });
+  assert.equal((await call('search', 'read', { id: regular.id })).trust, '可信度未明');
+  assert.equal(trustLabel({ ...regular, source: '', confidence: 1, recallCount: 900 }), '可信度未明');
+  assert.equal(trustLabel({ ...regular, confidence: 1, recallCount: 900 }), '普通记录');
+  assert.equal(trustLabel({ status: 'archived', previous: 'candidate', backfill: true }), '未核实补记');
+  assert.equal(trustLabel({ status: 'archived', previous: 'conflict', confirmedAt: 9 }), '争议');
+});
+
+test('event attachments preserve subject and uncertainty; stale undo is rejected', async (t) => {
+  const { call, cfg, store, w } = fixture(t);
+  const content = '和主人在红溪公园参加绘画接力。';
+  const main = store.run('create', { content, subject: 'owner' }, true);
+  const args = { id: main.id, content, subject: 'shared', relation: 'conflict' };
+  const failedDraft = { ...args, cursor: 999, evidence: content };
+  await assert.rejects(call('write', 'backfill', failedDraft), /找不到该游标.*saveUnverified: true/u);
+  cfg.memoryManage = false;
+  await assert.rejects(call('write', 'backfill', { ...failedDraft, saveUnverified: true }), /未授权.*memoryManage/u);
+  cfg.memoryManage = true;
+  const child = await call('write', 'backfill', { ...failedDraft, saveUnverified: true });
+  assert.equal(child.attached, true);
+  assert.equal(child.uncertain, true);
+  const view = await call('search', 'read', { id: main.id });
+  assert.equal(view.content, main.content);
+  assert.deepEqual(view.event.items.map(({ subject, uncertain }) => [subject, uncertain]), [
+    ['owner', false], ['shared', true],
+  ]);
+  assert.equal(view.event.items[1].eventRelation, 'conflict');
+  assert.equal(view.event.items[1].eventVersion, child.version);
+  const duplicate = await call('write', 'backfill', args);
+  assert.equal(duplicate.id, child.id);
+  assert.equal(duplicate.attached, false);
+  await assert.rejects(call('manage', 'unmerge_event', { id: main.id, to: child.id }), /原同事件/);
+  await call('manage', 'unmerge_event', { id: main.id, to: child.id, version: child.version });
+  const renewed = await call('manage', 'merge_event', { id: main.id, to: child.id });
+  assert.notEqual(renewed.version, child.version);
+  await assert.rejects(call('manage', 'unmerge_event', { id: main.id, to: child.id, version: child.version }),
+    /归属|变化/);
+  store.run('update', { id: child.id, localOnly: true }, true);
+  assert.equal((await call('search', 'read', { id: main.id })).event, undefined);
+  w.jobs.job = { id: 'synthetic-job' };
+  await assert.rejects(call('manage', 'merge_event', { id: main.id, to: child.id }), /整理期间/);
+  await assert.rejects(call('write', 'backfill', { content }), /整理任务不能/);
+});
+
+test('relation reflection is read-only, local, and revocation-safe; edge undo is versioned', async (t) => {
+  const { call, cfg, store } = fixture(t);
+  const network = t.mock.method(globalThis, 'fetch', () => { throw Error('unexpected network'); });
+  const content = '周末在红溪公园的银杏展跑接力，借了蓝色秒表。';
+  const x = store.run('create', { title: '银杏展接力', content, subject: 'owner' }, true);
+  const y = store.run('create', { title: '银杏展接力', content, subject: 'shared' }, true);
+  const result = await call('reflect', 'relation_candidates');
+  assert(result.items.some(({ from, to, type }) => [from, to].includes(x.id) && [from, to].includes(y.id) &&
+    type === 'related'));
+  assert.equal(store.edges().length, 0);
+  assert.equal(network.mock.callCount(), 0);
+  const pending = call('reflect', 'relation_candidates');
+  cfg.memoryRead = false;
+  await assert.rejects(pending, /未授权/);
+  await assert.rejects(call('manage', 'link', { from: x.id, to: y.id, type: 'related' }), /未授权/);
+  cfg.memoryRead = true;
+  const { version } = await call('manage', 'link', { from: x.id, to: y.id, type: 'related' });
+  assert.match(version, /^[0-9a-f]{32}$/u);
+  await assert.rejects(call('manage', 'link', { from: x.id, to: y.id, type: 'related' }), /已存在/);
+  const args = { from: x.id, to: y.id, type: 'related', version };
+  await assert.rejects(call('manage', 'unlink', { ...args, version: '0'.repeat(32) }), /关联已变更/);
+  await call('manage', 'unlink', args);
+  await call('manage', 'ignore_relation', { from: x.id, to: y.id });
+  assert.equal((await call('reflect', 'relation_candidates')).total, 0);
+});
+
+test('versioned model reminders require authorization and formal unfinished commitments', async (t) => {
+  const { call, cfg, now, w } = fixture(t, { reminderEnabled: false });
+  assert.equal(declarations.length, 5);
+  const { id } = await call('write', 'create', { kind: 'commitment', content: '我约好下午整理书架。' });
+  const { id: unverified } = await call('write', 'backfill', { kind: 'commitment', content: '也许还要借书。' });
+  const times = { remindAt: now() + 3600_000, dueAt: now() + 7200_000 };
+  await assert.rejects(call('manage', 'set_reminder', { id, ...times }), /授权约定提醒/);
+  cfg.reminderEnabled = true;
+  await assert.rejects(call('manage', 'set_reminder', { id: unverified, ...times }), /正式待办/);
+  await assert.rejects(call('manage', 'reminder_status'), /缺少目标/);
+  assert.equal((await call('manage', 'reminder_status', { id })).status, 'none');
+  const scheduled = await call('manage', 'set_reminder', { id, ...times });
+  assert.equal(scheduled.status, 'scheduled');
+  assert.match(scheduled.remindAtText, /2026-12-20 09:00:00.*北京时间/);
+  const snooze = await call('manage', 'snooze_reminder', { id, version: scheduled.version,
+    remindAt: now() + 5400_000, dueAt: null });
+  assert.equal(snooze.dueAt, null);
+  await assert.rejects(call('manage', 'cancel_reminder', { id, version: scheduled.version }), /变化/);
+  assert.equal((await call('manage', 'cancel_reminder', { id })).status, 'cancelled');
+  assert.equal(w.store.raw(id).done, false);
+  await call('manage', 'set_reminder', { id, ...times });
+  await call('manage', 'complete', { id });
+  assert.equal(w.reminders.run('reminderStatus', { id }).status, 'cancelled');
+});

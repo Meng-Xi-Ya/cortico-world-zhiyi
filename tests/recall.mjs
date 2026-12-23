@@ -4,9 +4,10 @@ import {DatabaseSync} from 'node:sqlite';
 import {defaults} from '../src/config.js';
 import {Store} from '../src/store.js';
 import {Recall} from '../src/recall.js';
+import { vectorScores } from '../src/vectors.js';
 
 const db = new DatabaseSync(':memory:');
-const c=defaults(), store=new Store(db,()=>c), recall=new Recall(db,store,()=>c,()=>key);
+const c={...defaults(),memoryRead:false}, store=new Store(db,()=>c), recall=new Recall(db,store,()=>c,()=>key);
 const original=globalThis.fetch, requests=[];
 let key='FAKE-SHIYI', behavior='normal';
 const vector=text=>text.includes('饮料')||text.includes('茉莉')?[1,0,0]:[0,1,0];
@@ -43,6 +44,11 @@ try{
   assert.deepEqual(ids(await query('郊游',{from:Date.now()-5000})),[]);
   assert.deepEqual(ids(await query('',{subject:'owner'})),[tea.id]);
   assert.deepEqual(ids(await query('望远镜',{subject:'owner'})),[]);
+  const normalized = add('ＡＰＩ 手册 #记号', { tags: ['ＲＥＡＤ'] });
+  assert.deepEqual(ids(await query('api？！', { tag: 'read' })), [normalized.id]);
+  assert.deepEqual(ids(await query('#', { tag: 'read' })), [normalized.id]);
+  assert.deepEqual(ids(await query('关于', { tag: 'read' })), []);
+  store.run('purge', { id: normalized.id }, true);
   await assert.rejects(query('',{subject:'invalid'}),/主体/);
   assert.deepEqual(ids(await query('完全不相关的雪山',{auto:true,subject:'owner'})),[]);
   assert.deepEqual(ids(await query('望远镜',{auto:true,subject:'shared'})),[old.id]);
@@ -133,6 +139,33 @@ try{
   assert(!ids(semantic).includes(unrelated.id));assert.equal((await status()).today,requests.length);
   assert.deepEqual(ids(await query('饮料',{subject:'owner'})),[tea.id]);
   assert.deepEqual(ids(await query('饮料',{subject:'self'})),[]);
+
+  // A synchronous rollback must restore the vector evicted by the update trigger.
+  db.exec('BEGIN');
+  db.prepare("UPDATE memories SET data=json_set(data,'$.summary','替换摘要') WHERE id=?").run(tea.id);
+  assert.equal(db.prepare('SELECT 1 FROM recall_vectors WHERE id=?').get(tea.id), undefined);
+  db.exec('ROLLBACK');
+  assert.deepEqual(ids(await query('饮料')), [tea.id]);
+
+  // A query already sent to the embedding service cannot reuse the just-cleared index.
+  behavior = () => recall.run('clearVectors');
+  const clearedDuringQuery = await query('饮料');
+  assert.equal(clearedDuringQuery.mode, 'fallback');
+  assert.match(clearedDuringQuery.notice, /已清除/);
+  assert.deepEqual(ids(clearedDuringQuery), []);
+  behavior = 'normal';
+  assert((await rebuild()).ok);
+
+  // Relevance does not validate the identity of the indexed title and summary.
+  behavior = () => {
+    db.prepare('UPDATE recall_vectors SET hash=? WHERE id=?').run('obsolete', tea.id);
+  };
+  const staleDuringQuery = await query('饮料');
+  assert.equal(staleDuringQuery.mode, 'hybrid');
+  assert.deepEqual(ids(staleDuringQuery), []);
+  behavior = 'normal';
+  assert((await rebuild()).ok);
+
   const toolPending = add('工具触发的自动索引记录');
   c.autoIndex = true;
   const beforeRevocation = requests.length;
@@ -233,3 +266,21 @@ try{
   await recall.run('clearVectors');assert.equal((await status()).indexed,0);
   console.log('PASS offline network spy, semantic subject, quota, config cancellation, staleness, abort, timeout and fallback');
 }finally{globalThis.fetch=original;db.close()}
+
+// A view can start partway through a backing buffer, or be unaligned.
+const bytesAt = (offset, numbers) => {
+  const block = new Uint8Array(offset + numbers.length * 4 + 4);
+  const bytes = block.subarray(offset, block.length - 4);
+  bytes.set(new Uint8Array(Float32Array.from(numbers).buffer));
+  return bytes;
+};
+const vectorRows = [
+  { id: 'aligned', hash: 'a', vector: bytesAt(4, [0.5, 0.5]) },
+  { id: 'unaligned', hash: 'b', vector: bytesAt(1, [0.5, 0.5]) },
+  { id: 'belowThreshold', hash: 'c', vector: bytesAt(0, [0.25, 0.5]) },
+  { id: 'nonfinite', hash: 'c', vector: bytesAt(0, [0.25, NaN]) },
+  { id: 'wrongDimensions', hash: 'd', vector: bytesAt(0, [1]) },
+];
+const scores = new Map();
+vectorScores({ prepare: () => ({ iterate: () => vectorRows }) }, 'synthetic-provider', Float32Array.of(1, 0.5), scores);
+assert.deepEqual([...scores], [['aligned', { hash: 'a', cos: 0.75 }], ['unaligned', { hash: 'b', cos: 0.75 }]]);

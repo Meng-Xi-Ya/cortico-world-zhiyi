@@ -26,7 +26,7 @@ export function orbitTrack(cx, cy, rx, ry, period) {
   return { cx, cy, rx, ry, period, arc };
 }
 
-export function orbitPoint({ track, phase }, elapsed = 0) {
+export function orbitPoint({ track, phase, spin }, elapsed = 0) {
   const { cx, cy, rx, ry, period, arc } = track;
   let fraction = (((phase + elapsed / period) % 1) + 1) % 1;
   if (arc) {
@@ -41,7 +41,10 @@ export function orbitPoint({ track, phase }, elapsed = 0) {
     fraction = (lo + (target - arc[lo]) / (arc[hi] - arc[lo])) / (arc.length - 1);
   }
   const angle = fraction * tau;
-  return [cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)];
+  const x = cx + rx * Math.cos(angle), y = cy + ry * Math.sin(angle);
+  if (!spin) return [x, y];
+  const turn = spin.angle + tau * (elapsed % 180000) / 180000;
+  return [x + spin.radius * Math.cos(turn), y + spin.radius * Math.sin(turn)];
 }
 
 function modeFor(preference, reduced, nodes, edges) {

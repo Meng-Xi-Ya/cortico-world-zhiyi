@@ -8,6 +8,7 @@ import { DAY, MINUTE as MIN, beijingDay as dayOf, beijingMidnight as midnight } 
 const minute = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3));
 const stamp = (cfg) =>
   `${allowed(cfg, 'organize')}:${cfg.scheduleMode}:${cfg.jobMode}:${cfg.clockTimes}:${cfg.intervalMinutes}:${cfg.jitterPercent}:${allowed(cfg, 'reminisce')}`;
+const canSchedule = (cfg) => allowed(cfg, 'organize') && cfg.jobMode !== 'manual';
 const text = (s, n) => (typeof s === 'string' ? s.trim().slice(0, n) : '');
 const EVENT_BATCH = 16,
   MAX_RANGE = 256,
@@ -36,7 +37,7 @@ const proactiveLabels = Object.freeze({
 });
 
 export function nextCheck(cfg, now, random = Math.random) {
-  if (!allowed(cfg, 'reminisce') && !(allowed(cfg, 'organize') && cfg.jobMode !== 'manual')) return null;
+  if (!allowed(cfg, 'reminisce') && !canSchedule(cfg)) return null;
   if (cfg.scheduleMode === 'clock') {
     const times = cfg.clockTimes.split(',').map((t) => midnight(now) + minute(t) * MIN);
     return Math.min(...times.map((t) => (t > now ? t : t + DAY)));
@@ -85,14 +86,19 @@ export class Jobs {
     this.db.prepare('INSERT OR REPLACE INTO job_state VALUES(1,?)').run(JSON.stringify(state));
     this.state = state;
   }
-  log(status, reason, job = this.job, mode = job?.mode ?? this.getConfig().jobMode) {
+  log(status, reason, job, trigger) {
     const at = this.now();
+    trigger ??= job?.trigger ?? 'scheduled';
     const record = {
       id: job?.id ?? randomUUID(),
       at,
       status,
       reason,
-      mode,
+      mode: job?.mode ?? (trigger === 'reminisce' ? 'reminisce' : this.getConfig().jobMode),
+      trigger,
+      source: trigger === 'manual' ? 'owner' : 'system',
+      action: trigger === 'manual' ? 'manualOrganize' :
+        trigger === 'scheduled' ? 'scheduledOrganize' : 'reminisce',
       count: job?.events.length ?? 0,
       creates: job?.creates ?? 0,
       updates: job?.updates ?? 0,
@@ -111,6 +117,7 @@ export class Jobs {
   stop() {
     this.running = false;
     this.token?.abort();
+    this.job?.token.abort();
     this.token = null;
     clearTimeout(this.timer);
     clearTimeout(this.expiry);
@@ -147,30 +154,37 @@ export class Jobs {
     return !!(this.job || this.mainActive || this.cognitionInFlight);
   }
   authorized(job, cfg = this.getConfig()) {
+    const manual = job.trigger === 'manual';
     return (
-      allowed(cfg, 'organize') &&
+      (manual ? allowed(cfg, 'manualOrganize') : canSchedule(cfg)) &&
       (!job.canWrite || allowed(cfg, 'memoryWrite')) &&
-      (!job.reflection || allowed(cfg, 'reflection'))
+      (!job.reflection || allowed(cfg, manual ? 'manualReflection' : 'reflection'))
     );
   }
   changed(patch) {
     if (!this.running) return;
     const cfg = this.getConfig(),
       signature = stamp(cfg),
-      organize = allowed(cfg, 'organize');
+      organize = canSchedule(cfg),
+      memoryRead = allowed(cfg, 'manualOrganize');
     if (this.job && !this.authorized(this.job, cfg)) this.fail(this.job, '整理授权已关闭，未推进进度');
-    if (!organize) this.token?.abort();
     if (!allowed(cfg, 'reminisce') || Object.keys(patch ?? {}).some((k) => proactiveKeys.has(k))) {
       this.reminder = null;
       this.proactiveVersion++;
     }
-    if (this.state.cursor === null || organize !== this.state.organize) {
-      // Consent does not apply retroactively to conversations during opt-out.
-      this.save(
-        organize || this.state.cursor === null
-          ? { organize, cursor: this.host.store.latestCursor() }
-          : { organize }
-      );
+    const s = this.state;
+    if (s.cursor === null || memoryRead !== s.memoryRead || organize !== s.organize) {
+      const watermarks = { organize, memoryRead };
+      // Legacy state only recorded scheduled consent. Do not guess whether
+      // earlier messages were eligible for the newly independent manual path.
+      const previouslyReadable = s.memoryRead ?? s.organize;
+      if (s.cursor === null || (memoryRead && !previouslyReadable))
+        watermarks.cursor = this.host.store.latestCursor();
+      // Turning automatic work on cannot grant retrospective automatic access,
+      // but must not move an already-running manual batch's committed cursor.
+      if (organize && !s.organize)
+        watermarks.scheduledFrom = watermarks.cursor ?? this.host.store.latestCursor();
+      this.save(watermarks);
     }
     if (this.state.signature !== signature)
       this.save({ nextAt: nextCheck(cfg, this.now(), this.random), signature });
@@ -209,8 +223,8 @@ export class Jobs {
   }
   details(job) {
     if (!job) return null;
-    const { id, createdAt, mode, creates, updates, reflection } = job;
-    return { id, createdAt, mode, count: job.events.length, creates, updates, reflection };
+    const { id, createdAt, mode, trigger, creates, updates, reflection } = job;
+    return { id, createdAt, mode, trigger, count: job.events.length, creates, updates, reflection };
   }
   run(action, a = {}) {
     const cfg = this.getConfig(),
@@ -218,6 +232,7 @@ export class Jobs {
     if (action === 'jobStatus')
       return {
         nextAt: this.state.nextAt,
+        organizeNextAt: canSchedule(cfg) ? this.state.nextAt : null,
         today: s.today,
         limit: cfg.dailyJobs,
         creates: s.creates,
@@ -262,7 +277,7 @@ export class Jobs {
   requireWritableJob(jobId) {
     const job = this.job,
       cfg = this.getConfig();
-    if (!this.running || !job || job.id !== jobId || !job.read)
+    if (!this.running || !job || job.id !== jobId || !job.read || job.token.signal.aborted)
       throw Error('请先读取整理任务并使用对应的 jobId');
     if (!job.canWrite || !allowed(cfg, 'memoryWrite') || !this.authorized(job, cfg))
       throw Error('本次整理未获写入授权');
@@ -273,6 +288,7 @@ export class Jobs {
     const row = job.events.find((event) => event.cursor === cursor);
     if (typeof excerpt !== 'string' || !excerpt.trim() || !row?.text.includes(excerpt.trim()))
       throw Error('只能引用本次整理所提供的可信原文');
+    return job;
   }
   write(jobId, action, fn) {
     if (!jobId && !this.inJobScope()) return fn();
@@ -305,10 +321,10 @@ export class Jobs {
     job.token.abort();
     return this.log('failed', reason, job);
   }
-  collect() {
+  collect(manual) {
     const store = this.host.store,
       end = store.latestCursor();
-    let cursor = this.state.cursor;
+    let cursor = Math.max(this.state.cursor, manual ? 0 : (this.state.scheduledFrom ?? 0));
     if (end < cursor) throw Error('事件水位回退');
     const events = [];
     // range(limit) selects the tail, so bound the cursor interval instead.
@@ -334,34 +350,36 @@ export class Jobs {
     const cfg = this.getConfig(),
       now = this.now();
     if (!this.running) throw Error('织忆未运行');
-    const organize = allowed(cfg, 'organize');
-    if (manual && !organize) return this.log('skipped', '整理授权未开启');
+    const trigger = manual ? 'manual' : 'scheduled';
+    const log = (status, reason) => this.log(status, reason, null, trigger);
+    if (manual && !allowed(cfg, 'manualOrganize')) return log('skipped', '请先开启读取记忆');
     if (this.token || this.inJobScope() || this.phaseName !== 'idle' || this.host.isPaused?.())
-      return this.log('deferred', '主会话或整理任务忙碌，已延后');
-    if (!manual && quietHours(cfg, now)) return this.log('skipped', '休眠时段');
-    if (!manual && (!organize || cfg.jobMode === 'manual')) return this.reminisce();
+      return log('deferred', '主会话或整理任务忙碌，已延后');
+    if (!manual && quietHours(cfg, now)) return log('skipped', '休眠时段');
+    if (!manual && !canSchedule(cfg)) return this.reminisce();
     const token = (this.token = new AbortController());
     let job;
     try {
       if (this.usage().today >= cfg.dailyJobs)
-        return manual ? this.log('skipped', '达到每日整理上限') : this.reminisce('达到每日整理上限');
-      const batch = this.collect();
+        return manual ? log('skipped', '达到每日整理上限') : this.reminisce('达到每日整理上限');
+      const batch = this.collect(manual);
       if (!batch.events.length) {
         this.save({ cursor: batch.cursor });
-        return manual ? this.log('skipped', '没有新内容') : this.reminisce();
+        return manual ? log('skipped', '没有新内容') : this.reminisce();
       }
       const cognition = cfg.jobMode === 'main' || cfg.jobMode === 'manual' ? undefined : this.host.cognition;
-      if (!cognition && cfg.jobMode === 'cognition') return this.log('failed', '当前人格不支持独立认知任务');
+      if (!cognition && cfg.jobMode === 'cognition') return log('failed', '当前人格不支持独立认知任务');
       const usage = this.usage();
       job = {
         ...batch,
         token,
         id: randomUUID(),
         mode: cognition ? 'cognition' : 'main',
+        trigger,
         createdAt: now,
         creates: 0,
         updates: 0,
-        reflection: allowed(cfg, 'reflection') && !usage.reflection,
+        reflection: allowed(cfg, manual ? 'manualReflection' : 'reflection') && !usage.reflection,
         canWrite: allowed(cfg, 'memoryWrite'),
         read: false,
       };
@@ -406,7 +424,7 @@ export class Jobs {
       if (token.signal.aborted) return { status: 'failed', reason: '整理已取消' };
       return job === this.job && job
         ? this.fail(job, '请求失败，未推进进度')
-        : this.log('failed', '读取或调度失败，未推进进度');
+        : log('failed', '读取或调度失败，未推进进度');
     } finally {
       if (this.token === token) this.token = null;
     }
@@ -508,7 +526,7 @@ export class Jobs {
       this.usage(now).reminisced >= cfg.reminisceDaily ||
       this.reminder
     )
-      return this.log('skipped', reason);
+      return this.log('skipped', reason, null, 'reminisce');
     const enhanced = hasProactiveModes(cfg);
     const repeated = this.repeatedProactive(now, cfg);
     const options = { now, cfg, random: this.random, repeated: (id) => repeated.has(id) };
@@ -517,7 +535,7 @@ export class Jobs {
     const ready = enhanced
       ? rows.some((m) => !repeated.has(m.id) && hasProactiveCandidate(m, now, cfg))
       : !!picked;
-    if (!ready) return this.log('skipped', '暂无可回忆内容');
+    if (!ready) return this.log('skipped', '暂无可回忆内容', null, 'reminisce');
     const reminder = (this.reminder = {
       after: this.host.store.latestCursor(),
       expires: midnight(now) + DAY,

@@ -22,6 +22,38 @@ function formatBeijingTime(ts, missing = "—") {
   if (!Number.isFinite(ts) || ts <= 0) return missing;
   return new Date(ts).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
 }
+var beijingOffset = 8 * 60 * 60 * 1e3;
+var latestFieldTime = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - beijingOffset;
+function beijingFieldValue(ts) {
+  if (!Number.isFinite(ts) || ts <= 0 || ts > latestFieldTime) return "";
+  return new Date(ts + beijingOffset).toISOString().slice(0, 16);
+}
+function parseBeijingField(value) {
+  const ts = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? Date.parse(`${value}:00+08:00`) : NaN;
+  if (!Number.isFinite(ts) || beijingFieldValue(ts) !== value) throw Error("请填写有效的北京时间。");
+  return ts;
+}
+var reminderStates = {
+  none: "未设置",
+  scheduled: "已排程",
+  queued: "已入队",
+  rendered: "已交给会话渲染",
+  failed: "失败",
+  unknown: "送达未知",
+  cancelled: "已取消"
+};
+var reminderReasons = {
+  disabled: "提醒已关闭",
+  "permission-revoked": "授权已撤回",
+  "commitment-ineligible": "约定已不符合提醒条件",
+  "superseded-missed": "只补最近一次有效漏提醒",
+  "stale-missed": "已超过漏提醒补发时限",
+  "unconfirmed-restart": "重启后无法确认送达",
+  "unconfirmed-timeout": "无法确认送达",
+  "host-failed": "宿主投递失败"
+};
+var reminderState = (state) => reminderStates[state] ?? "状态未知";
+var reminderReason = (reason) => reason ? reminderReasons[reason] ?? "未提供详细原因" : "";
 
 // ui/labels.js
 var kinds = Object.freeze({
@@ -61,9 +93,606 @@ var protections = Object.freeze({
   sensitive: "敏感"
 });
 
+// ui/library-controls.js
+function label(text, x) {
+  const l = el(x.tagName === "DIV" ? "div" : "label", "sl-field");
+  l.append(el("span", "", text), x);
+  return l;
+}
+function option(name2, options, value) {
+  const s = el("select", "sy-input sl-input");
+  s.setAttribute("aria-label", name2);
+  for (const [k, v] of Object.entries(options)) s.add(new Option(v, k));
+  s.value = value ?? s.options[0]?.value ?? "";
+  return s;
+}
+function input(type, value = "", hint2 = "") {
+  const e = el(type === "textarea" ? "textarea" : "input", "sy-input sl-input");
+  if (type !== "textarea") e.type = type;
+  e.value = value ?? "";
+  e.placeholder = hint2;
+  return e;
+}
+function btn(text, fn, cls = "") {
+  const b = button(text, fn);
+  b.className += ` sl-btn ${cls}`;
+  return b;
+}
+function check(text, checked = false) {
+  const x = input("checkbox");
+  x.className = "";
+  x.checked = !!checked;
+  const l = el("label", "sl-check");
+  l.append(x, text);
+  return [l, x];
+}
+function pill(value, strong = false) {
+  return el("span", "sl-pill" + (strong ? " sl-contrast" : ""), value);
+}
+function box(title, ...nodes) {
+  return wrap("sl-box", el("h3", "sl-h", title), ...nodes);
+}
+function memoryDrawer(inactive) {
+  const dialog = el("dialog", "sl-dialog");
+  dialog.setAttribute("aria-label", "记忆详情");
+  const feedback = el("div", "sl-notice");
+  feedback.setAttribute("role", "status");
+  let revision = 0;
+  function tell(message = "", isError = false) {
+    feedback.textContent = message;
+    feedback.dataset.error = String(isError);
+  }
+  function close() {
+    revision++;
+    tell();
+    if (dialog.open) dialog.close();
+  }
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    if (!dialog.inert) close();
+  };
+  dialog.onclick = (event) => {
+    if (event.target === dialog && !dialog.inert) close();
+  };
+  function show(name2, ...parts) {
+    if (inactive()) return;
+    revision++;
+    tell();
+    const heading = wrap("sl-row sl-dialoghead", el("h2", "sl-title", name2), btn("关闭", close));
+    dialog.replaceChildren(wrap("sl-inside", heading, feedback, ...parts));
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+    return revision;
+  }
+  function editForm(title, fields, onSave, onBack) {
+    const form = el("form", "sl-form");
+    form.append(...fields);
+    const submit = btn("保存", null, "sy-primary sl-primary");
+    submit.type = "submit";
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      try {
+        onSave();
+      } catch (error) {
+        tell(error.message, true);
+      }
+    };
+    form.append(wrap("sl-row sl-wide sl-footer", btn("取消", onBack), submit));
+    show(title, form);
+    form.querySelector("input, textarea, select")?.focus({ preventScroll: true });
+  }
+  function confirmAction(title, message, onSave, onBack) {
+    const back = btn("返回详情", onBack);
+    show(
+      title,
+      el("p", "sl-text", message),
+      wrap("sl-row sl-footer", back, btn("确认" + title, onSave, "sy-primary sl-primary"))
+    );
+    back.focus();
+  }
+  return {
+    dialog,
+    close,
+    show,
+    tell,
+    editForm,
+    confirmAction,
+    get revision() {
+      return revision;
+    },
+    isCurrent: (seq) => seq === revision && !inactive()
+  };
+}
+
+// src/trust.js
+function isUnverifiedBackfill(m) {
+  return m?.backfill === true && (m.status === "candidate" || m.status === "archived" && m.previous === "candidate");
+}
+var recordedStatuses = /* @__PURE__ */ new Set(["active", "fuzzy", "faded", "expired", "superseded", "archived"]);
+var hasText = (value) => typeof value === "string" && !!value.trim();
+var checkedSource = /^可信原话核实的补记 · (console|desktop-pet):[1-9]\d*$/u;
+function trustLabel(m) {
+  if (isUnverifiedBackfill(m)) return "未核实补记";
+  const status = m?.status === "archived" ? m.previous : m?.status;
+  if (status === "conflict") return "争议";
+  if (status === "candidate") return "推测";
+  if (!recordedStatuses.has(m?.status) || !hasText(m.source) || m.confirmationStale === true) return "可信度未明";
+  const provider = checkedSource.exec(m.source)?.[1];
+  const checked = m.source === "主人面板确认的补记" || m.confirmCount > 0 && (hasText(m.lastEvidence) || provider && provider === m.provider && hasText(m.evidence));
+  if (m.confirmedAt > 0 || m.confirmCount > 0 || checked) {
+    return checked && Number.isSafeInteger(m.confirmedAt) && m.confirmedAt > 0 && m.confirmedAt === m.updatedAt ? "有确认依据" : "可信度未明";
+  }
+  return "普通记录";
+}
+
+// ui/memory-detail.js
+var pct = (n) => `${Math.round((n ?? 0) * 100)}%`;
+var fmt = (ms) => ms ? new Date(ms).toLocaleString("zh-CN", {
+  hour12: false,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit"
+}) : "—";
+var cut = (s, n) => {
+  const a = Array.from(s || "");
+  return a.length > n ? a.slice(0, n).join("") + "…" : a.join("");
+};
+var unverified = (m) => m.status === "candidate" && isUnverifiedBackfill(m);
+var historical = (m) => m.historicalEntry === true || m.backfill === true;
+var occurred = (m) => historical(m) && !m.occurredAt ? "未知" : fmt(m.occurredAt);
+function badge(m) {
+  return wrap(
+    "sl-pills",
+    pill(subjects[m.subject] || subjects.self),
+    pill(kinds[m.kind] || "记忆"),
+    pill(tiers[m.tier], m.tier === "precious"),
+    ...m.status === "active" ? [] : [pill(states[m.status])],
+    pill(trustLabel(m), isUnverifiedBackfill(m) || m.status === "conflict"),
+    ...m.eventRoot ? [pill(m.eventRelation === "conflict" ? "事件子条 · 说法有矛盾" : "事件子条")] : [],
+    ...m.done ? [pill("已完成")] : [],
+    ...Object.entries(protections).filter(([k]) => m[k]).map(([, s]) => pill(s))
+  );
+}
+function memoTitle(m) {
+  return m.title || m.summary || cut(m.content, 38) || "无标题";
+}
+function listed(m) {
+  return m.status !== "archived" && m.status !== "superseded";
+}
+function sourceText(m) {
+  return m.source?.trim() || "未标注";
+}
+function detailInfo(m, extended = true) {
+  const info = el("dl", "sl-data");
+  for (const [key, value] of [
+    ["发生", occurred(m)],
+    ["录入", historical(m) ? fmt(m.createdAt) : ""],
+    ...extended ? [
+      ["到期", fmt(m.expiresAt)],
+      ["更新", fmt(m.updatedAt)],
+      ["强度", m.permanent ? "不衰减" : pct(m.strength)],
+      ["最近确认", fmt(m.confirmedAt)],
+      ["确认次数", m.confirmCount],
+      ["召回次数", m.recallCount],
+      ["情绪", m.mood]
+    ] : [],
+    ["来源", sourceText(m)],
+    ["来源渠道", m.provider || "未标注"],
+    ["证据摘录", m.evidence || "未记录"],
+    ["最近一次确认依据", m.lastEvidence || "未记录"],
+    ["可信度评分（不代表已确认）", Number.isFinite(m.confidence) ? pct(m.confidence) : "未记录"],
+    ["标签", m.tags?.join(" · ")],
+    ["编号", m.id]
+  ]) {
+    if (value != null && value !== "") info.append(el("dt", "", key), el("dd", "sl-text", value));
+  }
+  return info;
+}
+function detailHeader(m) {
+  return [
+    badge(m),
+    el("h3", "sl-name", memoTitle(m)),
+    ...isUnverifiedBackfill(m) ? [el("p", "sl-sub", "没有可核实的原话，这只是补记的印象。")] : [],
+    el("p", "sl-text", m.content)
+  ];
+}
+function detailHistory(ctx, m, current, restore) {
+  const versions = el("details", "sl-box");
+  versions.append(el("summary", "sl-h", "修订历史"));
+  loadDetail(ctx, versions, "history", { id: m.id }, current, (items) => {
+    const body = wrap("sl-stack");
+    if (!items.length) body.textContent = "暂无修订。";
+    for (const [index, row] of items.entries()) {
+      const item = wrap(
+        "sl-version",
+        el("strong", "", row.title),
+        el("span", "sl-sub", fmt(row.updatedAt)),
+        el("div", "sl-text", row.content)
+      );
+      if (restore && !m.locked) {
+        item.append(btn("还原此版本", () => {
+          if (confirm("用这份历史版本替换当前记忆？当前版本仍可在修订历史中查看。")) restore(index);
+        }));
+      }
+      body.append(item);
+    }
+    return body;
+  });
+  return versions;
+}
+function loadDetail(ctx, details, action, args, current, drawContent) {
+  let loaded = false;
+  const body = wrap("sl-stack");
+  details.append(body);
+  async function read() {
+    if (loaded || !current()) return;
+    loaded = true;
+    body.replaceChildren(el("p", "sl-sub", "读取中…"));
+    try {
+      const data = await ctx.call(action, args);
+      if (current()) body.replaceChildren(drawContent(data));
+    } catch (error) {
+      if (!current()) return;
+      loaded = false;
+      body.replaceChildren(el("p", "sl-sub", error.message || error), btn("重新读取", read));
+    }
+  }
+  details.ontoggle = () => {
+    if (details.open) void read();
+  };
+}
+function backfillActions(m, { editForm, confirmAction, mutate, back, updated = back, checkUpdatedAt = false }) {
+  if (m.locked || !unverified(m)) return [];
+  return [
+    btn("纠正补记", correctBackfill, "sy-primary sl-primary"),
+    btn("确认补记", () => confirmAction(
+      "补记为正式记忆",
+      "只有你已核实当前说法时才应确认，它将不再标为未核实。原说法仍可在修订历史查看。",
+      () => mutate("confirmBackfill", { id: m.id, expectedUpdatedAt: m.updatedAt }, updated, "补记已确认为正式记忆。"),
+      back
+    ))
+  ];
+  function correctBackfill() {
+    const title = input("text", m.title), content = input("textarea", m.content);
+    const when = input("datetime-local", beijingFieldValue(m.occurredAt));
+    title.maxLength = 256;
+    content.maxLength = 16e3;
+    content.rows = 6;
+    content.required = true;
+    const body = label("正文 · 必填", content);
+    body.classList.add("sl-wide");
+    editForm("纠正补记", [
+      el("p", "sl-sub sl-wide", "修改后仍是未核实补记，原说法会保留在修订历史中。"),
+      label("标题", title),
+      label("发生时间（北京时间，留空表示未知）", when),
+      body
+    ], () => {
+      if (!content.value.trim()) throw Error("正文不能为空");
+      const occurredAt = when.value === beijingFieldValue(m.occurredAt) ? m.occurredAt : when.value ? parseBeijingField(when.value) : 0;
+      const args = { id: m.id, title: title.value, content: content.value, occurredAt };
+      if (checkUpdatedAt) args.expectedUpdatedAt = m.updatedAt;
+      void mutate("update", args, updated, "补记已纠正，仍待确认。");
+    }, back);
+  }
+}
+var eventHelp = "确认是同一件事时可聚合，允许跨记忆主体、类型；各条原文、来源和可信度独立保留，可撤销。";
+var eventAvailable = (m) => ["active", "fuzzy", "conflict"].includes(m.status) || unverified(m);
+function eventBlock(left, right, hasChildren) {
+  if (left.locked || right.locked) return "条目已锁定；需先解锁才能聚合。";
+  if (left.eventRoot || right.eventRoot) return "已有同事件子条归属；如要重新聚合，请先撤销原归属。";
+  if (!eventAvailable(left) || !eventAvailable(right)) return "当前记忆状态不可聚合。";
+  if (hasChildren(left.id) && hasChildren(right.id)) return "两条均为事件主条，不能直接互为子条。";
+  return "";
+}
+function eventPreview(left, right, { back, merge, hasChildren = () => false }) {
+  const panel = wrap("sl-stack");
+  const relation = option("事件子条与主条的关系", { supplement: "补充细节", conflict: "说法有矛盾（并列原文）" });
+  const cancel = btn("返回详情", back);
+  if (hasChildren(right.id)) [left, right] = [right, left];
+  function preview() {
+    const originals = wrap("sl-event-preview", ...[left, right].map((m, i) => wrap(
+      "sl-version",
+      el("strong", "", `${i ? "子条" : "主条"}候选 · ${memoTitle(m)}`),
+      badge(m),
+      el("p", "sl-text", m.content),
+      detailInfo(m, false)
+    )));
+    const controls = wrap("sl-row", cancel);
+    const blocked = eventBlock(left, right, hasChildren);
+    let swap;
+    if (!blocked) {
+      if (!hasChildren(left.id)) {
+        swap = btn("交换主条和子条", () => {
+          [left, right] = [right, left];
+          preview()?.focus();
+        });
+        controls.append(swap);
+      }
+      controls.append(relation, btn(
+        "确认同事件聚合",
+        () => merge({ id: left.id, to: right.id, relation: relation.value }),
+        "sy-primary sl-primary"
+      ));
+    }
+    panel.replaceChildren(el("p", "sl-sub", [eventHelp, blocked].filter(Boolean).join(" ")), originals, controls);
+    return swap;
+  }
+  preview();
+  return { panel, cancel };
+}
+function createLibraryDetail(ctx, {
+  lookup,
+  view: view2,
+  hasChildren,
+  drawer,
+  isCurrent,
+  mutate,
+  confirmAction,
+  editForm,
+  confirmDelete,
+  memoryForm,
+  locate
+}) {
+  function memoryDetail(id, expandReminder = false, focusLink) {
+    const m = lookup(id);
+    if (!m) return;
+    const actions = wrap("sl-row sl-actions"), links = wrap("sl-stack");
+    const run = (action, payload = {}, ok) => mutate(action, { id, ...payload }, () => memoryDetail(id), ok);
+    const modify = (patch) => run("update", patch);
+    actions.append(btn(m.locked ? "解锁" : "锁定", () => modify({ locked: !m.locked })));
+    if (!m.locked) {
+      if (unverified(m)) {
+        const [correct, confirmBackfill] = backfillActions(m, {
+          editForm,
+          confirmAction,
+          mutate,
+          back: () => memoryDetail(id)
+        });
+        actions.prepend(correct);
+        actions.append(confirmBackfill);
+      } else {
+        actions.prepend(btn("编辑", () => memoryForm(m), "sy-primary sl-primary"));
+        actions.append(btn(m.pinned ? "取消置顶" : "置顶", () => modify({ pinned: !m.pinned })));
+      }
+      actions.append(
+        btn(m.suppressed ? "允许自动召回" : "禁止自动召回", () => modify({ suppressed: !m.suppressed }))
+      );
+      if (m.status === "archived") actions.append(btn("恢复", () => run("restore")));
+      else actions.append(btn("归档", () => run("archive")));
+      if (listed(m)) {
+        if (m.kind === "commitment" && !m.done && !unverified(m)) {
+          actions.append(
+            btn("标记完成", () => run("complete")),
+            btn("取消约定", () => confirmAction(
+              "取消约定",
+              "这会归档约定并停止关联提醒，不是仅取消提醒。",
+              () => run("cancel", {}, "已取消约定。"),
+              () => memoryDetail(id)
+            ))
+          );
+        }
+        if (m.status === "active") actions.append(btn("替代", () => memoryForm(m, true)));
+        if (!unverified(m)) {
+          const evidence = input("textarea", "", "说明这次确认的新依据");
+          evidence.required = true;
+          evidence.maxLength = 2e3;
+          actions.append(
+            btn(
+              "确认并强化",
+              () => editForm(
+                "确认并强化",
+                [label("独立确认依据", evidence)],
+                () => run("confirm", { evidence: evidence.value }),
+                () => memoryDetail(id)
+              )
+            )
+          );
+        }
+      }
+      actions.append(
+        btn("永久删除", () => {
+          confirmDelete(
+            "永久删除记忆",
+            `删除「${memoTitle(m)}」及其修订记录和关联？此操作无法撤销。`,
+            () => mutate("purge", { id }, null, "已永久删除"),
+            () => memoryDetail(id)
+          );
+        })
+      );
+    }
+    actions.append(btn("在星图中定位", () => locate(id)));
+    const previewed = /* @__PURE__ */ new Set();
+    let focusPreview;
+    for (const edge of view2().edges.filter((e) => e.from === id || e.to === id)) {
+      const other = lookup(edge.from === id ? edge.to : edge.from);
+      if (!other) continue;
+      const row = wrap(
+        "sl-row",
+        btn(
+          (edge.from === id ? "→ " : "← ") + relations[edge.type] + " · " + memoTitle(other),
+          () => memoryDetail(other.id)
+        )
+      );
+      if (edge.type !== "supersedes" && !m.locked && !other.locked)
+        row.append(btn("解除", () => mutate("unlink", edge, () => memoryDetail(id), "已解除关联")));
+      if (edge.type !== "supersedes" && !previewed.has(other.id)) {
+        previewed.add(other.id);
+        const sameGroup = (m.eventRoot || id) === (other.eventRoot || other.id);
+        const blocked = eventBlock(m, other, hasChildren);
+        if (sameGroup) row.append(el("span", "sl-sub", "已在同一事件中"));
+        else if (blocked) row.append(el("span", "sl-sub", blocked));
+        else {
+          const previewButton = btn("预览同事件聚合", () => {
+            const preview = eventPreview(m, other, {
+              hasChildren,
+              back: () => memoryDetail(id, false, other.id),
+              merge: (args) => mutate(
+                "mergeEvent",
+                args,
+                () => memoryDetail(id),
+                "已聚合，可展开同事件原文或撤销。原有关联不变。"
+              )
+            });
+            drawer("同事件聚合预览", preview.panel);
+            preview.cancel.focus();
+          });
+          if (focusLink === other.id) focusPreview = previewButton;
+          row.append(previewButton);
+        }
+      }
+      links.append(row);
+    }
+    if (!links.childElementCount) links.append(el("p", "sl-sub", "尚无关联记忆。"));
+    if (!m.locked) {
+      const choices = view2().rows.filter((x) => x.id !== id && !x.locked);
+      if (choices.length) {
+        const target = option(
+          "目标记忆",
+          Object.fromEntries(choices.map((x) => [x.id, `${cut(memoTitle(x), 40)} · ${x.id.slice(-5)}`]))
+        );
+        const type = option(
+          "关系类型",
+          Object.fromEntries(Object.entries(relations).filter(([k]) => k !== "supersedes"))
+        );
+        links.append(
+          wrap(
+            "sl-linker",
+            type,
+            target,
+            btn(
+              "添加关联",
+              () => mutate("link", { from: id, to: target.value, type: type.value }, () => memoryDetail(id))
+            )
+          )
+        );
+      }
+    }
+    const current = () => isCurrent(seq);
+    const versions = detailHistory(ctx, m, current, (index) => run("restoreVersion", { index }, "已还原历史版本"));
+    const events = m.eventRoot || hasChildren(id) ? el("details", "sl-box") : null;
+    events?.append(el("summary", "sl-h", "展开同事件原文"));
+    const reminder = m.kind === "commitment" && !unverified(m) ? el("details", "sl-box") : null;
+    reminder?.append(el("summary", "sl-h", "会话提醒与截止时间"));
+    const seq = drawer(
+      "记忆详情",
+      ...detailHeader(m),
+      actions,
+      detailInfo(m),
+      ...[events, reminder].filter(Boolean),
+      box("关联记忆", el("p", "sl-sub", "普通关联只连接条目，不改正文。" + eventHelp), links),
+      versions
+    );
+    focusPreview?.focus();
+    if (events) loadDetail(ctx, events, "eventDetails", { id }, current, (report) => drawEvent(report, id));
+    if (reminder) {
+      loadDetail(ctx, reminder, "reminderStatus", { id }, current, (report) => drawReminder(report, m));
+      reminder.open = expandReminder;
+    }
+  }
+  function drawEvent(report, id) {
+    const note = el("p", "sl-sub", "各条的原文、主体、可信度独立保留；矛盾说法并列展示。");
+    const rows = wrap("sl-stack", note);
+    const main = report.items.find((item) => item.id === report.id);
+    if (report.items.length < 2) note.textContent = "这项同事件聚合已不存在，请刷新记忆库。";
+    for (const item of report.items) {
+      const root = item.id === report.id;
+      const role = root ? "事件主条" : item.eventRelation === "conflict" ? "子条 · 说法有矛盾" : "子条 · 补充细节";
+      const row = wrap(
+        "sl-version",
+        el("strong", "", `${role} · ${memoTitle(item)}`),
+        badge(item),
+        el("p", "sl-sub", `${item.id} · 发生 ${occurred(item)} · 来源：${sourceText(item)}`),
+        el("p", "sl-text", item.content)
+      );
+      if (item.id !== id) row.append(btn("查看条目详情", () => memoryDetail(item.id)));
+      if (!root && item.eventVersion && !item.locked && !main?.locked) {
+        row.append(btn("撤销同事件聚合", () => confirmAction(
+          "撤销同事件聚合",
+          `将「${memoTitle(item)}」从此事件移出。各条原文和其他关联不变。`,
+          () => mutate(
+            "unmergeEvent",
+            { id: report.id, to: item.id, version: item.eventVersion },
+            () => memoryDetail(id),
+            "已撤销同事件聚合。"
+          ),
+          () => memoryDetail(id)
+        )));
+      }
+      rows.append(row);
+    }
+    return rows;
+  }
+  function drawReminder(report, m) {
+    const rows = wrap(
+      "sl-stack",
+      el("p", "sl-sub", "按北京时间设置单次会话提醒。入队或会话渲染不代表主人已收到。"),
+      el("p", "sl-text", `提醒状态：${reminderState(report.status)}`),
+      el("p", "sl-text", `提醒：${formatBeijingTime(report.remindAt, "未设置")}`),
+      el("p", "sl-text", `截止：${formatBeijingTime(report.dueAt, "未设置")}`)
+    );
+    if (report.reason) rows.append(el("p", "sl-sub", reminderReason(report.reason)));
+    if (!report.enabled) rows.append(el("p", "sl-sub", "请先在「系统设置」开启会话约定提醒。"));
+    const controls = wrap("sl-row");
+    const eligible = ["active", "fuzzy"].includes(m.status) && !m.done && !m.locked && !m.backfill && !m.sensitive && !m.localOnly && !m.suppressed && (!m.expiresAt || m.expiresAt > Date.now());
+    const exists = !["none", "cancelled"].includes(report.status);
+    if (report.enabled && eligible) {
+      controls.append(btn(exists ? "修改提醒与截止时间" : "设置提醒", () => reminderForm(m, report), "sy-primary"));
+      if (exists) controls.append(btn("稍后提醒", () => reminderForm(m, report, true)));
+    } else if (report.enabled) rows.append(el("p", "sl-sub", "当前约定的状态或保护设置不允许安排提醒。"));
+    if (["scheduled", "queued"].includes(report.status) && !m.locked) {
+      controls.append(btn("取消提醒", () => confirmAction(
+        "取消提醒",
+        "仅停止这项会话提醒，不会取消或完成待办约定。",
+        () => mutate(
+          "cancelReminder",
+          { id: m.id, version: report.version },
+          () => memoryDetail(m.id, true),
+          "提醒已取消，约定不变。"
+        ),
+        () => memoryDetail(m.id, true)
+      )));
+    }
+    if (controls.childElementCount) rows.append(controls);
+    rows.append(el("p", "sl-sub", "提醒历史可在「操作日志」查看。"));
+    return rows;
+  }
+  function reminderForm(m, report, snooze = false) {
+    const future = Math.max(Date.now(), report.remindAt ?? 0) + 36e5;
+    const remindAt = input("datetime-local", beijingFieldValue(snooze ? future : report.remindAt || future));
+    const dueAt = input("datetime-local", beijingFieldValue(report.dueAt));
+    remindAt.required = true;
+    const fields = [
+      el("p", "sl-sub sl-wide", "使用北京时间。会话提醒只安排一次，不是系统闹钟。"),
+      label("提醒时间（北京时间）", remindAt),
+      label("截止时间（北京时间，可留空）", dueAt)
+    ];
+    editForm(snooze ? "稍后提醒" : "设置会话提醒", fields, () => {
+      const time2 = parseBeijingField(remindAt.value);
+      if (time2 <= Date.now()) throw Error("提醒时间应晚于现在。");
+      if (snooze && time2 <= report.remindAt) throw Error("延期后的提醒时间应晚于原提醒。");
+      const args = { id: m.id, remindAt: time2, version: report.version };
+      if (dueAt.value !== beijingFieldValue(report.dueAt)) {
+        args.dueAt = dueAt.value ? parseBeijingField(dueAt.value) : null;
+      }
+      const deadline = Object.hasOwn(args, "dueAt") ? args.dueAt : report.dueAt;
+      if (deadline !== null && deadline !== void 0 && time2 > deadline)
+        throw Error("提醒不能晚于截止时间，请同步修改截止时间。");
+      void mutate(
+        snooze ? "snoozeReminder" : "setReminder",
+        args,
+        () => memoryDetail(m.id, true),
+        `已排程：${formatBeijingTime(time2)}（北京时间）。`
+      );
+    }, () => memoryDetail(m.id, true));
+  }
+  return memoryDetail;
+}
+
 // ui/quality.js
 var groups = [
-  ["duplicates", "疑似重复", "相似不是重复。只有同主体、同类型的有效条目才可归并。"],
+  ["duplicates", "疑似重复", "归并仅用于同主体、同类型的重复记忆。跨主体的同一件事请使用「同事件聚合」。"],
   ["conflicts", "矛盾与待核实", "明确标记与本地猜测分开显示；时间变化、不同场景都可能解释差异。"],
   ["attribution", "主体归属", "可能有说话人或归属混淆，请结合证据核对。不会自动更改归属。"],
   ["sources", "来源与证据", "缺少标注或证据摘录不等于信息失实；可在记忆库补充。"]
@@ -71,6 +700,8 @@ var groups = [
 var time = (ts) => formatBeijingTime(ts, "未标注");
 var anchors = (m) => [m.id, subjects[m.subject], kinds[m.kind], tiers[m.tier], states[m.status]].filter(Boolean).join(" · ");
 var name = (m) => m.title || m.id;
+var candidateLabel = { same: "疑似同一事件", related: "建议关联", next: "建议后续（从早到晚）" };
+var candidateLimit = 5;
 function record(m, label2) {
   const plain = (title, value) => {
     const p = el("p", "", value || "未填写");
@@ -83,7 +714,7 @@ function record(m, label2) {
     el("strong", "", `${label2} · ${name(m)}`),
     hint(anchors(m)),
     hint(
-      `发生 ${time(m.occurredAt)}${m.expiresAt ? " · 到期 " + time(m.expiresAt) : ""} · 可信度 ${Math.round(m.confidence * 100)}%`
+      `发生 ${time(m.occurredAt)}${m.expiresAt ? " · 到期 " + time(m.expiresAt) : ""} · ${trustLabel(m)}`
     ),
     hint(
       `保护：${flags.join("、") || "无"}${m.kind === "commitment" ? " · " + (m.done ? "已完成" : "未完成") : ""}`
@@ -91,7 +722,7 @@ function record(m, label2) {
     hint(`标签：${m.tags?.join("、") || "无"}`),
     plain("正文", m.content),
     plain("摘要", m.summary),
-    plain("来源", m.source),
+    plain("来源", sourceText(m)),
     plain("来源渠道", m.provider),
     plain("证据摘录", m.evidence),
     plain("最近一次确认依据", m.lastEvidence)
@@ -99,10 +730,11 @@ function record(m, label2) {
 }
 function mountQuality(ctx) {
   const page = el("section", "sa-page"), head = el("header", "sa-head"), feedback = el("div", "sa-status");
-  const overview = el("dl", "sa-stats"), coverage = hint(""), history = el("div", "sa-list");
+  const overview = el("dl", "sa-stats"), coverage = hint(""), reviewRows = el("div", "sa-list"), history = el("div", "sa-list"), candidates = el("div", "sa-list"), candidateRows = el("div", "sa-list"), linkReceipt = el("div", "sa-list");
   const sections = /* @__PURE__ */ new Map();
-  let dead = false, busy = false, full = false, historyOffset = 0;
+  let dead = false, busy = false, full = false, historyOffset = 0, queueDirty = false;
   const inactive = () => dead || ctx.signal?.aborted;
+  const detail = memoryDrawer(inactive);
   feedback.setAttribute("role", "status");
   feedback.hidden = true;
   function tell(text = "", error = false) {
@@ -146,6 +778,23 @@ function mountQuality(ctx) {
     wrap("sa-bar", button("快速检查", () => refresh(false)), button("完整扫描", () => refresh(true), true))
   );
   page.append(head, feedback, overview, coverage);
+  const readQueue = button("读取待整理清单", () => void task(loadReviewQueue));
+  card(
+    "待整理清单",
+    "每组最多列出 20 项。可直接查看原文；未核实的补记可在详情中纠正或确认，并查看修订历史。",
+    wrap("sa-list", wrap("sa-bar", readQueue), reviewRows)
+  );
+  const findCandidates = button("查找候选关联", () => void task(() => loadCandidates()), true);
+  candidates.append(
+    wrap("sa-bar", findCandidates),
+    candidateRows,
+    linkReceipt
+  );
+  card(
+    "候选关联",
+    "跨记忆主体和类型查找线索，使用本地文本与已有向量，不请求外部服务或自动修改。主题相同不等于同一事件。普通关联只连接条目；已关联的同事件也可从记忆详情发起聚合。主体为「主人」的记忆不是主人档案字段。",
+    candidates
+  );
   for (const [key, label2, note] of groups) {
     const list = el("div", "sa-list"), title = card(label2, note, list);
     sections.set(key, { list, title, label: label2 });
@@ -155,7 +804,221 @@ function mountQuality(ctx) {
     "可撤销本库中仍匹配的归并。备份包含记忆、原有关系和版本，不包含本面板的撤销流水。",
     history
   );
+  page.append(detail.dialog);
   ctx.root.append(page);
+  detail.dialog.onclose = () => {
+    if (!queueDirty || inactive()) return;
+    queueDirty = false;
+    readQueue.focus({ preventScroll: true });
+    void task(loadReviewQueue);
+  };
+  async function loadReviewQueue() {
+    const openGroups = new Set([...reviewRows.querySelectorAll("details[open]")].map((item) => item.dataset.group));
+    reviewRows.replaceChildren(hint("正在读取待整理清单…"));
+    try {
+      const groups2 = await ctx.call("reviewQueue", {});
+      if (inactive()) return;
+      reviewRows.replaceChildren(...groups2.map((group) => {
+        const details = el("details", "sa-row");
+        details.dataset.group = group.label;
+        details.open = openGroups.has(group.label) || group.label === "待确认与冲突" && group.count > 0;
+        details.append(el("summary", "", `${group.label} · ${group.count}`));
+        if (group.scanned != null) {
+          details.append(hint(`已检查 ${group.scanned} 条活跃或模糊记忆。`));
+          if (group.nearScanned < group.scanned)
+            details.append(hint(`近似比较覆盖 ${group.nearScanned} 条，可使用上方「完整扫描」检查其余条目。`));
+          else if (group.truncated) details.append(hint("可在「完整扫描」结果中翻页查看疑似重复。"));
+        }
+        if (group.count > group.items.length)
+          details.append(hint(`仅显示前 ${group.items.length} 项。`));
+        for (const row of group.items) {
+          const item = wrap("sa-row", el("strong", "", row.title || row.id), hint(row.id));
+          const ids = row.from && row.to ? [row.from, row.to] : [row.id];
+          const actions = ids.filter((id) => /^M[a-f0-9]{16}$/.test(id)).map((id, index) => {
+            const open = button(ids.length === 1 ? "查看记忆详情" : `查看条目 ${index + 1}`, () => void task(async () => {
+              const m = await ctx.call("qualityInspect", { id });
+              if (!inactive() && m) reviewDetail(m);
+            }));
+            return open;
+          });
+          item.append(wrap("sa-bar", ...actions));
+          details.append(item);
+        }
+        if (!group.count) details.append(hint("暂无待处理事项。"));
+        return details;
+      }));
+      if (!groups2.length) reviewRows.append(hint("暂无待处理事项。"));
+    } catch (error) {
+      if (!inactive()) reviewRows.replaceChildren(hint("未能读取待整理清单，请重试。"));
+      throw error;
+    }
+  }
+  function reviewDetail(m) {
+    const { dialog, show, tell: tellDetail, editForm, confirmAction, isCurrent } = detail;
+    const back = () => reviewDetail(m);
+    const actions = backfillActions(m, {
+      editForm,
+      confirmAction,
+      mutate,
+      back,
+      updated: reviewDetail,
+      checkUpdatedAt: true
+    });
+    const history2 = detailHistory(ctx, m, () => isCurrent(seq));
+    const seq = show("记忆详情", ...detailHeader(m), wrap("sl-row", ...actions), detailInfo(m), history2);
+    async function mutate(action, args, after, message) {
+      if (dialog.inert || inactive()) return;
+      const trigger = document.activeElement;
+      dialog.inert = true;
+      dialog.setAttribute("aria-busy", "true");
+      try {
+        const next = await ctx.call(action, args);
+        if (inactive()) return;
+        queueDirty = true;
+        after(next);
+        tellDetail(message);
+      } catch (error) {
+        if (!inactive()) tellDetail(error.message || "未保存，请重试。", true);
+      } finally {
+        dialog.inert = false;
+        dialog.removeAttribute("aria-busy");
+        if (!inactive()) {
+          const focus = dialog.contains(trigger) ? trigger : dialog.querySelector("button");
+          focus?.focus({ preventScroll: true });
+        }
+      }
+    }
+  }
+  async function loadCandidates(offset = 0, snapshot) {
+    let data;
+    try {
+      data = await ctx.call("relationCandidates", { offset, snapshot, limit: candidateLimit });
+    } catch (error) {
+      if (!inactive()) candidateRows.replaceChildren(hint("请重新查找候选关联。"));
+      throw error;
+    }
+    if (inactive()) return;
+    const { items, total, next, semanticCount } = data;
+    const move = (target) => void task(() => loadCandidates(target, data.snapshot));
+    const nav = wrap("sa-bar");
+    if (offset) nav.append(button("上一页候选关联", () => move(Math.max(0, offset - candidateLimit))));
+    if (items.length) nav.append(hint(`第 ${offset + 1}～${offset + items.length} 对，共 ${total} 对`));
+    if (next != null) nav.append(button("下一页候选关联", () => move(next)));
+    candidateRows.replaceChildren(hint(semanticCount ? `本地文本结合已有向量 · ${semanticCount} 条记忆有可用语义向量。` : "仅使用本地文本 · 没有可用的同模型语义向量。"));
+    if (items.length) candidateRows.append(nav, ...items.map(drawCandidate));
+    else candidateRows.append(hint("本次未发现候选关联。"));
+  }
+  async function candidateChanged(message) {
+    if (inactive()) return;
+    candidateRows.replaceChildren(hint("候选关联已失效，正在重新查找…"));
+    try {
+      await loadCandidates();
+    } catch {
+      if (!inactive()) candidateRows.replaceChildren(hint("未能更新候选。请重新查找。"));
+      return message + " 请重新查找候选。";
+    }
+    return message;
+  }
+  function drawCandidate(item) {
+    const { from, to, type, reasons, fromTitle, toTitle } = item;
+    const details = el("details", "sa-row"), panel = el("div", "sa-body");
+    const pair = { from, to };
+    const controls = wrap("sa-bar");
+    const preview = button(type === "same" ? "预览同事件聚合" : "查看候选原文", () => void task(async () => {
+      const action = type === "same" ? "eventDetails" : "qualityInspect";
+      const ids = [from, to];
+      const data = await Promise.all(ids.map((id) => ctx.call(action, { id })));
+      if (inactive()) return;
+      const docs = type === "same" ? data.map((event, i) => event.items.find((m) => m.id === ids[i])) : data;
+      if (docs.some((m) => !m)) throw Error("候选条目已变更，请重新查找。");
+      const groups2 = new Set(type === "same" ? data.filter((event) => event.items.length > 1).map((event) => event.id) : []);
+      drawPreview(...docs, (id) => groups2.has(id));
+      panel.querySelector("button")?.focus();
+    }), type === "same");
+    const ignore = button("忽略这一对", () => {
+      question("之后的候选扫描将跳过这一对；这不会删除记忆或改变已有关系。", "确认忽略", async () => {
+        await ctx.call("ignoreRelation", pair);
+        const message = await candidateChanged("已忽略这一对。");
+        if (!inactive()) findCandidates.focus({ preventScroll: true });
+        return message;
+      });
+    });
+    ignore.title = "仅从后续候选中隐藏这一对；不会删除或更改记忆。";
+    controls.append(preview);
+    if (type === "related" || type === "next") {
+      const label2 = type === "next" ? "建立后续" : "建立关联";
+      controls.append(button(label2, () => question(
+        type === "next" ? `确认建立 ${from} → ${to} 的后续关系，不改正文？` : "确认建立关联，不改正文？",
+        "确认" + label2,
+        async () => {
+          const edge = await ctx.call("link", { ...pair, type, requireNew: true });
+          const message = await candidateChanged("已" + label2 + "。");
+          if (!inactive()) drawLinkReceipt(edge, { ...pair, type });
+          return message;
+        }
+      ), true));
+    }
+    controls.append(ignore);
+    const arrow = type === "next" ? " → " : " ↔ ";
+    details.append(
+      el("summary", "", `${candidateLabel[type]} · ${fromTitle || from}${arrow}${toTitle || to}`),
+      hint(`${from}${arrow}${to}`),
+      el("strong", "", "为什么推荐这对？"),
+      ...reasons.length ? [el("ul", "sa-reasons")] : [hint("本次未提供具体理由，请先核对原文。")],
+      hint("这些理由只提示两条可能有关，不代表任何一条已被证实。"),
+      controls,
+      panel
+    );
+    details.querySelector(".sa-reasons")?.append(...reasons.map((reason) => el("li", "", reason)));
+    return details;
+    function reset() {
+      panel.replaceChildren();
+      controls.hidden = false;
+      preview.focus();
+    }
+    function question(message, label2, run) {
+      controls.hidden = true;
+      const cancel = button("取消", reset);
+      panel.replaceChildren(wrap(
+        "sa-confirm",
+        el("span", "", message),
+        cancel,
+        button(label2, () => void task(run), true)
+      ));
+      cancel.focus();
+    }
+    function drawPreview(main, child, hasChildren) {
+      controls.hidden = true;
+      if (type !== "same") {
+        panel.replaceChildren(
+          wrap("sa-grid", record(main, "条目 1"), record(child, "条目 2")),
+          wrap("sa-bar", button("收起候选原文", reset))
+        );
+        return;
+      }
+      const preview2 = eventPreview(main, child, {
+        hasChildren,
+        back: reset,
+        merge: (args) => void task(async () => {
+          await ctx.call("mergeEvent", args);
+          return candidateChanged("已聚合，可在记忆详情中展开原文或撤销。");
+        })
+      });
+      preview2.cancel.textContent = "收起候选原文";
+      panel.replaceChildren(preview2.panel);
+    }
+  }
+  function drawLinkReceipt(edge, pair) {
+    const receipt = wrap("sa-bar", hint(`已建立${relations[pair.type]}：${pair.from} → ${pair.to}`));
+    if (edge?.version != null) {
+      receipt.append(button("撤销本次关联", () => void task(async () => {
+        await ctx.call("unlink", { ...pair, version: edge.version });
+        if (!inactive()) receipt.replaceChildren(hint(`已撤销：${pair.from} → ${pair.to}`));
+        return candidateChanged("已撤销本次关联。");
+      })));
+    }
+    linkReceipt.prepend(receipt);
+  }
   function drawFinding(group, item) {
     const d = el("details", "sa-row"), panel = el("div", "sa-body");
     const caption = item.rows.map(name).join(" ↔ ");
@@ -165,7 +1028,7 @@ function mountQuality(ctx) {
     );
     if (item.expected)
       d.append(hint(`当前：${subjects[item.rows[0].subject]} · 建议核对：${subjects[item.expected]}`));
-    for (const m of item.rows) d.append(hint(`${anchors(m)} · 来源：${m.source || "未标注"}`));
+    for (const m of item.rows) d.append(hint(`${anchors(m)} · 来源：${sourceText(m)}`));
     if (item.blocked) d.append(hint(item.blocked));
     let controls;
     function reset() {
@@ -196,7 +1059,7 @@ function mountQuality(ctx) {
       const match = el(
         "p",
         "sa-note",
-        `相似度 ${p.score}%（启发式）。不拼接或改写正文；主条目不变，重复条目将标为「已替代」，可在归并记录中撤销。请先核对两条记忆的全部内容。`
+        `相似度 ${p.score}%（不代表可信度）。不拼接或改写正文；重复条目将标为「已替代」，可在归并记录中撤销。请核对两条原文。`
       );
       const edges = el("details", "sa-row");
       edges.append(el("summary", "", `保留 ${p.edgeCount} 条原有关联，新增 1 条替代关系`));
@@ -336,6 +1199,7 @@ function mountQuality(ctx) {
     if (dead) return;
     dead = true;
     ctx.signal?.removeEventListener("abort", dispose);
+    detail.close();
     page.remove();
   }
   ctx.signal?.addEventListener("abort", dispose, { once: true });
@@ -366,7 +1230,7 @@ function orbitTrack(cx, cy, rx, ry, period) {
   }
   return { cx, cy, rx, ry, period, arc };
 }
-function orbitPoint({ track, phase }, elapsed = 0) {
+function orbitPoint({ track, phase, spin }, elapsed = 0) {
   const { cx, cy, rx, ry, period, arc } = track;
   let fraction = ((phase + elapsed / period) % 1 + 1) % 1;
   if (arc) {
@@ -380,7 +1244,10 @@ function orbitPoint({ track, phase }, elapsed = 0) {
     fraction = (lo + (target - arc[lo]) / (arc[hi] - arc[lo])) / (arc.length - 1);
   }
   const angle = fraction * tau;
-  return [cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)];
+  const x = cx + rx * Math.cos(angle), y = cy + ry * Math.sin(angle);
+  if (!spin) return [x, y];
+  const turn = spin.angle + tau * (elapsed % 18e4) / 18e4;
+  return [x + spin.radius * Math.cos(turn), y + spin.radius * Math.sin(turn)];
 }
 function modeFor(preference, reduced, nodes, edges) {
   if (reduced || preference === "static" || nodes > 160 || edges > 380) return "static";
@@ -731,93 +1598,504 @@ function mountMotion({
   });
 }
 
-// ui/library.js
-var viewNames = { graph: "星图", list: "列表" };
-var limit = 24;
-var nf = (v) => String(v ?? "").normalize("NFKC").toLowerCase();
-var pct = (n) => `${Math.round((n ?? 0) * 100)}%`;
-var fmt = (ms) => ms ? new Date(ms).toLocaleString("zh-CN", {
-  hour12: false,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit"
-}) : "—";
-var arr = (s) => [
-  ...new Set(
-    s.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean)
-  )
-];
-var cut = (s, n) => {
-  const a = Array.from(s || "");
-  return a.length > n ? a.slice(0, n).join("") + "…" : a.join("");
+// ui/organize.js
+var jobModes = {
+  auto: "自动",
+  cognition: "独立认知",
+  main: "主会话",
+  manual: "手动",
+  reflection: "记忆反思",
+  reminisce: "自主回忆"
 };
-function label(text, x) {
-  const l = el(x.tagName === "DIV" ? "div" : "label", "sl-field");
-  l.append(el("span", "", text), x);
-  return l;
-}
-function option(name2, options, value) {
-  const s = el("select", "sy-input sl-input");
-  s.setAttribute("aria-label", name2);
-  for (const [k, v] of Object.entries(options)) s.add(new Option(v, k));
-  s.value = value ?? s.options[0]?.value ?? "";
-  return s;
-}
-function input(type, value = "", hint2 = "") {
-  const e = el(type === "textarea" ? "textarea" : "input", "sy-input sl-input");
-  if (type !== "textarea") e.type = type;
-  e.value = value ?? "";
-  e.placeholder = hint2;
-  return e;
-}
-function btn(text, fn, cls = "") {
-  const b = button(text, fn);
-  b.className += ` sl-btn ${cls}`;
-  return b;
-}
-function check(text, checked = false) {
-  const x = input("checkbox");
-  x.className = "";
-  x.checked = !!checked;
-  const l = el("label", "sl-check");
-  l.append(x, text);
-  return [l, x];
-}
-function pill(value, strong = false) {
-  return el("span", "sl-pill" + (strong ? " sl-contrast" : ""), value);
-}
-function box(title, ...nodes) {
-  return wrap("sl-box", el("h3", "sl-h", title), ...nodes);
-}
-function localTime(stamp) {
-  if (!stamp) return "";
-  const d = new Date(stamp);
-  return new Date(+d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 19);
-}
-function badge(m) {
-  return wrap(
-    "sl-pills",
-    pill(subjects[m.subject] || subjects.self),
-    pill(kinds[m.kind] || "记忆"),
-    pill(tiers[m.tier], m.tier === "precious"),
-    ...m.status === "active" ? [] : [pill(states[m.status])],
-    ...m.done ? [pill("已完成")] : [],
-    ...Object.entries(protections).filter(([k]) => m[k]).map(([, s]) => pill(s))
+var jobStates = {
+  completed: "已完成",
+  pending: "待处理",
+  failed: "失败",
+  reminded: "已提醒",
+  deferred: "已延后",
+  skipped: "已跳过",
+  cancelled: "已取消"
+};
+var jobTrigger = { manual: "手动整理", scheduled: "定时整理" };
+var jobOutcome = (r) => [jobStates[r.status] ?? r.status, r.reason].filter(Boolean).join(" · ");
+var jobCounts = (r) => `来源 ${r.count ?? "—"} · 新增 ${r.creates ?? "—"} · 修订 ${r.updates ?? "—"}`;
+function organization(ctx, inactive) {
+  const dialog = el("dialog", "sl-dialog");
+  dialog.setAttribute("aria-label", "记忆整理");
+  let status, timer, confirmationId, logsKey;
+  let readVersion = 0, actionVersion = 0, readingLogs = false, running = false, cancelling = false;
+  const active = () => dialog.open && !inactive();
+  const trigger = btn("立即整理", () => {
+    if (dialog.open || inactive()) return;
+    renderStatus(null, "正在读取整理状态…");
+    dialog.showModal();
+    void refresh();
+  });
+  const dismiss = () => {
+    if (!dialog.open) return;
+    dialog.close();
+    clearTimeout(timer);
+    readVersion++;
+    showCancelQuestion();
+  };
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    dismiss();
+  };
+  dialog.onclick = (event) => {
+    if (event.target === dialog) dismiss();
+  };
+  const close = btn("关闭", dismiss);
+  const update = btn("刷新整理状态", () => void refresh());
+  const run = btn("确认立即整理", () => void perform("runNow"), "sy-primary");
+  run.disabled = true;
+  const cancel = btn("取消任务", () => showCancelQuestion(status?.pending?.id));
+  cancel.hidden = true;
+  const back = btn("返回", () => {
+    showCancelQuestion();
+    cancel.focus();
+  });
+  const confirm2 = btn("确认取消任务", () => {
+    const jobId = confirmationId;
+    showCancelQuestion();
+    if (jobId && status?.pending?.id === jobId) void perform("cancelJob", { jobId });
+  }, "sy-primary");
+  const question = wrap(
+    "sl-stack sl-version",
+    el("p", "sl-text", "取消当前整理任务？已完成的写入仍会保留。"),
+    wrap("sl-row", back, confirm2)
   );
+  question.hidden = true;
+  const feedback = el("div", "sl-notice");
+  feedback.setAttribute("role", "status");
+  const state = el("p", "sl-text", "正在读取整理状态…");
+  const next = el("p", "sl-sub");
+  const usage = el("p", "sl-sub");
+  const latest = el("p", "sl-text");
+  latest.hidden = true;
+  const history = el("p", "sl-sub", "完整整理记录可在「操作日志」查看。");
+  dialog.append(wrap(
+    "sl-inside",
+    wrap("sl-row sl-dialoghead", el("h2", "sl-title", "记忆整理"), close),
+    wrap(
+      "sl-stack",
+      state,
+      next,
+      usage,
+      el("p", "sl-sub", "手动整理不要求开启定时；仍须有相应授权，且可能调用当前模型并产生费用。"),
+      wrap("sl-row", run, cancel, update),
+      question,
+      feedback
+    ),
+    latest,
+    history
+  ));
+  function showCancelQuestion(jobId) {
+    confirmationId = jobId;
+    question.hidden = !jobId;
+    if (jobId) back.focus();
+  }
+  function renderStatus(s, message) {
+    status = s;
+    const job = s?.pending;
+    if (confirmationId && confirmationId !== job?.id) showCancelQuestion();
+    run.disabled = !s || !!job || !!s.busy || running || cancelling;
+    cancel.hidden = !job?.id;
+    cancel.disabled = cancelling;
+    state.textContent = message ?? (job ? ["进行中", jobTrigger[job.trigger], jobModes[job.mode], jobCounts(job), job.reflection && "含反思"].filter(Boolean).join(" · ") : s?.busy ? "主会话或整理任务忙碌中。" : "当前没有进行中的整理任务。");
+    const nextAt = s && (Object.hasOwn(s, "organizeNextAt") ? s.organizeNextAt : s.nextAt);
+    next.textContent = s ? `下次定时整理：${formatBeijingTime(nextAt, "未安排")}${nextAt ? "（北京时间）" : ""}` : "";
+    usage.textContent = s ? [
+      `进度游标 ${s.cursor ?? "—"}`,
+      `今日整理 ${s.today ?? "—"} / ${s.limit ?? "—"}`,
+      `新增 ${s.creates ?? "—"}`,
+      `修订 ${s.updates ?? "—"}`,
+      `自主回忆 ${s.reminisced ?? "—"}`
+    ].join(" · ") : "";
+  }
+  function renderLogs(rows) {
+    const key = JSON.stringify(rows);
+    if (key === logsKey) return;
+    logsKey = key;
+    const result = rows.find((row) => row.status !== "pending");
+    latest.hidden = !result;
+    latest.textContent = result ? `最近结果：${jobOutcome(result)}` : "";
+  }
+  function refresh(polling = false) {
+    clearTimeout(timer);
+    if (!active()) return;
+    const version = ++readVersion;
+    const current = () => active() && readVersion === version;
+    async function readStatus() {
+      try {
+        const s = await ctx.call("jobStatus", {});
+        if (!s || typeof s !== "object" || Array.isArray(s)) throw Error();
+        if (current()) renderStatus(s);
+      } catch {
+        if (current()) renderStatus(null, "暂时无法读取整理状态，请刷新重试。");
+      } finally {
+        if (current())
+          timer = setTimeout(() => refresh(true), running || status?.busy || status?.pending ? 1200 : 5e3);
+      }
+    }
+    async function readLogs() {
+      const loading = {};
+      readingLogs = loading;
+      try {
+        const rows = await ctx.call("jobLogs", { limit: 2 });
+        if (!Array.isArray(rows)) throw Error();
+        if (active() && readingLogs === loading) renderLogs(rows);
+      } catch {
+        if (!active() || readingLogs !== loading) return;
+        logsKey = void 0;
+        latest.hidden = false;
+        latest.textContent = "暂时无法读取最近结果，请刷新重试。";
+      } finally {
+        if (readingLogs === loading) readingLogs = false;
+      }
+    }
+    void readStatus();
+    if (!polling || !readingLogs) void readLogs();
+  }
+  async function perform(action, args = {}) {
+    if (!active()) return;
+    const isRun = action === "runNow";
+    if (isRun ? run.disabled : cancelling) return;
+    const version = ++actionVersion;
+    if (isRun) running = true;
+    else cancelling = true;
+    feedback.textContent = isRun ? "正在请求整理…" : "正在取消任务…";
+    feedback.dataset.error = "false";
+    renderStatus(status);
+    try {
+      const request = ctx.call(action, args);
+      refresh();
+      const result = await request;
+      if (!inactive() && version === actionVersion)
+        feedback.textContent = isRun ? jobOutcome(result) : result.reason || "任务已取消。";
+    } catch (error) {
+      if (!inactive() && version === actionVersion) {
+        feedback.textContent = error?.message || "操作未完成，请刷新重试。";
+        feedback.dataset.error = "true";
+      }
+    } finally {
+      if (isRun) running = false;
+      else cancelling = false;
+      if (!inactive()) refresh();
+    }
+  }
+  return { trigger, dialog, dispose: dismiss };
 }
-function memoTitle(m) {
-  return m.title || m.summary || cut(m.content, 38) || "无标题";
-}
-function listed(m) {
-  return m.status !== "archived" && m.status !== "superseded";
-}
+
+// ui/graph-layout.js
 var graphWidth = 960;
 var graphHeight = 540;
 var graphCap = 200;
 var clamp = (n, min, max) => Math.max(min, Math.min(max, n));
 var memorySubject = (m) => m.subject === "owner" || m.subject === "shared" ? m.subject : "self";
+var storedPoint = (point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
+function boundNode(x, y, pad = 0) {
+  return [clamp(x, 34 - pad, graphWidth - 34 + pad), clamp(y, 28 - pad, graphHeight - 43 + pad)];
+}
+function parseGraphLayout(raw) {
+  let state;
+  try {
+    state = typeof raw === "string" && raw.length <= 6e4 ? JSON.parse(raw) : null;
+  } catch {
+  }
+  const viewport = state?.viewport;
+  const pad = Number.isFinite(state?.pad) ? clamp(state.pad, 0, 1400) : 0;
+  const points = /* @__PURE__ */ new Map();
+  if (Array.isArray(state?.points))
+    for (const entry of state.points.slice(-1200)) {
+      if (!Array.isArray(entry) || entry.length !== 2) continue;
+      const [id, point] = entry;
+      if (typeof id === "string" && /^M[a-f0-9]{16}$/.test(id) && storedPoint(point))
+        points.set(id, boundNode(...point, pad));
+    }
+  return {
+    scale: Number.isFinite(viewport?.scale) ? clamp(viewport.scale, 0.35, 5) : 1,
+    x: Number.isFinite(viewport?.x) ? clamp(viewport.x, -graphWidth * 5 - pad * 5, graphWidth + pad * 5) : 0,
+    y: Number.isFinite(viewport?.y) ? clamp(viewport.y, -graphHeight * 5 - pad * 5, graphHeight + pad * 5) : 0,
+    ...pad ? { pad } : {},
+    points
+  };
+}
+var dated = (n) => Number.isSafeInteger(n) && n > 0 && n <= 864e13;
+function graphTimeMarks(rows) {
+  return [...new Set(rows.map((m) => m.occurredAt).filter(dated))].sort((a, b) => a - b);
+}
+function rowsAt(rows, cutoff) {
+  return cutoff === null ? rows : rows.filter((m) => dated(m.occurredAt) && m.occurredAt <= cutoff);
+}
+function capacities(count, shared) {
+  const sizes = [];
+  while (count > 0) {
+    const capacity = shared ? 12 + sizes.length * 2 : 7 + sizes.length * 3;
+    sizes.push(Math.min(count, capacity));
+    count -= capacity;
+  }
+  return sizes;
+}
+var personalRings = [
+  [105, 105],
+  [73, 73],
+  [134, 134],
+  [52, 52],
+  [160, 160]
+];
+var sharedRings = [
+  [400, 210],
+  [374, 184],
+  [425, 225],
+  [350, 161],
+  [440, 226]
+];
+function constellations(pool, edges, points) {
+  const adj = /* @__PURE__ */ new Map();
+  for (const { from, to } of edges) {
+    if (from === to || !pool.has(from) || !pool.has(to) || points.has(from) || points.has(to)) continue;
+    for (const [a, b] of [[from, to], [to, from]]) {
+      if (!adj.has(a)) adj.set(a, /* @__PURE__ */ new Set());
+      adj.get(a).add(b);
+    }
+  }
+  const used = /* @__PURE__ */ new Set(), clusters = [];
+  const order = (a, b) => adj.get(b).size - adj.get(a).size || a.localeCompare(b);
+  for (const root of [...adj.keys()].sort(order)) {
+    let visit = function(id) {
+      if (ids.includes(id) || !queue.includes(id)) return;
+      ids.push(id);
+      for (const other of [...adj.get(id)].sort(order)) visit(other);
+    };
+    if (used.has(root)) continue;
+    const queue = [root];
+    for (let i = 0; i < queue.length && queue.length < 6; i++) {
+      for (const id of [...adj.get(queue[i])].sort(order)) {
+        if (!used.has(id) && !queue.includes(id)) queue.push(id);
+        if (queue.length === 6) break;
+      }
+    }
+    if (queue.length < 2) continue;
+    queue.forEach((id) => used.add(id));
+    const keys = new Set(queue.map((id) => memorySubject(pool.get(id))));
+    const key = keys.size === 1 ? [...keys][0] : "mixed";
+    const radius = [0, 0, 24, 30, 36, 41, 48][queue.length];
+    const ids = [];
+    visit(root);
+    clusters.push({ key, ids, radius });
+  }
+  const byId = /* @__PURE__ */ new Map();
+  for (const c of clusters) for (const id of c.ids) byId.set(id, c);
+  const pending = new Set(clusters), ordered = [];
+  function append(c) {
+    if (!pending.delete(c)) return;
+    ordered.push(c);
+    for (const id of c.ids) for (const other of [...adj.get(id)].sort(order)) append(byId.get(other));
+  }
+  for (const c of clusters) append(c);
+  return { clusters: ordered, used };
+}
+function anchor(group, track, phase, orbits) {
+  const { ids, radius } = group;
+  const turn = [...ids[0]].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 359, 0);
+  ids.forEach((id, i) => {
+    const angle = turn + 2 * Math.PI * i / ids.length;
+    orbits.set(id, {
+      track,
+      phase,
+      cluster: ids[0],
+      spin: { radius, angle }
+    });
+  });
+}
+function pack(items, baseX, baseY) {
+  const layers = [];
+  let cursor = 0, step = 0;
+  while (cursor < items.length) {
+    const layer = [], capacity = Math.PI * (baseX + baseY + 2 * step);
+    let length = 0, radius = 0;
+    while (cursor < items.length) {
+      const item = items[cursor];
+      const span = 2 * item.radius + 54;
+      if (length + span > capacity) break;
+      layer.push({ item, middle: length + span / 2 });
+      radius = Math.max(radius, item.radius + 17);
+      length += span;
+      cursor++;
+    }
+    const prev = layers.at(-1);
+    if (prev) step += Math.ceil((prev.radius + radius + 8) * 1.1);
+    layers.push({ layer, length, radius, step });
+  }
+  return layers;
+}
+function assignLayers(layers, x, y, rx, ry, period, orbits) {
+  layers.forEach(({ layer, length, step }, i) => {
+    const track = orbitTrack(x, y, rx + step, ry + step, period);
+    for (const { item, middle } of layer) {
+      const phase = 0.067 + i * 0.382 + middle / length;
+      if (item.radius) anchor(item, track, phase, orbits);
+      else orbits.set(item.ids[0], { track, phase });
+    }
+  });
+}
+function graphLayout(rows, edges, { focus = "", connected = false, points = /* @__PURE__ */ new Map(), orbitRows = rows } = {}) {
+  const sid = new Set(rows.map((m) => m.id));
+  const graphEdges = edges.filter((e) => sid.has(e.from) && sid.has(e.to));
+  const neighbors = /* @__PURE__ */ new Map();
+  for (const { from, to } of graphEdges) {
+    if (!neighbors.has(from)) neighbors.set(from, /* @__PURE__ */ new Set());
+    if (!neighbors.has(to)) neighbors.set(to, /* @__PURE__ */ new Set());
+    neighbors.get(from).add(to);
+    neighbors.get(to).add(from);
+  }
+  const near = neighbors.get(focus) || /* @__PURE__ */ new Set();
+  const score = (m) => m.id === focus ? 100 : near.has(m.id) ? 50 : m.pinned ? 4 : m.tier === "precious" ? 3 : m.tier === "important" ? 2 : 1;
+  const pool = rows.filter((m) => !connected || neighbors.has(m.id));
+  const included = pool.sort((a, b) => score(b) - score(a)).slice(0, graphCap);
+  const cores = [
+    { key: "self", x: 285, y: 270, radius: 31 },
+    { key: "owner", x: 675, y: 270, radius: 31 }
+  ];
+  const orbitPool = new Map(included.map((m) => [m.id, m]));
+  for (const m of orbitRows) {
+    if (orbitPool.size >= graphCap) break;
+    orbitPool.set(m.id, m);
+  }
+  const dense = orbitPool.size > 32;
+  const groups2 = { self: [], owner: [], shared: [] }, orbits = /* @__PURE__ */ new Map();
+  const { clusters, used } = constellations(orbitPool, edges, points);
+  const clustered = clusters.length > 0;
+  for (const m of orbitPool.values()) if (!used.has(m.id)) groups2[memorySubject(m)].push(m.id);
+  const sizes = Object.fromEntries(Object.entries(groups2).map(([key, ids]) => [key, capacities(ids.length, key === "shared")]));
+  const rank = (id) => {
+    const m = orbitPool.get(id);
+    return m.pinned ? 4 : m.tier === "precious" ? 3 : m.tier === "important" ? 2 : 1;
+  };
+  const mixed = clusters.find((c) => c.key === "mixed");
+  function itemsFor(key) {
+    const singles = groups2[key].slice().sort().map((id) => ({ ids: [id], radius: 0 }));
+    const sets = clusters.filter((c) => c !== mixed && (c.key === key || key === "shared" && c.key === "mixed"));
+    const items = [];
+    for (let i = 0; i < Math.max(singles.length, sets.length); i++) {
+      if (sets[i]) items.push(sets[i]);
+      if (singles[i]) items.push(singles[i]);
+    }
+    const priority = (item) => Math.max(...item.ids.map(rank));
+    return items.sort((a, b) => priority(b) - priority(a));
+  }
+  let personal = clustered ? 80 : 105 + 40 * Math.max(0, sizes.self.length - 1, sizes.owner.length - 1);
+  const local = [];
+  if (clustered) for (const core of cores) {
+    const layers = pack(itemsFor(core.key), 115, 115);
+    const last = layers.at(-1);
+    if (last) personal = Math.max(personal, 115 + last.step + last.radius);
+    local.push({ core, layers });
+  }
+  const separation = Math.max(195, personal + (mixed ? 120 : 28));
+  const major = separation + personal + (clustered ? 90 : 62);
+  let minor = personal + (clustered ? 90 : 72);
+  while (major ** 2 - minor ** 2 > separation * major && minor * Math.sqrt(1 - separation ** 2 / (major ** 2 - minor ** 2)) < personal + (clustered ? 78 : 42)) minor += 4;
+  let halfWidth = graphWidth / 2, halfHeight = graphHeight / 2;
+  if (dense || clustered) {
+    cores[0].x = graphWidth / 2 - separation;
+    cores[1].x = graphWidth / 2 + separation;
+  }
+  if (clustered) {
+    for (const { core, layers } of local)
+      assignLayers(layers, core.x, core.y, 115, 115, 145e3, orbits);
+    if (mixed) anchor(mixed, orbitTrack(480, 270, 30, 56, 112e3), 0.13, orbits);
+    const outer = pack(itemsFor("shared"), major, minor);
+    assignLayers(outer, 480, 270, major, minor, 21e4, orbits);
+    const last = outer.at(-1);
+    const margin = last ? last.step + last.radius + 38 : 0;
+    halfWidth = Math.max(halfWidth, separation + personal + 46, last ? major + margin : 0);
+    halfHeight = Math.max(halfHeight, personal + 46, last ? minor + margin : 0);
+  }
+  if (!clustered) for (const [key, ids] of Object.entries(groups2)) {
+    if (!ids.length) continue;
+    ids.sort();
+    const shared = key === "shared", owner = key === "owner";
+    const { x, y } = shared ? { x: graphWidth / 2, y: graphHeight / 2 } : cores[owner ? 1 : 0];
+    if (dense) {
+      let first = 0;
+      sizes[key].forEach((count, i) => {
+        const rx = shared ? major + 44 * i : 105 + 40 * i;
+        const ry = shared ? minor + 34 * i : rx;
+        halfWidth = Math.max(halfWidth, Math.abs(x - graphWidth / 2) + rx + 42);
+        halfHeight = Math.max(halfHeight, ry + 46);
+        const track = orbitTrack(x, y, rx, ry, shared ? 21e4 : owner ? 145e3 : 132e3);
+        const start2 = (shared ? 0.025 : owner ? 0.82 : 0.59) + i * 0.381966;
+        for (let slot = 0; slot < count; slot++) {
+          orbits.set(ids[first++], { phase: start2 + slot / count, track });
+        }
+      });
+      continue;
+    }
+    const rings = shared ? sharedRings : personalRings;
+    const perRing = shared ? 9 : 7, layers = Math.min(rings.length, Math.ceil(ids.length / perRing));
+    const slots = Math.ceil(ids.length / layers), period = shared ? 21e4 : owner ? 145e3 : 132e3;
+    const tracks = rings.slice(0, layers).map(([rx, ry]) => orbitTrack(x, y, rx, ry, period));
+    ids.forEach((id, i) => {
+      const offset = i / layers;
+      const phase = offset / slots + (shared ? 0.025 : owner ? 0.82 : 0.59);
+      orbits.set(id, { phase, track: tracks[i % layers] });
+    });
+  }
+  const nodes = included.map((m) => {
+    const key = memorySubject(m), orbit = orbits.get(m.id), baseRadius = m.tier === "precious" ? 13 : m.tier === "important" ? 11 : 8, radius = dense ? baseRadius - 2 : baseRadius - 1;
+    const point = points.get(m.id), fixed = storedPoint(point);
+    const [x, y] = fixed ? boundNode(...point, 1400) : orbitPoint(orbit);
+    if (fixed) {
+      halfWidth = Math.max(halfWidth, Math.abs(x - graphWidth / 2) + 34);
+      halfHeight = Math.max(halfHeight, Math.abs(y - graphHeight / 2) + 28);
+    }
+    return { m, key, radius, x, y, fixed, orbit };
+  });
+  const index = new Map(nodes.map((n) => [n.m.id, n]));
+  const possible = graphEdges.filter((e) => index.has(e.from) && index.has(e.to));
+  const connections = (focus ? possible.sort(
+    (a, b) => Number(b.from === focus || b.to === focus) - Number(a.from === focus || a.to === focus)
+  ) : possible).slice(0, 900).map((e) => ({ ...e, a: index.get(e.from), b: index.get(e.to) }));
+  const bounds = { dx: halfWidth - graphWidth / 2, dy: halfHeight - graphHeight / 2 };
+  return { bounds, cores, nodes, index, connections, poolSize: pool.length, relationCount: possible.length };
+}
+function graphHighlight(nodes, connections, active) {
+  const ids = /* @__PURE__ */ new Set(), cores = /* @__PURE__ */ new Set();
+  if (!active) return { ids, cores };
+  if (active.core) {
+    cores.add(active.core);
+    for (const n of nodes) if (n.key === active.core || n.key === "shared") ids.add(n.m.id);
+  } else {
+    ids.add(active.id);
+    for (const e of connections) {
+      if (e.from === active.id) ids.add(e.to);
+      if (e.to === active.id) ids.add(e.from);
+    }
+    for (const n of nodes)
+      if (ids.has(n.m.id)) {
+        if (n.key !== "owner") cores.add("self");
+        if (n.key !== "self") cores.add("owner");
+      }
+  }
+  return { ids, cores };
+}
+
+// ui/library.js
+var viewNames = { graph: "星图", list: "列表" };
+var limit = 24;
+var nf = (v) => String(v ?? "").normalize("NFKC").toLowerCase();
+var arr = (s) => [
+  ...new Set(
+    s.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean)
+  )
+];
+function localTime(stamp) {
+  if (!stamp) return "";
+  const d = new Date(stamp);
+  return new Date(+d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 19);
+}
 var validScope = (value) => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 function presentation(scope) {
   const local = /* @__PURE__ */ new Map(), prefix = validScope(scope) ? `shiyi-public:${scope}:v1:` : "";
@@ -847,39 +2125,6 @@ function presentation(scope) {
       return false;
     }
   };
-}
-var storedPoint = (point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
-function boundNode(x, y) {
-  return [clamp(x, 34, graphWidth - 34), clamp(y, 28, graphHeight - 43)];
-}
-function parseGraphLayout(raw) {
-  let state;
-  try {
-    state = typeof raw === "string" && raw.length <= 6e4 ? JSON.parse(raw) : null;
-  } catch {
-  }
-  const viewport = state?.viewport;
-  const points = /* @__PURE__ */ new Map();
-  if (Array.isArray(state?.points))
-    for (const entry of state.points.slice(-1200)) {
-      if (!Array.isArray(entry) || entry.length !== 2) continue;
-      const [id, point] = entry;
-      if (typeof id === "string" && /^M[a-f0-9]{16}$/.test(id) && storedPoint(point))
-        points.set(id, boundNode(...point));
-    }
-  return {
-    scale: Number.isFinite(viewport?.scale) ? clamp(viewport.scale, 0.35, 5) : 1,
-    x: Number.isFinite(viewport?.x) ? clamp(viewport.x, -graphWidth * 5, graphWidth) : 0,
-    y: Number.isFinite(viewport?.y) ? clamp(viewport.y, -graphHeight * 5, graphHeight) : 0,
-    points
-  };
-}
-var dated = (n) => Number.isSafeInteger(n) && n > 0 && n <= 864e13;
-function graphTimeMarks(rows) {
-  return [...new Set(rows.map((m) => m.occurredAt).filter(dated))].sort((a, b) => a - b);
-}
-function rowsAt(rows, cutoff) {
-  return cutoff === null ? rows : rows.filter((m) => dated(m.occurredAt) && m.occurredAt <= cutoff);
 }
 function localSearch(field2, results, apply, invalidate = () => {
 }) {
@@ -920,16 +2165,16 @@ function localSearch(field2, results, apply, invalidate = () => {
 function mountLibrary(ctx) {
   const base = el("section", "sl-library");
   ctx.root.append(base);
-  let data = { rows: [], edges: [] }, byId = /* @__PURE__ */ new Map();
-  let stopped = false, request = 0, searchVersion = 0, writing = false, dialogSeq = 0, page = 0, tab = "graph", focusId = "", rank = null;
+  let data = { rows: [], edges: [] }, byId = /* @__PURE__ */ new Map(), eventChildren = /* @__PURE__ */ new Map();
+  let stopped = false, request = 0, searchVersion = 0, writing = false, page = 0, tab = "graph", focusId = "", rank = null, uncertainHits = [];
   const graphView = { ...parseGraphLayout(), connected: false, cutoff: null };
   let graphMount, loaded = false, scope, preferences = presentation();
   const selected = /* @__PURE__ */ new Set();
   const inactive = () => stopped || ctx.signal?.aborted;
   const top = wrap("sl-row sl-top"), toolbar = wrap("sl-toolbar"), notice = el("div", "sl-notice"), output = el("div", "sl-results");
-  const stats2 = wrap("sl-stats"), sub = el("span", "sl-sub"), views = wrap("sl-row sl-tabs");
-  const dialog = el("dialog", "sl-dialog");
-  dialog.setAttribute("aria-label", "记忆详情");
+  const stats = wrap("sl-stats"), sub = el("span", "sl-sub"), views = wrap("sl-row sl-tabs");
+  const detail = memoryDrawer(inactive);
+  const { dialog, close, show: drawer, editForm, confirmAction, isCurrent } = detail;
   const overlay = el("dialog", "sl-graph-overlay"), expandedGraph = wrap("sl-graph-main");
   overlay.setAttribute("aria-label", "记忆星图全屏");
   const exitFull = btn("退出全屏", () => exitGraph());
@@ -939,17 +2184,17 @@ function mountLibrary(ctx) {
     e.preventDefault();
     exitGraph();
   };
-  const problem = el("div", "sl-notice");
-  for (const n of [notice, problem]) n.setAttribute("role", "status");
+  notice.setAttribute("role", "status");
   const title = el("h2", "sl-title", "记忆库");
   const create = btn("＋ 新建记忆", () => memoryForm(), "sy-primary sl-primary");
+  const organize = organization(ctx, inactive);
   top.append(
     wrap("sl-head", title, sub),
     wrap(
       "sl-row",
       views,
       btn("刷新", () => refresh()),
-      create
+      wrap("sl-row sl-library-actions", create, organize.trigger)
     )
   );
   const search = input("search", "", "搜索记忆、标签或编号");
@@ -978,13 +2223,14 @@ function mountLibrary(ctx) {
     button2.dataset.view = key;
     views.append(button2);
   }
-  base.append(top, stats2, toolbar, notice, output, overlay, dialog);
+  base.append(top, stats, toolbar, notice, output, overlay, dialog, organize.dialog);
   const resetFilters = () => {
     filter.cancel();
     appliedQuery = "";
     for (const x of [search, kind, tier, subject, state]) x.value = "";
     sort.value = "recent";
     rank = null;
+    uncertainHits = [];
     focusId = "";
     selected.clear();
     page = 0;
@@ -1001,6 +2247,7 @@ function mountLibrary(ctx) {
     selected.clear();
     focusId = "";
     rank = null;
+    uncertainHits = [];
     searchVersion++;
     tell("");
     draw();
@@ -1012,31 +2259,9 @@ function mountLibrary(ctx) {
   });
   for (const x of [kind, tier, subject, state, sort]) x.onchange = refreshResults;
   function tell(message, isError = false) {
-    const n = dialog.open ? problem : notice;
-    n.textContent = message;
-    n.dataset.error = String(isError);
-  }
-  function close() {
-    if (dialog.open) dialog.close();
-    dialogSeq++;
-    problem.textContent = "";
-  }
-  dialog.oncancel = (e) => {
-    if (writing) e.preventDefault();
-    else dialogSeq++;
-  };
-  dialog.onclick = (e) => {
-    if (e.target === dialog && !writing) close();
-  };
-  function drawer(name2, ...parts) {
-    if (inactive()) return;
-    dialogSeq++;
-    problem.textContent = "";
-    const header = wrap("sl-row sl-dialoghead", el("h2", "sl-title", name2), btn("关闭", close));
-    dialog.replaceChildren(wrap("sl-inside", header, problem, ...parts));
-    if (!dialog.open) dialog.showModal();
-    dialog.scrollTop = 0;
-    return dialogSeq;
+    if (dialog.open) return detail.tell(message, isError);
+    notice.textContent = message;
+    notice.dataset.error = String(isError);
   }
   function expandMount() {
     graphMount.full.hidden = true;
@@ -1073,6 +2298,7 @@ function mountLibrary(ctx) {
       "layout",
       JSON.stringify({
         viewport: { scale: graphView.scale, x: graphView.x, y: graphView.y },
+        pad: graphView.pad || 0,
         points: [...graphView.points].slice(-1200)
       })
     );
@@ -1125,7 +2351,14 @@ function mountLibrary(ctx) {
     data = view2;
     commitQuery();
     byId = new Map(data.rows.map((m) => [m.id, m]));
+    eventChildren = /* @__PURE__ */ new Map();
+    for (const m of data.rows) {
+      if (!m.eventRoot || !byId.has(m.eventRoot)) continue;
+      if (!eventChildren.has(m.eventRoot)) eventChildren.set(m.eventRoot, []);
+      eventChildren.get(m.eventRoot).push(m);
+    }
     rank = null;
+    uncertainHits = [];
     searchVersion++;
     selected.clear();
     draw();
@@ -1156,12 +2389,17 @@ function mountLibrary(ctx) {
         ...subject.value && { subject: subject.value }
       });
       if (inactive() || id !== searchVersion) return;
-      rank = new Map(res.rows.map((m, i) => [m.id, i]));
+      uncertainHits = (res.uncertain ?? []).flatMap(({ id: id2 }) => {
+        const row = byId.get(id2);
+        return row && unverified(row) && (!state.value || state.value === "all" || state.value === "candidate") ? [row] : [];
+      });
+      const unverifiedIds = new Set(uncertainHits.map((m) => m.id));
+      rank = new Map(res.rows.flatMap((m, i) => unverifiedIds.has(m.id) ? [] : [[m.id, i]]));
       page = 0;
       selected.clear();
       focusId = "";
       draw();
-      tell("按相关度展示 · 最多 50 条。修改检索条件后恢复本地筛选。");
+      tell("按相关度展示 · 最多 50 条，另列相关的未核实补记。修改检索条件后恢复本地筛选。");
     } catch (e) {
       if (!inactive() && id === searchVersion) tell("检索失败：" + String(e.message || e), true);
     }
@@ -1178,7 +2416,8 @@ function mountLibrary(ctx) {
       committed = true;
       if (inactive()) return;
       close();
-      if (!await load()) return;
+      const closedSeq = detail.revision;
+      if (!await load() || !isCurrent(closedSeq)) return;
       after?.(result);
       tell(result?.duplicate ? "已存在相同记忆，已打开原条目。" : ok);
     } catch (e) {
@@ -1214,8 +2453,8 @@ function mountLibrary(ctx) {
     if (backTo !== "play") graphView.playing = false;
     const previous = removeGraph(backTo === "timeline" || backTo === "play");
     output.replaceChildren();
-    stats2.replaceChildren();
-    const list = rows();
+    stats.replaceChildren();
+    let list = rows();
     sub.textContent = `${data.rows.length} 条记忆 · ${data.edges.length} 条关联`;
     if (tab !== "graph") exitGraph(false);
     for (const b of views.children) b.setAttribute("aria-pressed", String(tab === b.dataset.view));
@@ -1238,7 +2477,19 @@ function mountLibrary(ctx) {
       );
       x.append(el("span", "", name2), el("strong", "", n));
       x.setAttribute("aria-pressed", String(k === state.value && tier.value === t));
-      stats2.append(x);
+      stats.append(x);
+    }
+    if (uncertainHits.length) {
+      const matches = uncertainHits.map((m) => btn("", () => memoryDetail(m.id), "sl-line"));
+      matches.forEach((button2, i) => {
+        const m = uncertainHits[i];
+        button2.append(badge(m), el("strong", "sl-name", memoTitle(m)), listSource(m));
+      });
+      output.append(box(
+        "相关但未核实的补记",
+        el("p", "sl-sub", "这些印象未经确认，不视为已核实的记忆。"),
+        wrap("sl-lines", ...matches)
+      ));
     }
     if (tab === "graph" && loaded) {
       const current2 = rowsAt(list, graphView.cutoff);
@@ -1274,6 +2525,15 @@ function mountLibrary(ctx) {
       else output.append(graphMount.graph);
       graphMount.control(backTo)?.focus({ preventScroll: true });
       return;
+    }
+    const matching = new Set(list.map((m) => m.id));
+    const grouped = /* @__PURE__ */ new Map();
+    if (!rank) {
+      for (const m of list) {
+        const children = eventChildren.get(m.id)?.filter((child) => matching.has(child.id));
+        if (children?.length) grouped.set(m.id, children);
+      }
+      list = list.filter((m) => !m.eventRoot || !grouped.has(m.eventRoot));
     }
     if (!list.length) {
       const empty = !data.rows.length;
@@ -1330,12 +2590,14 @@ function mountLibrary(ctx) {
     output.append(lines);
     for (const m of current) {
       const x = btn("", () => memoryDetail(m.id), "sl-line");
+      const when = occurred(m);
       x.append(badge(m), el("strong", "sl-name", memoTitle(m)));
       x.append(
         wrap(
           "sl-meta",
-          el("span", "", fmt(m.occurredAt)),
-          el("span", "", m.permanent ? "不衰减" : "强度 " + pct(m.strength))
+          el("span", "", when === "未知" ? "发生未知" : when),
+          el("span", "", m.permanent ? "不衰减" : "强度 " + pct(m.strength)),
+          listSource(m)
         )
       );
       const [label2, checkbox] = check("", selected.has(m.id));
@@ -1345,8 +2607,22 @@ function mountLibrary(ctx) {
         checkbox.checked ? selected.add(m.id) : selected.delete(m.id);
         syncSelection();
       };
-      lines.append(wrap("sl-entry", label2, x));
+      const children = grouped.get(m.id);
+      if (children?.length) {
+        const event = el("details", "sl-box");
+        const members = wrap("sl-stack");
+        event.append(el("summary", "sl-h", `展开同事件子条 · ${children.length} 条`), members);
+        for (const child of children) {
+          const item = btn("", () => memoryDetail(child.id), "sl-line");
+          item.append(badge(child), el("strong", "sl-name", memoTitle(child)), listSource(child));
+          members.append(item);
+        }
+        lines.append(wrap("sl-entry", label2, wrap("sl-stack sl-event-list", x, event)));
+      } else lines.append(wrap("sl-entry", label2, x));
     }
+  }
+  function listSource(m) {
+    return el("span", "sl-sub sl-list-source", "来源：" + cut(sourceText(m), 38));
   }
   async function batchChange(restore) {
     const subset = [...selected].map((id) => byId.get(id)).filter((m) => m && !m.locked && m.status === "archived" === restore);
@@ -1386,22 +2662,6 @@ function mountLibrary(ctx) {
       el("p", "sl-text", message),
       wrap("sl-row sl-footer", btn("取消", onBack), btn("确认删除", onDelete, "sy-primary sl-primary"))
     );
-  }
-  function editForm(title2, fields, onSave, onBack) {
-    const form = el("form", "sl-form");
-    form.append(...fields);
-    const submit = btn("保存", null, "sy-primary sl-primary");
-    submit.type = "submit";
-    form.onsubmit = (e) => {
-      e.preventDefault();
-      try {
-        onSave();
-      } catch (err) {
-        tell(err.message, true);
-      }
-    };
-    form.append(wrap("sl-row sl-wide sl-footer", btn("取消", onBack), submit));
-    drawer(title2, form);
   }
   function memoryForm(m, replace = false, initialSubject = "self") {
     const editing = m && !replace;
@@ -1485,167 +2745,33 @@ function mountLibrary(ctx) {
       m ? () => memoryDetail(m.id) : close
     );
   }
-  function memoryDetail(id) {
-    const m = byId.get(id);
-    if (!m) return;
-    const actions = wrap("sl-row sl-actions"), links = wrap("sl-stack");
-    const run = (action, payload = {}, ok) => mutate(action, { id, ...payload }, () => memoryDetail(id), ok);
-    const modify = (patch) => run("update", patch);
-    actions.append(btn(m.locked ? "解锁" : "锁定", () => modify({ locked: !m.locked })));
-    if (!m.locked) {
-      actions.prepend(btn("编辑", () => memoryForm(m), "sy-primary sl-primary"));
-      actions.append(
-        btn(m.pinned ? "取消置顶" : "置顶", () => modify({ pinned: !m.pinned })),
-        btn(m.suppressed ? "允许自动召回" : "禁止自动召回", () => modify({ suppressed: !m.suppressed }))
-      );
-      if (m.status === "archived") actions.append(btn("恢复", () => run("restore")));
-      else actions.append(btn("归档", () => run("archive")));
-      if (listed(m)) {
-        if (m.kind === "commitment" && !m.done) actions.append(btn("标记完成", () => run("complete")));
-        if (m.status === "active") actions.append(btn("替代", () => memoryForm(m, true)));
-        const evidence = input("textarea", "", "说明这次确认的新依据");
-        evidence.required = true;
-        evidence.maxLength = 2e3;
-        actions.append(
-          btn(
-            "确认并强化",
-            () => editForm(
-              "确认并强化",
-              [label("独立确认依据", evidence)],
-              () => run("confirm", { evidence: evidence.value }),
-              () => memoryDetail(id)
-            )
-          )
-        );
-      }
-      actions.append(
-        btn("永久删除", () => {
-          confirmDelete(
-            "永久删除记忆",
-            `删除「${memoTitle(m)}」及其修订记录和关联？此操作无法撤销。`,
-            () => mutate("purge", { id }, null, "已永久删除"),
-            () => memoryDetail(id)
-          );
-        })
-      );
+  const memoryDetail = createLibraryDetail(ctx, {
+    lookup: (id) => byId.get(id),
+    view: () => data,
+    hasChildren: (id) => eventChildren.has(id),
+    drawer,
+    isCurrent,
+    mutate,
+    confirmAction,
+    editForm,
+    confirmDelete,
+    memoryForm,
+    locate(id) {
+      close();
+      resetFilters();
+      state.value = "all";
+      tab = "graph";
+      graphView.connected = false;
+      graphView.cutoff = null;
+      focusId = id;
+      draw();
     }
-    actions.append(
-      btn("在星图中定位", () => {
-        close();
-        resetFilters();
-        state.value = "all";
-        tab = "graph";
-        graphView.connected = false;
-        graphView.cutoff = null;
-        focusId = id;
-        draw();
-      })
-    );
-    const info = el("dl", "sl-data");
-    for (const [key, value] of [
-      ["发生", fmt(m.occurredAt)],
-      ["到期", fmt(m.expiresAt)],
-      ["更新", fmt(m.updatedAt)],
-      ["强度", m.permanent ? "不衰减" : pct(m.strength)],
-      ["最近确认", fmt(m.confirmedAt)],
-      ["确认次数", m.confirmCount],
-      ["召回次数", m.recallCount],
-      ["可信度", pct(m.confidence)],
-      ["情绪", m.mood],
-      ["来源", m.source],
-      ["提供者", m.provider],
-      ["依据", m.evidence],
-      ["标签", m.tags.join(" · ")],
-      ["编号", id]
-    ]) {
-      if (value !== void 0 && value !== "") info.append(el("dt", "", key), el("dd", "sl-text", value));
-    }
-    for (const edge of data.edges.filter((e) => e.from === id || e.to === id)) {
-      const other = byId.get(edge.from === id ? edge.to : edge.from);
-      if (!other) continue;
-      const row = wrap(
-        "sl-row",
-        btn(
-          (edge.from === id ? "→ " : "← ") + relations[edge.type] + " · " + memoTitle(other),
-          () => memoryDetail(other.id)
-        )
-      );
-      if (edge.type !== "supersedes" && !m.locked && !other.locked)
-        row.append(btn("解除", () => mutate("unlink", edge, () => memoryDetail(id), "已解除关联")));
-      links.append(row);
-    }
-    if (!links.childElementCount) links.append(el("p", "sl-sub", "尚无关联记忆。"));
-    if (!m.locked) {
-      const choices = data.rows.filter((x) => x.id !== id && !x.locked);
-      if (choices.length) {
-        const target = option(
-          "目标记忆",
-          Object.fromEntries(choices.map((x) => [x.id, `${cut(memoTitle(x), 40)} · ${x.id.slice(-5)}`]))
-        );
-        const type = option(
-          "关系类型",
-          Object.fromEntries(Object.entries(relations).filter(([k]) => k !== "supersedes"))
-        );
-        links.append(
-          wrap(
-            "sl-linker",
-            type,
-            target,
-            btn(
-              "添加关联",
-              () => mutate("link", { from: id, to: target.value, type: type.value }, () => memoryDetail(id))
-            )
-          )
-        );
-      }
-    }
-    const versions = el("details", "sl-box");
-    versions.append(el("summary", "sl-h", "修订历史"));
-    const seq = drawer(
-      "记忆详情",
-      badge(m),
-      el("h3", "sl-name", memoTitle(m)),
-      el("p", "sl-text", m.content),
-      actions,
-      info,
-      box("关联记忆", links),
-      versions
-    );
-    versions.ontoggle = async () => {
-      if (!versions.open || versions.childElementCount > 1) return;
-      const v = wrap("sl-stack");
-      versions.append(v);
-      v.textContent = "读取中…";
-      try {
-        const items = await ctx.call("history", { id });
-        if (seq !== dialogSeq || inactive()) return;
-        v.replaceChildren();
-        if (!items.length) v.textContent = "暂无修订。";
-        for (const [index, row] of items.entries()) {
-          const item = wrap(
-            "sl-version",
-            el("strong", "", row.title),
-            el("span", "sl-sub", fmt(row.updatedAt)),
-            el("div", "sl-text", row.content)
-          );
-          if (!m.locked)
-            item.append(
-              btn("还原此版本", () => {
-                if (confirm("用这份历史版本替换当前记忆？当前版本仍可在修订历史中查看。"))
-                  run("restoreVersion", { index }, "已还原历史版本");
-              })
-            );
-          v.append(item);
-        }
-      } catch (e) {
-        v.textContent = String(e.message || e);
-      }
-    };
-  }
+  });
   refresh();
   const dispose = () => {
     stopped = true;
     filter.cancel();
+    organize.dispose();
     removeGraph();
     close();
     exitGraph(false);
@@ -2281,95 +3407,9 @@ function mountOwner(ctx) {
   ctx.signal?.addEventListener("abort", dispose, { once: true });
   return { dispose };
 }
-var personalRings = [
-  [105, 105],
-  [73, 73],
-  [134, 134],
-  [52, 52],
-  [160, 160]
-];
-var sharedRings = [
-  [400, 210],
-  [374, 184],
-  [425, 225],
-  [350, 161],
-  [440, 226]
-];
-function graphLayout(rows, edges, { focus = "", connected = false, points = /* @__PURE__ */ new Map(), orbitRows = rows } = {}) {
-  const sid = new Set(rows.map((m) => m.id));
-  const graphEdges = edges.filter((e) => sid.has(e.from) && sid.has(e.to));
-  const neighbors = /* @__PURE__ */ new Map();
-  for (const { from, to } of graphEdges) {
-    if (!neighbors.has(from)) neighbors.set(from, /* @__PURE__ */ new Set());
-    if (!neighbors.has(to)) neighbors.set(to, /* @__PURE__ */ new Set());
-    neighbors.get(from).add(to);
-    neighbors.get(to).add(from);
-  }
-  const near = neighbors.get(focus) || /* @__PURE__ */ new Set();
-  const score = (m) => m.id === focus ? 100 : near.has(m.id) ? 50 : m.pinned ? 4 : m.tier === "precious" ? 3 : m.tier === "important" ? 2 : 1;
-  const pool = rows.filter((m) => !connected || neighbors.has(m.id));
-  const included = pool.sort((a, b) => score(b) - score(a)).slice(0, graphCap);
-  const cores = [
-    { key: "self", x: 285, y: 270, radius: 31 },
-    { key: "owner", x: 675, y: 270, radius: 31 }
-  ];
-  const orbitPool = new Map(included.map((m) => [m.id, m]));
-  for (const m of orbitRows) {
-    if (orbitPool.size >= graphCap) break;
-    orbitPool.set(m.id, m);
-  }
-  const groups2 = { self: [], owner: [], shared: [] }, orbits = /* @__PURE__ */ new Map();
-  for (const m of orbitPool.values()) groups2[memorySubject(m)].push(m.id);
-  for (const [key, ids] of Object.entries(groups2)) {
-    if (!ids.length) continue;
-    ids.sort();
-    const shared = key === "shared", owner = key === "owner";
-    const { x, y } = shared ? { x: graphWidth / 2, y: graphHeight / 2 } : cores[owner ? 1 : 0];
-    const rings = shared ? sharedRings : personalRings;
-    const perRing = shared ? 9 : 7, layers = Math.min(rings.length, Math.ceil(ids.length / perRing));
-    const slots = Math.ceil(ids.length / layers), period = shared ? 21e4 : owner ? 145e3 : 132e3;
-    const tracks = rings.slice(0, layers).map(([rx, ry]) => orbitTrack(x, y, rx, ry, period));
-    ids.forEach((id, i) => {
-      const phase = i / layers / slots + (shared ? 0.025 : owner ? 0.82 : 0.59);
-      orbits.set(id, { phase, track: tracks[i % layers] });
-    });
-  }
-  const nodes = included.map((m) => {
-    const key = memorySubject(m), orbit = orbits.get(m.id), radius = m.tier === "precious" ? 13 : m.tier === "important" ? 11 : 8;
-    const point = points.get(m.id), fixed = storedPoint(point);
-    const [x, y] = fixed ? boundNode(...point) : orbitPoint(orbit);
-    return { m, key, radius, x, y, fixed, orbit };
-  });
-  const index = new Map(nodes.map((n) => [n.m.id, n]));
-  const possible = graphEdges.filter((e) => index.has(e.from) && index.has(e.to));
-  const connections = (focus ? possible.sort(
-    (a, b) => Number(b.from === focus || b.to === focus) - Number(a.from === focus || a.to === focus)
-  ) : possible).slice(0, 900).map((e) => ({ ...e, a: index.get(e.from), b: index.get(e.to) }));
-  return { cores, nodes, index, connections, poolSize: pool.length, relationCount: possible.length };
-}
-function graphHighlight(nodes, connections, active) {
-  const ids = /* @__PURE__ */ new Set(), cores = /* @__PURE__ */ new Set();
-  if (!active) return { ids, cores };
-  if (active.core) {
-    cores.add(active.core);
-    for (const n of nodes) if (n.key === active.core || n.key === "shared") ids.add(n.m.id);
-  } else {
-    ids.add(active.id);
-    for (const e of connections) {
-      if (e.from === active.id) ids.add(e.to);
-      if (e.to === active.id) ids.add(e.from);
-    }
-    for (const n of nodes)
-      if (ids.has(n.m.id)) {
-        if (n.key !== "owner") cores.add("self");
-        if (n.key !== "self") cores.add("owner");
-      }
-  }
-  return { ids, cores };
-}
-function graphLabels(nodes, cores) {
+function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
   const ordered = [...nodes].sort(
-    (a, b) => Number(b.emphasis) - Number(a.emphasis) || Number(b.m.pinned ?? false) - Number(a.m.pinned ?? false) || b.radius - a.radius
+    (a, b) => Number(b.emphasis) - Number(a.emphasis) || Number(b.m.pinned ?? false) - Number(a.m.pinned ?? false) || b.radius - a.radius || (b.m.strength ?? 1) - (a.m.strength ?? 1)
   );
   const all = [...nodes, ...cores];
   for (const n of all) {
@@ -2401,7 +3441,14 @@ function graphLabels(nodes, cores) {
     bottom: y + box2.bottom
   });
   const intersects = (a, b, gap) => a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
+  let budget = Infinity;
+  function setScale(scale) {
+    budget = Math.max(8, Math.round(20 * scale ** 1.5));
+    const size = 13 * expansion / Math.sqrt(Math.max(1, scale));
+    for (const n of nodes) n.caption.style.fontSize = size + "px";
+  }
   function paint(position = (n) => n, settle = false) {
+    let remaining = budget;
     const reserved = cores.map((c) => rectangle(c.captionBox, c.x, c.y + 51));
     const occupied = all.map((n) => {
       const { x, y } = position(n);
@@ -2412,7 +3459,7 @@ function graphLabels(nodes, cores) {
         if (slot === void 0 || slot < 0) return false;
         const [dx, dy] = options[slot];
         rect = rectangle(b, x + dx, y + dy);
-        if (rect.left < 4 || rect.top < 4 || rect.right > graphWidth - 4 || rect.bottom > graphHeight - 4)
+        if (rect.left < 4 - padX || rect.top < 4 - padY || rect.right > graphWidth + padX - 4 || rect.bottom > graphHeight + padY - 4)
           return false;
         if (reserved.some((other) => intersects(rect, other, gap))) return false;
         return !occupied.some((p) => {
@@ -2421,6 +3468,11 @@ function graphLabels(nodes, cores) {
           return dx2 * dx2 + dy2 * dy2 < (p.r + gap) ** 2;
         });
       };
+      if (remaining <= 0) {
+        if (n.labelVisible !== false) n.caption.setAttribute("visibility", "hidden");
+        n.labelVisible = false;
+        continue;
+      }
       const { x, y } = position(n), b = n.captionBox, r = n.radius + (n.emphasis ? 9 : n.m.tier === "precious" ? 4 : 0) + 6;
       const midY = -(b.top + b.bottom) / 2;
       const down = [0, r - b.top], up = [0, -r - b.bottom], right = [r - b.left, midY], left = [-r - b.right, midY];
@@ -2449,6 +3501,7 @@ function graphLabels(nodes, cores) {
       n.labelCandidate = next;
       const visible = next >= 0 && (settle || n.labelVisible || n.labelReady >= 12);
       if (visible) {
+        remaining--;
         reserved.push(rect);
         if (previous !== next || n.caption.getAttribute("x") !== String(options[next][0]) || n.caption.getAttribute("y") !== String(options[next][1])) {
           n.caption.setAttribute("x", options[next][0]);
@@ -2460,11 +3513,11 @@ function graphLabels(nodes, cores) {
       n.labelVisible = visible;
     }
   }
-  return { paint, measure };
+  return { paint, measure, setScale };
 }
 function constellation(rows, edges, view2, focus, open, refocus, enterGraph, ownerName, showCore, saveLayout, time2, preferences, previous) {
   const width = graphWidth, height = graphHeight;
-  const { cores, nodes, index, connections, poolSize, relationCount } = graphLayout(rows, edges, {
+  const { bounds, cores, nodes, index, connections, poolSize, relationCount } = graphLayout(rows, edges, {
     ...view2,
     focus,
     orbitRows: time2.allRows
@@ -2492,7 +3545,10 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
     return n;
   };
-  const plot = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "group", "aria-label": "记忆星图" }), field2 = svg("g");
+  const { dx, dy } = bounds;
+  const expansion = Math.max(1 + 2 * dx / width, 1 + 2 * dy / height);
+  const viewBox = [-dx, -dy, width + 2 * dx, height + 2 * dy].join(" ");
+  const plot = svg("svg", { viewBox, role: "group", "aria-label": "记忆星图" }), field2 = svg("g");
   const markerId = "sl-arrow-" + Math.random().toString(36).slice(2);
   const defs = svg("defs"), arrow = svg("marker", {
     id: markerId,
@@ -2516,6 +3572,8 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     }
   for (const e of connections) {
     e.el = svg("line", { class: `sl-edge sl-edge-${e.type}` });
+    const cluster = e.a.orbit.cluster;
+    if ((cluster || e.b.orbit.cluster) && cluster !== e.b.orbit.cluster) e.el.classList.add("sl-bridge");
     const label2 = svg("title");
     label2.textContent = relations[e.type] || "关联记忆";
     e.el.append(label2);
@@ -2525,7 +3583,14 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   }
   const camera = { scale: view2.scale, x: view2.x, y: view2.y }, focal = index.get(focus);
   if (focal) Object.assign(camera, { scale: 1, x: width / 2 - focal.x, y: height / 2 - focal.y });
+  let projectedScale;
+  const dense = nodes.length > 32 || expansion > 1;
   function project() {
+    if (dense && projectedScale !== camera.scale) {
+      captions.setScale(camera.scale);
+      if (projectedScale !== void 0) measureCaptions();
+      projectedScale = camera.scale;
+    }
     field2.setAttribute("transform", `translate(${camera.x} ${camera.y}) scale(${camera.scale})`);
   }
   function place() {
@@ -2611,6 +3676,9 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
       role: "button",
       "aria-label": memoTitle(m)
     });
+    if (radius < 8) {
+      node.append(svg("rect", { x: -8, y: -8, width: 16, height: 16, rx: 8, fill: "transparent" }));
+    }
     if (special) node.append(svg("circle", { r: radius + 9, class: "sl-halo" }));
     if (m.tier === "precious") node.append(svg("circle", { r: radius + 4 }));
     const shape = svg("circle", { r: radius });
@@ -2682,7 +3750,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     };
     field2.append(g);
   }
-  const captions = graphLabels(nodes, cores);
+  const captions = graphLabels(nodes, cores, bounds, expansion);
   function begin(e, node) {
     if (e.button !== 0 || drag) return;
     e.stopPropagation();
@@ -2701,12 +3769,14 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   plot.onpointerdown = (e) => begin(e, null);
   plot.onpointermove = (e) => {
     if (!drag || drag.pointer !== e.pointerId) return;
-    const p = at(e), dx = p.x - drag.from.x, dy = p.y - drag.from.y;
-    if (Math.hypot(dx, dy) > 4) drag.moved = true;
+    const p = at(e), dx2 = p.x - drag.from.x, dy2 = p.y - drag.from.y;
+    if (Math.hypot(dx2, dy2) > 4) drag.moved = true;
     if (!drag.moved) return;
     if (drag.node) {
       const node = drag.node;
-      let [x, y] = boundNode(drag.x + dx / camera.scale, drag.y + dy / camera.scale);
+      let [x, y] = boundNode(drag.x + dx2 / camera.scale, drag.y + dy2 / camera.scale, Math.max(bounds.dx, bounds.dy));
+      x = clamp(x, 34 - bounds.dx, width - 34 + bounds.dx);
+      y = clamp(y, 28 - bounds.dy, height - 28 + bounds.dy);
       for (const c of cores) {
         const ox = x - c.x, oy = y - c.y, d = Math.hypot(ox, oy), minDistance = c.radius + node.radius + 5;
         if (d < minDistance) {
@@ -2717,8 +3787,8 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
       [node.x, node.y, node.fixed] = [x, y, true];
       motion.refresh();
     } else {
-      camera.x = drag.x + dx;
-      camera.y = drag.y + dy;
+      camera.x = drag.x + dx2;
+      camera.y = drag.y + dy2;
       project();
     }
   };
@@ -2731,6 +3801,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
       node.y = Math.round(node.y);
       motion.refresh(true);
       view2.points.delete(node.m.id);
+      view2.pad = Math.max(view2.pad || 0, bounds.dx, bounds.dy);
       view2.points.set(node.m.id, [node.x, node.y]);
       if (view2.points.size > 1200) view2.points.delete(view2.points.keys().next().value);
       layoutStatus.textContent = saveLayout() ? "节点位置已保存在此设备。" : "节点位置仅在当前面板保留。";
@@ -2777,8 +3848,9 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   const save = btn("保存视角", () => {
     Object.assign(view2, {
       scale: camera.scale,
-      x: clamp(camera.x, -width * 5, width),
-      y: clamp(camera.y, -height * 5, height)
+      pad: Math.max(view2.pad || 0, dx, dy),
+      x: clamp(camera.x, -width * 5 - dx * 5, width + dx * 5),
+      y: clamp(camera.y, -height * 5 - dy * 5, height + dy * 5)
     });
     layoutStatus.textContent = saveLayout() ? "视角已保存在此设备。" : "视角仅在当前面板保留。";
   });
@@ -2885,14 +3957,14 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
       el(
         "div",
         "sl-sub",
-        "个人记忆围绕自己的核心，共同记忆围绕两颗核心。悬停暂停；滚轮缩放，拖动平移或固定星点。单击打开详情，双击或 Shift+Enter 聚焦关联。最多显示 200 个节点。"
+        "有关联的记忆优先结成小星座，拖动固定的星点不自动归组。悬停暂停并查看标题；滚轮放大查看更多标题，拖动平移或固定星点。单击打开详情，双击或 Shift+Enter 聚焦关联。最多显示 200 个节点。"
       ),
       layoutStatus
     )
   );
   place();
-  captions.paint(void 0, true);
   project();
+  captions.paint(void 0, true);
   highlight();
   const motion = mountMotion({
     graph,
@@ -2932,17 +4004,8 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   };
 }
 
-// ui/admin.js
+// ui/log-view.js
 var textError = (e) => e instanceof Error ? e.message : "操作失败，请重试";
-var stats = (box2, items) => {
-  const grid2 = el("dl", "sa-stats");
-  for (const [name2, value] of items) {
-    const item = el("div", "sa-stat");
-    item.append(el("dt", "", name2), el("dd", "", value ?? "—"));
-    grid2.append(item);
-  }
-  box2.replaceChildren(grid2);
-};
 var logModes = { hybrid: "混合检索", local: "本地检索", fallback: "已回退本地" };
 var rerankModes = { applied: "重排序已应用", fallback: "重排序已回退", skipped: "未执行重排序" };
 var rerankReasons = {
@@ -2959,7 +4022,7 @@ var rerankReasons = {
   response: "重排序接口响应无效",
   "data-changed": "检索期间数据已变更"
 };
-var jobModes = {
+var jobModes2 = {
   auto: "自动",
   cognition: "独立认知",
   main: "主会话",
@@ -2967,7 +4030,7 @@ var jobModes = {
   reflection: "记忆反思",
   reminisce: "自主回忆"
 };
-var jobStates = {
+var jobStates2 = {
   completed: "已完成",
   pending: "待处理",
   failed: "失败",
@@ -2976,6 +4039,238 @@ var jobStates = {
   skipped: "已跳过",
   cancelled: "已取消"
 };
+var logCategories = {
+  memory: "记忆",
+  owner: "主人档案",
+  system: "系统",
+  recall: "召回",
+  reminder: "约定提醒",
+  job: "整理"
+};
+var logSources = { owner: "主人", model: "模型", system: "系统", unknown: "未知来源" };
+var recallChannels = { panel: "记忆库", tool: "模型工具", local: "本地" };
+var logActions = {
+  recall: "召回",
+  search: "查询记忆",
+  read: "读取记忆",
+  history: "读取修订历史",
+  recent: "列出近期记忆",
+  range: "按时段查找",
+  stats: "读取统计",
+  related: "查找关联",
+  organize: "整理",
+  manualOrganize: "手动整理",
+  scheduledOrganize: "定时整理",
+  runNow: "手动整理",
+  cancelJob: "取消整理",
+  reminisce: "自主回忆",
+  create: "新增记忆",
+  update: "修订记忆",
+  backfill: "补记",
+  verify_backfill: "核实补记",
+  archive: "归档记忆",
+  restore: "恢复记忆",
+  restoreVersion: "还原历史版本",
+  confirm: "确认记忆",
+  confirmBackfill: "核实补记",
+  supersede: "标记取代",
+  supplement: "补充记忆",
+  complete: "完成约定",
+  cancel: "取消约定",
+  link: "添加关联",
+  unlink: "移除关联",
+  suppress: "修改召回限制",
+  purge: "永久删除",
+  mergeEvent: "整合同事件",
+  unmergeEvent: "撤销同事件整合",
+  ignoreRelation: "忽略关联候选",
+  merge_event: "整合同事件",
+  unmerge_event: "撤销同事件整合",
+  ignore_relation: "忽略关联候选",
+  duplicates: "检查重复",
+  conflicts: "检查冲突",
+  fading: "检查淡忘记忆",
+  expired: "检查过期记忆",
+  commitments: "检查待办约定",
+  relation_candidates: "查找关联候选",
+  find_existing: "查找已有记忆",
+  qualityScan: "检查记忆质量",
+  qualityMerge: "合并重复记忆",
+  qualityRestore: "撤销质量合并",
+  ownerSave: "编辑档案",
+  ownerRead: "读取主人档案",
+  ownerSuggest: "建议修改档案",
+  suggest: "建议修改档案",
+  ownerApprove: "采纳档案建议",
+  ownerReject: "拒绝档案建议",
+  setReminder: "设置或改期",
+  snoozeReminder: "稍后提醒",
+  cancelReminder: "取消提醒",
+  set_reminder: "设置或改期",
+  snooze_reminder: "稍后提醒",
+  cancel_reminder: "取消提醒",
+  reminder_status: "读取提醒状态",
+  dispatch: "请求投递",
+  render: "会话渲染",
+  reconcile: "状态核对",
+  saveSettings: "保存设置",
+  storeKey: "保存向量密钥",
+  storeRerankKey: "保存重排序密钥",
+  backup: "备份",
+  restoreBackup: "恢复备份",
+  import: "导入数据",
+  export: "导出数据",
+  reindex: "更新向量索引",
+  clear: "清空数据",
+  clearAll: "清空数据"
+};
+var logStates = {
+  success: "成功",
+  ok: "成功",
+  done: "已完成",
+  active: "生效",
+  archived: "已归档",
+  candidate: "待确认",
+  conflict: "冲突",
+  fuzzy: "模糊",
+  faded: "淡出",
+  expired: "已过期",
+  approved: "已采纳",
+  rejected: "已拒绝",
+  ...jobStates2
+};
+function rerankDiagnostics(data) {
+  const box2 = el("div", "sa-rerank");
+  box2.dataset.rerankStatus = data.status;
+  const meta = [
+    Number.isInteger(data.candidates) ? `${data.candidates} 条候选` : "",
+    Number.isFinite(data.elapsedMs) ? `${data.elapsedMs} ms` : ""
+  ].filter(Boolean);
+  box2.append(
+    bar(el("span", "sy-pill", rerankModes[data.status] ?? "重排序状态未知"), hint(meta.join(" · ")))
+  );
+  if (data.status === "fallback") box2.append(hint("保留原检索排序，不影响本次结果。"));
+  if (data.reason && data.reason !== "ok")
+    box2.append(hint(rerankReasons[data.reason] ?? "当前未能执行重排序。"));
+  if (data.status !== "applied") return box2;
+  const changes = data.changes ?? [];
+  if (!changes.length) {
+    box2.append(hint("本次重排序未改变位次。"));
+    return box2;
+  }
+  const table = el("table", "sa-rerank-table");
+  table.append(el("caption", "", "位次变化（未列出的候选位次不变）"));
+  const head = table.createTHead().insertRow();
+  for (const label2 of ["记忆编号", "重排序前", "重排序后"]) {
+    const cell = el("th", "", label2);
+    cell.scope = "col";
+    head.append(cell);
+  }
+  const rows = table.createTBody();
+  for (const { id, before, after } of changes) {
+    const row = rows.insertRow();
+    row.append(el("td", "", id), el("td", "", before), el("td", "", after));
+  }
+  box2.append(table);
+  return box2;
+}
+function logHistory(ctx, id, parent, current) {
+  if (!/^M[a-f0-9]{16}$/.test(id)) return;
+  const history = el("details", "sa-advanced sa-log-history");
+  const content = el("div", "sa-body");
+  history.append(el("summary", "", `查看修订历史 · ${id}`), content);
+  parent.append(history);
+  let loaded = false;
+  history.ontoggle = async () => {
+    if (!history.open || loaded || !current(history)) return;
+    loaded = true;
+    content.replaceChildren(hint("正在读取修订历史…"));
+    try {
+      const rows = await ctx.call("history", { id });
+      if (!current(history)) return;
+      const nodes = document.createDocumentFragment();
+      for (const row of rows) {
+        const revision = el("article", "sa-log-revision");
+        revision.append(el("strong", "", row.title), hint(formatBeijingTime(row.updatedAt)), el("div", "", row.content));
+        nodes.append(revision);
+      }
+      if (!rows.length) nodes.append(hint("暂无修订，或这条记忆已被永久删除。"));
+      content.replaceChildren(nodes);
+    } catch (e) {
+      if (!current(history)) return;
+      loaded = false;
+      content.replaceChildren(hint(`${textError(e)} · 重新展开可重试`));
+    }
+  };
+}
+function recallLog(ctx, detail, status, box2, current) {
+  const mode = logModes[status];
+  const metadata = [
+    detail.auto === true ? "记忆注入" : detail.auto === false ? "主动查询" : "",
+    recallChannels[detail.channel],
+    Number.isFinite(detail.returned) && Number.isFinite(detail.candidates) ? `返回 ${detail.returned}/${detail.candidates} 条` : "",
+    mode && `${detail.rerank ? "初始排序：" : ""}${mode}`,
+    Number.isFinite(detail.chars) ? `${detail.chars} 字符` : "",
+    Number.isFinite(detail.elapsedMs) ? `${detail.elapsedMs} ms` : ""
+  ].filter(Boolean);
+  if (metadata.length) box2.append(hint(metadata.join(" · ")));
+  if (status === "fallback") box2.append(hint("混合检索未完成，已回退至本地检索。"));
+  if (detail.rerank) box2.append(rerankDiagnostics(detail.rerank));
+  for (const hit of detail.hits ?? []) {
+    const row = el("div", "sa-log-hit");
+    const score = Number.isFinite(hit.score) ? `得分 ${hit.score.toFixed(3)}` : "";
+    row.append(hint([hit.id, score, hit.reasons?.join("、")].filter(Boolean).join(" · ")));
+    logHistory(ctx, hit.id, row, current);
+    box2.append(row);
+  }
+  const reasons = Object.entries(detail.excluded ?? {}).map(([key, count]) => `${key} ${count}`);
+  if (reasons.length) box2.append(hint("排除：" + reasons.join(" · ")));
+}
+function operationRow(ctx, row, current) {
+  const entry = el("details", "sa-row sa-log-entry");
+  const title = el("summary");
+  const details = el("div", "sa-log-detail");
+  const category = logCategories[row.category] ?? "其他分类";
+  const action = row.category === "owner" && row.action === "read" ? "读取主人档案" : logActions[row.action];
+  const status = row.category === "reminder" ? reminderState(row.status) : row.category === "recall" ? logModes[row.status] ?? logStates[row.status] : logStates[row.status];
+  title.append(
+    el("strong", "", action ?? category + "操作"),
+    el("span", "sy-pill", category),
+    el("span", "sy-pill", logSources[row.source] ?? logSources.unknown)
+  );
+  if (row.status) title.append(el("span", "sy-pill", status ?? "状态未知"));
+  title.append(el("span", "sy-hint sa-log-time", formatBeijingTime(row.at)));
+  entry.append(title, details);
+  if (row.id) details.append(hint(`关联编号：${row.id}`));
+  const data = row.detail ?? {};
+  if (row.category === "recall") recallLog(ctx, data, row.status, details, current);
+  if (row.category === "job") {
+    const fields = [
+      jobModes2[data.mode],
+      data.trigger === "manual" ? "主人手动发起" : data.trigger === "scheduled" ? "定时发起" : "",
+      Number.isFinite(data.count) ? `来源 ${data.count} 条` : "",
+      Number.isFinite(data.creates) ? `新增 ${data.creates} 条` : "",
+      Number.isFinite(data.updates) ? `修订 ${data.updates} 条` : "",
+      data.reflection && "含反思"
+    ];
+    if (fields.some(Boolean)) details.append(hint(fields.filter(Boolean).join(" · ")));
+  }
+  if (row.category === "reminder") {
+    if (data.reason) details.append(hint(reminderReason(data.reason)));
+    for (const [label2, from, to] of [
+      ["提醒", data.fromRemindAt, data.remindAt],
+      ["截止", data.fromDueAt, data.dueAt]
+    ]) {
+      if (from !== to) details.append(hint(`${label2}：${formatBeijingTime(from, "未设置")} → ${formatBeijingTime(to, "未设置")}`));
+      else if (Number.isFinite(to) && to > 0) details.append(hint(`${label2}：${formatBeijingTime(to)}`));
+    }
+  }
+  logHistory(ctx, row.id, details, current);
+  if (!details.childElementCount) details.append(hint("此操作没有更多详情。"));
+  return entry;
+}
+
+// ui/admin.js
 var writes = Promise.resolve();
 function view(ctx, title, subtitle) {
   const host = el("div", "sa-page"), header = el("header", "sa-head"), heading = el("div"), actions = bar();
@@ -3377,182 +4672,86 @@ function featureState(editor, parent, key, label2, requirements) {
   update(editor.saved);
   editor.after.push(update);
 }
-function rerankDiagnostics(data) {
-  const box2 = el("div", "sa-rerank");
-  box2.dataset.rerankStatus = data.status;
-  const meta = [
-    Number.isInteger(data.candidates) ? `${data.candidates} 条候选` : "",
-    Number.isFinite(data.elapsedMs) ? `${data.elapsedMs} ms` : ""
-  ].filter(Boolean);
-  box2.append(
-    bar(el("span", "sy-pill", rerankModes[data.status] ?? "重排序状态未知"), hint(meta.join(" · ")))
-  );
-  if (data.status === "fallback") box2.append(hint("保留原检索排序，不影响本次结果。"));
-  if (data.reason && data.reason !== "ok")
-    box2.append(hint(rerankReasons[data.reason] ?? "当前未能执行重排序。"));
-  if (data.status !== "applied") return box2;
-  const changes = data.changes ?? [];
-  if (!changes.length) {
-    box2.append(hint("本次重排序未改变位次。"));
-    return box2;
-  }
-  const table = el("table", "sa-rerank-table");
-  table.append(el("caption", "", "位次变化（未列出的候选位次不变）"));
-  const head = table.createTHead().insertRow();
-  for (const label2 of ["记忆编号", "重排序前", "重排序后"]) {
-    const cell = el("th", "", label2);
-    cell.scope = "col";
-    head.append(cell);
-  }
-  const rows = table.createTBody();
-  for (const { id, before, after } of changes) {
-    const row = rows.insertRow();
-    row.append(el("td", "", id), el("td", "", before), el("td", "", after));
-  }
-  box2.append(table);
-  return box2;
-}
 function mountLogs(ctx) {
-  return start(ctx, "召回记录", "查看命中原因与过滤统计，诊断记录不保存记忆正文。", async (page) => {
-    const body = page.card("近期召回"), overview = el("div"), list = el("div", "sa-list");
-    const filter = selectOptions(
-      [
-        ["all", "全部方式"],
-        ["auto", "记忆注入"],
-        ["manual", "主动查询"]
-      ],
-      "all"
-    );
-    filter.setAttribute("aria-label", "筛选召回方式");
+  return start(ctx, "操作日志", "从新到旧查看操作；时间按北京时间显示。日志不保存记忆正文。", async (page) => {
+    const editor = await settings(ctx, page);
+    if (page.dead) return;
+    const body = page.card("操作记录");
+    const list = el("div", "sa-list");
+    const filters = el("div", "sa-log-filters");
+    const category = selectOptions([["all", "全部分类"], ...Object.entries(logCategories)], "all");
+    const source = selectOptions([["all", "全部来源"], ...Object.entries(logSources)], "all");
+    field(filters, "筛选分类", category);
+    field(filters, "筛选来源", source);
+    const indicator = hint("");
+    indicator.setAttribute("role", "status");
+    let generation = 0;
+    let clearing = false;
+    let position = 0;
+    let cursors = [null];
+    let nextCursor = null;
+    const previous = button("上一页", () => void load(position - 1));
+    const next = button("下一页", () => {
+      if (nextCursor == null) return;
+      cursors[position + 1] = nextCursor;
+      void load(position + 1);
+    });
+    body.append(filters, list, bar(previous, indicator, next));
+    const controls = page.card("日志管理", "默认保留 30 天。超过保留期限的日志会自动清理。");
+    editor.add(grid(controls), "logDays", "操作日志保留（天）", { min: 1, max: 3650 });
     const clear = page.action(
-      "清空记录",
+      "清空操作日志",
       async () => {
-        await ctx.call("clearLogs", {});
-        await page.refresh();
-        return "召回记录已清空";
-      },
-      "仅清空召回诊断，不会删除记忆。此操作不能撤销。"
-    );
-    body.append(overview, bar(filter, clear), list);
-    let rows = [];
-    const render = () => {
-      list.replaceChildren();
-      const visible = rows.filter((r) => filter.value === "all" || r.auto === (filter.value === "auto"));
-      stats(overview, [
-        ["最近记录", visible.length],
-        ["返回记忆", visible.reduce((n, r) => n + r.returned, 0)],
-        ["回退本地", visible.filter((r) => r.mode === "fallback").length],
-        ["重排序回退", visible.filter((r) => r.rerank?.status === "fallback").length]
-      ]);
-      if (!visible.length) list.append(el("div", "sa-empty", "暂无匹配的召回记录。"));
-      for (const r of visible) {
-        const d = el("details", "sa-row");
-        d.append(
-          el(
-            "summary",
-            "",
-            `${formatBeijingTime(r.time)} · ${r.channel || "未知来源"} · ${r.auto ? "注入" : "查询"} · ${r.returned}/${r.candidates} 条`
-          )
-        );
-        d.append(
-          hint(
-            `${r.rerank ? "初始排序：" : ""}${logModes[r.mode] ?? r.mode} · ${r.chars} 字符 · ${r.elapsedMs} ms`
-          )
-        );
-        if (r.notice) d.append(el("p", "sa-note", r.notice));
-        if (r.rerank) d.append(rerankDiagnostics(r.rerank));
-        for (const h of r.hits ?? [])
-          d.append(el("p", "", `${h.id} · 得分 ${Number(h.score).toFixed(3)} · ${h.reasons.join("、")}`));
-        const reasons = Object.entries(r.excluded ?? {}).map(([k, v]) => `${k} ${v}`);
-        if (reasons.length) d.append(hint("排除：" + reasons.join(" · ")));
-        list.append(d);
-      }
-    };
-    filter.onchange = render;
-    page.setRefresh(async () => {
-      rows = await ctx.call("recallLogs", { limit: 100 });
-      render();
-    });
-  });
-}
-function mountJobs(ctx) {
-  return start(ctx, "记忆整理", "跟踪每次增量整理，时间按北京时间显示。", async (page) => {
-    const top = page.card("整理进度"), summary = el("div"), pending = el("div"), list = el("div", "sa-list");
-    const run = page.action(
-      "立即整理",
-      async () => {
-        const r = await ctx.call("runNow", {});
-        await page.refresh();
-        return [jobStates[r.status] ?? r.status, r.reason].filter(Boolean).join(" · ");
-      },
-      "本次整理可能调用当前模型并产生费用，是否继续？",
-      true
-    );
-    top.append(summary, pending, bar(run));
-    const queue = el("div", "sa-list");
-    page.card("待整理清单", "每组最多列出 20 项，可复制编号到记忆库查看和修订。相似不代表重复，不会自动合并。").append(queue);
-    page.card("整理记录", "仅展示最近 100 次任务的进度和结果。").append(list);
-    page.setRefresh(async () => {
-      const [s, logs, groups2] = await Promise.all([
-        ctx.call("jobStatus", {}),
-        ctx.call("jobLogs", { limit: 100 }),
-        ctx.call("reviewQueue", {})
-      ]);
-      queue.replaceChildren();
-      for (const g of groups2) {
-        const d = el("details", "sa-row");
-        d.append(el("summary", "", `${g.label} · ${g.count}`));
-        if (g.scanned !== void 0) {
-          const detail = g.truncated ? `仅显示前 ${g.items.length} 对，可到记忆质量页完整扫描并翻页。` : "";
-          d.append(hint(`已检查全部 ${g.scanned} 条活跃或模糊记忆。${detail}`));
+        clearing = true;
+        ++generation;
+        previous.disabled = next.disabled = true;
+        try {
+          await ctx.call("clearOperationLogs", { confirm: true });
+        } finally {
+          clearing = false;
+          await reload();
         }
-        for (const row of g.items) d.append(el("p", "", row.title), hint(row.id));
-        if (!g.count) d.append(hint("暂无待处理事项。"));
-        queue.append(d);
-      }
-      stats(summary, [
-        ["今日整理", `${s.today} / ${s.limit}`],
-        ["今日新增", s.creates],
-        ["今日修订", s.updates],
-        ["自主回忆", s.reminisced]
-      ]);
-      pending.replaceChildren(hint(`下次整理：${formatBeijingTime(s.nextAt)}　·　进度游标 ${s.cursor}`));
-      run.disabled = !!s.pending || !!s.busy;
-      if (s.pending) {
-        const p = s.pending;
-        pending.append(
-          bar(
-            el("span", "sy-pill", `进行中 · ${jobModes[p.mode] ?? p.mode} · ${p.count} 条来源`),
-            page.action(
-              "取消任务",
-              async () => {
-                const r = await ctx.call("cancelJob", { jobId: p.id });
-                await page.refresh();
-                return r.reason || "任务已取消";
-              },
-              "取消当前整理任务？已完成的写入仍会保留。"
-            )
-          )
-        );
-      } else if (s.busy) pending.append(hint("主会话忙碌中。"));
+        return "操作日志已清空";
+      },
+      "此操作将清空全部分类和来源的操作日志，不能撤销。不会删除记忆及其修订历史。"
+    );
+    controls.append(bar(clear));
+    async function load(index) {
+      if (page.dead || clearing) return;
+      const request = ++generation;
+      const args = { limit: 30, category: category.value, source: source.value };
+      if (cursors[index] != null) args.cursor = cursors[index];
+      const current = () => request === generation && !page.dead;
+      previous.disabled = next.disabled = true;
+      indicator.textContent = "正在读取…";
       list.replaceChildren();
-      if (!logs.length) list.append(el("div", "sa-empty", "还没有整理记录。"));
-      for (const r of logs) {
-        const row = el("div", "sa-row");
-        row.append(
-          bar(
-            el("strong", "", jobModes[r.mode] ?? r.mode),
-            el("span", "sy-pill", jobStates[r.status] ?? r.status),
-            hint(formatBeijingTime(r.at))
-          )
-        );
-        row.append(
-          hint(`来源 ${r.count} · 新增 ${r.creates} · 修订 ${r.updates}${r.reflection ? " · 含反思" : ""}`)
-        );
-        if (r.reason) row.append(el("p", "", r.reason));
-        list.append(row);
+      try {
+        const { items, nextCursor: upcoming } = await ctx.call("operationLogs", args);
+        if (!current()) return;
+        if (!items.length && index > 0) return reload();
+        const active = (node) => current() && list.contains(node);
+        list.replaceChildren(...items.map((row) => operationRow(ctx, row, active)));
+        if (!items.length) list.append(el("div", "sa-empty", "暂无匹配的操作日志。"));
+        position = index;
+        nextCursor = upcoming;
+        indicator.textContent = `第 ${index + 1} 页`;
+        previous.disabled = index === 0;
+        next.disabled = nextCursor == null;
+      } catch (e) {
+        if (!current()) return;
+        indicator.textContent = "读取失败";
+        list.replaceChildren(el("p", "sa-error", textError(e)), bar(button("重试", () => void load(index))));
       }
+    }
+    function reload() {
+      cursors = [null];
+      return load(0);
+    }
+    category.onchange = source.onchange = reload;
+    editor.after.push((_, key) => {
+      if (key === "logDays") void reload();
     });
+    page.setRefresh(reload);
   });
 }
 function mountModel(ctx) {
@@ -3887,7 +5086,7 @@ function mountSettings(ctx) {
   return start(
     ctx,
     "系统设置",
-    "织忆 · 修改后自动保存。默认仅在本地手动管理，模型访问和自动功能须按需开启。",
+    "修改后自动保存。新装启用后，模型可以读取、写入和管理记忆，三项权限可分别关闭。",
     async (page) => {
       const editor = await settings(ctx, page), { add } = editor;
       if (editor.saved.migrationWarning) page.card("升级设置提示", editor.saved.migrationWarning);
@@ -3907,6 +5106,10 @@ function mountSettings(ctx) {
       add(permissions, "ownerSuggest", "建议修改主人档案", {
         description: "模型只可提交建议，由你在主人档案页审核。"
       });
+      add(permissions, "reminderEnabled", "启用会话约定提醒", {
+        description: "按设定时间提醒未完成的约定。关闭后停止待处理的提醒。",
+        confirm: "允许织忆为可管理的待办约定请求会话提醒。提醒可能进入会话上下文，不能保证主人收到。"
+      });
       const writing = grid(
         advanced(permissionCard, "高级设置 · 记忆写入限额", "记录的来源与确认依据会保留。")
       );
@@ -3914,7 +5117,7 @@ function mountSettings(ctx) {
       number(add, writing, "maxNewDay", "每日新增上限", 1, 1e4);
       const schedule = page.card(
         "定时整理",
-        "读取记忆与定时整理须同时开启；整理产生写入时还需开启写入记忆。仅在有新内容时处理增量经历。"
+        "仅在有新内容时处理增量经历。定时整理需开启「读取记忆」，新增或修订还需开启「写入记忆」。关闭定时整理后，仍可在记忆库手动整理。"
       );
       const plan = grid(schedule);
       add(plan, "scheduleEnabled", "启用定时整理");
@@ -3924,14 +5127,14 @@ function mountSettings(ctx) {
         ["scheduleEnabled", "定时整理"]
       ];
       featureState(editor, schedule, "schedule", "定时整理", scheduleRequirements);
-      featureState(editor, schedule, "scheduleWrite", "整理写入", [
+      featureState(editor, schedule, "scheduleWrite", "定时整理写入", [
         ...scheduleRequirements,
         ["memoryWrite", "写入记忆"]
       ]);
       const scheduleFields = grid(
         advanced(schedule, "高级设置 · 整理方式、时段和上限", "指定时刻和休眠区间按北京时间填写。")
       );
-      add(scheduleFields, "jobMode", "整理方式", { choices: Object.entries(jobModes).slice(0, 4) });
+      add(scheduleFields, "jobMode", "整理方式", { choices: Object.entries(jobModes2).slice(0, 4) });
       add(scheduleFields, "scheduleMode", "时间模式", {
         choices: [
           ["random", "随机间隔"],
@@ -3971,7 +5174,7 @@ function mountSettings(ctx) {
         description: "近期可信消息中提到相关线索时，回顾尚未完成的约定。"
       });
       reminisce.append(
-        hint("四种场景均关闭时，自主回忆仍可随机回顾较早的普通记忆；关闭「允许自主回忆与分享」即可完全停用。")
+        hint("四种场景均关闭时，自主回忆仍可随机回顾较早的普通记忆；关闭「允许随会话静默回忆」即可完全停用。")
       );
       const revisitLimits = grid(
         advanced(reminisce, "高级设置 · 回忆冷却与去重", "填 0 表示不限制相应间隔。")
@@ -3985,18 +5188,21 @@ function mountSettings(ctx) {
       const recall = grid(recallCard);
       add(recall, "autoRecall", "启用记忆注入");
       number(add, recall, "recallLimit", "召回条数上限（交接最多 3 条）", 1, 50);
-      const recallLimits = grid(advanced(recallCard, "高级设置 · 注入预算和诊断记录"));
+      const recallLimits = grid(advanced(recallCard, "高级设置 · 注入预算"));
       number(add, recallLimits, "recallChars", "总字符预算", 100, 16e3);
       number(add, recallLimits, "summaryChars", "单条摘要上限", 20, 2e3);
       number(add, recallLimits, "coreChars", "置顶记忆预算", 0, 8e3);
       number(add, recallLimits, "repeatMinutes", "重复抑制（分钟）", 0, 1440);
-      number(add, recallLimits, "logDays", "诊断记录保留（天）", 1, 3650);
       const decayCard = page.card(
         "自然遗忘",
-        "下列数值为各类记忆的基础半衰期，单位为天。珍贵和锁定记忆不自动清理。"
+        "开启后，普通记忆会随时间逐渐模糊，淡忘并经过缓冲期后归档。归档不等于删除。"
       );
-      const decay = grid(decayCard);
-      add(decay, "decayEnabled", "启用自然遗忘");
+      add(grid(decayCard), "decayEnabled", "启用自然遗忘");
+      const decay = grid(advanced(
+        decayCard,
+        "高级设置 · 遗忘速度",
+        "各类记忆的基础半衰期以天为单位，数值越大，遗忘越慢。珍贵、锁定的记忆和未完成的约定不会自然衰减。"
+      ));
       number(add, decay, "graceDays", "淡出后缓冲天数", 0, 3650);
       for (const [kind, label2] of Object.entries(kinds))
         number(add, decay, "halfLives." + kind, label2, 1, 3650);
@@ -4224,7 +5430,7 @@ function dataManagement(ctx, page, editor) {
 }
 
 // <stdin>
-var mounts = { library: mountLibrary, owner: mountOwner, quality: mountQuality, logs: mountLogs, jobs: mountJobs, model: mountModel, settings: mountSettings };
+var mounts = { library: mountLibrary, owner: mountOwner, quality: mountQuality, settings: mountSettings, model: mountModel, logs: mountLogs };
 var stdin_default = { panels: Object.fromEntries(Object.entries(mounts).map(([id, mount]) => [id, {
   async mount(ctx) {
     const root = document.createElement("div");
