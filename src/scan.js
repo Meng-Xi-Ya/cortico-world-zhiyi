@@ -14,8 +14,9 @@ function version(rows, edges, scope) {
   return digest.digest('hex');
 }
 
-export function scanGuard(store, rows, edges, scope, { offset = 0, snapshot } = {}) {
-  const token = version(rows, edges, scope);
+export function scanGuard(store, rows, edges, scope, { offset = 0, snapshot } = {}, query) {
+  const binding = query === undefined ? scope : JSON.stringify([scope, query]);
+  const token = version(rows, edges, binding);
   const pages = previous.get(store) ?? new Map();
   previous.set(store, pages);
   // Legacy clients continue with just a numeric offset. New clients echo their own snapshot.
@@ -25,7 +26,7 @@ export function scanGuard(store, rows, edges, scope, { offset = 0, snapshot } = 
   return {
     verify() {
       if (!store.db.isOpen) throw Error('织忆已停止');
-      if (token !== version(store.all(), store.edges(), scope))
+      if (token !== version(store.all(), store.edges(), binding))
         throw Error('检查期间数据已变更，请从第一页重新扫描。');
     },
     finish(report) {

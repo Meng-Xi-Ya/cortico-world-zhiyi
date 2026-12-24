@@ -76,13 +76,21 @@ const sourceStore=new Store(sourceDb,defaults),targetStore=new Store(targetDb,de
 const src=(a,p)=>sourceStore.run(a,p,true),dst=(a,p)=>targetStore.run(a,p,true);
 const [a,b,changed]=['已有甲','已有乙','原始正文'].map(content=>src('create',{content}));
 const edge=(from,to,type='related')=>({from:from.id,to:to.id,type});
-src('link',edge(a,b));
+const firstEdge = src('link', { ...edge(a,b), requireNewEdge: true });
+assert.throws(() => src('link', { ...edge(a,b), requireNewEdge: true }), /这条关联已存在/);
+assert.deepEqual(src('link', edge(a,b)), firstEdge);
+assert.deepEqual(sourceStore.edges().map((e) => ({ ...e })), [firstEdge]);
+assert.throws(() => src('link', { ...edge(b,a), requireNew: true }), /关联已存在/);
+assert.throws(() => src('link', { ...edge(a,b,'supports'), requireNew: true }), /关联已存在/);
 dst('replace',{data:src('export')});
 dst('update',{id:a.id,title:'本地标题'});targetStore.touch([a.id]);
 dst('update',{id:changed.id,content:'本地不同正文'});
 const [newA,newB]=['新增甲','新增乙'].map(content=>src('create',{content}));
 const extraEdges=[edge(b,a),edge(a,b,'supports'),edge(newA,a),edge(newB,newA)];
-for(const e of [...extraEdges,edge(changed,newB),edge(a,changed)])src('link',e);
+for (const e of [...extraEdges, edge(changed,newB), edge(a,changed)]) {
+  const created = src('link', { ...e, requireNewEdge: true });
+  assert.notEqual(created.version, firstEdge.version);
+}
 const edgeBackup=src('export');edgeBackup.edges.push(edge(newA,a));
 const before=dst('export');
 const plan=dst('import',{data:edgeBackup,preview:true});

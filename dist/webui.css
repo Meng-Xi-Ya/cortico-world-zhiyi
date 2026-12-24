@@ -1008,6 +1008,13 @@
   padding: 8px 10px;
 }
 .sy .sl-owner-recent {
+  width: 100%;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: normal;
+  overflow-wrap: anywhere;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -1017,8 +1024,10 @@
   border-radius: 9px;
   border: 1px solid var(--sy-line);
 }
-.sy .sl-owner-recent > .sl-h,
-.sy .sl-owner-recent > .sl-btn {
+.sy .sl-owner-recent:hover {
+  background: var(--sy-field);
+}
+.sy .sl-owner-recent > .sl-h {
   text-align: left;
   max-width: 100%;
 }

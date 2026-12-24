@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-zhiyi",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "让 AI 记住你的偏好，也记得你们一起经历的事。\n\n在双核心记忆星图上，拖动时间轴，回看从第一次聊起摄影到约好一起看枫叶的点点滴滴。\n\n在主人档案里，你可以审核 AI 提出的修改；在记忆质量面板里，你可以核对重复或矛盾的记录。语义检索、定时整理和自然遗忘默认关闭，由你按需开启。",
   "type": "module",
   "main": "./src/index.js",
@@ -36,7 +36,7 @@
     "build": "node build.mjs",
     "check": "node scripts/check.mjs",
     "privacy": "node scripts/privacy-check.mjs",
-    "test": "node --test tests/store.mjs tests/jobs.mjs tests/graph.mjs tests/quality.mjs tests/similarity.mjs tests/rerank.mjs tests/motion.mjs tests/proactive.mjs tests/recall.mjs tests/upgrade.mjs tests/relations.mjs tests/events.mjs tests/reminders.mjs tests/feature-tools.mjs tests/logs.mjs",
+    "test": "node --test tests/store.mjs tests/jobs.mjs tests/graph.mjs tests/quality.mjs tests/similarity.mjs tests/rerank.mjs tests/motion.mjs tests/proactive.mjs tests/recall.mjs tests/upgrade.mjs tests/relations.mjs tests/events.mjs tests/reminders.mjs tests/feature-tools.mjs tests/logs.mjs tests/tune.mjs",
     "pack:check": "node scripts/verify-package.mjs",
     "verify": "npm run check && npm run privacy && npm test && npm run pack:check"
   },

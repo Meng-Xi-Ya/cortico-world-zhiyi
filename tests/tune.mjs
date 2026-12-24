@@ -19,19 +19,22 @@ for (let i = 70; i < size; i++) rows.push({ ...rows[i % 56], id: 'M' + (i+1).toS
   tier: 'normal', title: '夏日随笔' + i });
 const model = graphLayout(rows, edges);
 const before = graphLayout(rows, []);
-const length = chart => edges.reduce((sum,e)=>{
-  const a=chart.index.get(e.from), b=chart.index.get(e.to);
-  return sum+Math.hypot(a.x-b.x,a.y-b.y);
-},0)/edges.length;
-console.log('mean length',length(before),length(model));
-assert(length(model)<length(before)*0.5);
+const length = chart => edges.reduce((sum, e) => {
+  const a = chart.index.get(e.from);
+  const b = chart.index.get(e.to);
+  return sum + Math.hypot(a.x - b.x, a.y - b.y);
+}, 0) / edges.length;
+console.log('mean length', length(before), length(model));
+assert(length(model) < length(before) * 0.5);
 const pair = model.connections.find(e => e.a.orbit.cluster && e.a.orbit.cluster === e.b.orbit.cluster);
 const vector = t => {
   const [x,y] = orbitPoint(pair.a.orbit,t), [u,v] = orbitPoint(pair.b.orbit,t);
   return [x-u,y-v];
 };
-const [vx,vy] = vector(0), [qx,qy] = vector(45000), [fx,fy] = vector(180000);
-assert(Math.hypot(qx+vy,qy-vx)<1e-6 && Math.hypot(fx-vx,fy-vy)<1e-6);
+const [vx, vy] = vector(0);
+const [qx, qy] = vector(45000);
+const [fx, fy] = vector(180000);
+assert(Math.hypot(qx + vy, qy - vx) < 1e-6 && Math.hypot(fx - vx, fy - vy) < 1e-6);
 assert(model.nodes.some(n => n.orbit.cluster && model.nodes.some(other =>
   !other.orbit.cluster && other.orbit.track === n.orbit.track)));
 let gap = Infinity;
@@ -48,6 +51,24 @@ for (let t = 0; t < 210000; t += 500) {
 console.log(size, model.bounds, new Set(model.nodes.filter(n=>n.key==='shared').map(n=>n.orbit.track)).size, gap);
 assert.equal(model.nodes.length,size);
 assert(gap > 0);
+
+// A high priority should choose a ring, not concentrate clusters in one arc.
+const sample = Array.from({ length: 200 }, (_, i) => ({
+  ...rows[0], id: 'M' + (i + 1).toString(16).padStart(16, '0'),
+  tier: i < 18 && i % 3 === 0 ? 'important' : 'normal',
+}));
+const links = Array.from({ length: 12 }, (_, i) => {
+  const start = Math.floor(i / 2) * 3;
+  return { from: sample[start].id, to: sample[start + 1 + i % 2].id, type: 'related' };
+});
+const spread = graphLayout(sample, links);
+const positions = spread.nodes.filter(n => n.orbit.cluster).map(n => n.orbit.phase % 1);
+const phases = [...new Set(positions)].sort((a, b) => a - b);
+assert.equal(phases.length, 6);
+const gaps = phases.map((phase, i) => (phases[i + 1] ?? phases[0] + 1) - phase);
+assert(Math.max(...gaps) < 0.21, `largest empty arc: ${Math.max(...gaps)}`);
+const personal = graphLayout(sample.slice(0, 32).map(m => ({ ...m, subject: 'self' })), links.slice(0, 1));
+assert.equal(new Set(personal.nodes.map(n => n.orbit.track)).size, 2);
 
 if (process.argv.includes('--browser')) {
   const { chromium } = await import('playwright-core');

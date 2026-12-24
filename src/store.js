@@ -440,7 +440,10 @@ export class Store {
         'SELECT 1 FROM edges WHERE (src=? AND dst=?) OR (src=? AND dst=?) LIMIT 1'
       ).get(e.from, e.to, e.to, e.from))
         throw Error('关联已存在，请刷新');
-      if (version) return { ...e, version };
+      if (version) {
+        if (a.requireNewEdge === true) throw Error('这条关联已存在。');
+        return { ...e, version };
+      }
       if (e.type === 'next' && nextGraph(this.edges()).loops(e)) throw Error('后续关联不能形成循环');
       db.prepare('INSERT INTO edges VALUES(?,?,?)').run(...key);
       return { ...e, version: get.get(...key).version };

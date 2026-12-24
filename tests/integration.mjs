@@ -35,7 +35,26 @@ try{
  assert((await call('storeKey',{key:'FAKE-local-test-key'})).keySet);assert(!JSON.stringify(cfg).includes('FAKE'));assert(!(await call('saveSettings',{baseUrl:'https://second.invalid/v1'})).keySet);
   assert.equal(s.reminderEnabled,true);
    const basic=['memoryRead','memoryWrite','memoryManage','reminderEnabled'];
-   for(const key of basic)assert.equal(s[key],true);
+    for(const key of basic)assert.equal(s[key],true);
+    const reflect = 'public_memory_reflect';
+    const backfill = { action: 'backfill', content: '去年秋天的摄影展', saveUnverified: true };
+    for (const [permission, name, args] of [
+      ['memoryRead', reflect, { action: 'duplicates' }],
+      ['memoryRead', reflect, { action: 'relation_candidates' }],
+      ['memoryRead', reflect, { action: 'find_existing', content: backfill.content }],
+      ['memoryRead', 'public_memory_write', backfill],
+      ['memoryWrite', 'public_memory_write', backfill],
+    ]) {
+      const rejected = assert.rejects(tool(name, args), /权限已撤销/);
+      await call('saveSettings', { [permission]: false });
+      await call('saveSettings', { [permission]: true });
+      await rejected;
+      assert.equal((await call('list')).rows.length, 0);
+    }
+    const fresh = await tool(reflect, { action: 'find_existing', content: backfill.content });
+    assert.equal(fresh.total, 0);
+    assert.equal(fresh.truncated, false);
+    assert.equal(fresh.next, null);
    assert(Object.entries(s).every(([k,v])=>typeof v!=='boolean'||v===basic.includes(k)));
    await call('saveSettings',{reminderEnabled:false,memoryRead:false,memoryWrite:false,memoryManage:false});
  for(const [name,action] of [['public_memory_search','stats'],['public_memory_write','create'],['public_memory_manage','archive'],['public_memory_owner','read'],['public_memory_owner','suggest'],['public_memory_reflect','expired']])await assert.rejects(tool(name,{action}),/未授权/);

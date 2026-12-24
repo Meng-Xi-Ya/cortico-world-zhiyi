@@ -126,25 +126,51 @@ function anchor(group, track, phase, orbits) {
   });
 }
 
+const spanOf = item => 2 * item.radius + 54;
+
+// Keep priority between rings. Within a ring, distribute spare arc between groups.
+function spreadRing(items, length) {
+  const groups = items.filter(item => item.radius);
+  if (groups.length < 2 || groups.length === items.length) return items;
+  const singles = items.filter(item => !item.radius);
+  const ordered = [];
+  const stride = length / groups.length;
+  let used = 0, cursor = 0;
+  for (const [i, group] of groups.entries()) {
+    ordered.push(group);
+    used += spanOf(group);
+    const next = groups[(i + 1) % groups.length];
+    const target = (i + 1) * stride + groups[0].radius - next.radius;
+    while (cursor < singles.length && used + spanOf(singles[cursor]) / 2 <= target) {
+      used += spanOf(singles[cursor]);
+      ordered.push(singles[cursor++]);
+    }
+  }
+  return ordered.concat(singles.slice(cursor));
+}
+
 // Pack once per layout. Each item reserves its whole swept disk, including the rim.
 function pack(items, baseX, baseY) {
   const layers = [];
-  let cursor = 0, step = 0;
+  let cursor = 0;
   while (cursor < items.length) {
-    const layer = [], capacity = Math.PI * (baseX + baseY + 2 * step);
-    let length = 0, radius = 0;
+    const layer = [];
+    const prev = layers.at(-1);
+    let length = 0, radius = 0, step = 0;
     while (cursor < items.length) {
       const item = items[cursor];
-      const span = 2 * item.radius + 54;
+      const span = spanOf(item);
+      const rim = Math.max(radius, item.radius + 17);
+      const offset = prev ? prev.step + Math.ceil((prev.radius + rim + 8) * 1.1) : 0;
+      const capacity = Math.PI * (baseX + baseY + 2 * offset);
       if (length + span > capacity) break;
-      layer.push({ item, middle: length + span / 2 });
-      radius = Math.max(radius, item.radius + 17);
+      layer.push(item);
+      radius = rim;
+      step = offset;
       length += span;
       cursor++;
     }
-    const prev = layers.at(-1);
-    if (prev) step += Math.ceil((prev.radius + radius + 8) * 1.1);
-    layers.push({ layer, length, radius, step });
+    layers.push({ layer: spreadRing(layer, length), length, radius, step });
   }
   return layers;
 }
@@ -152,8 +178,11 @@ function pack(items, baseX, baseY) {
 function assignLayers(layers, x, y, rx, ry, period, orbits) {
   layers.forEach(({ layer, length, step }, i) => {
     const track = orbitTrack(x, y, rx + step, ry + step, period);
-    for (const { item, middle } of layer) {
-      const phase = 0.067 + i * 0.382 + middle / length;
+    let used = 0;
+    for (const item of layer) {
+      const span = spanOf(item);
+      const phase = 0.067 + i * 0.382 + (used + span / 2) / length;
+      used += span;
       if (item.radius) anchor(item, track, phase, orbits);
       else orbits.set(item.ids[0], { track, phase });
     }

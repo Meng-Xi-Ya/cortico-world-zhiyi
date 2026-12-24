@@ -105,7 +105,24 @@ if(process.argv.includes('--browser')){
     const transform=locator=>locator.getAttribute('transform');
     await mount('graph');assert.equal(await p.locator('.sl-core').count(),2);
     await node(3).hover();assert(await node(1).evaluate(n=>n.classList.contains('sl-lit')));assert(await node(5).evaluate(n=>n.classList.contains('sl-wash')));
-    const range=p.getByRole('slider',{name:'按发生时间回看'});await range.focus();await p.keyboard.press('Home');
+    const range = p.getByRole('slider', { name: '按发生时间回看' });
+    const panel = p.locator('main');
+    await panel.evaluate(el => {
+      el.style.cssText = 'height:610px;overflow:auto';
+      el.scrollTop = el.scrollHeight;
+    });
+    const top = () => panel.evaluate(el => el.scrollTop);
+    const before = await top();
+    assert(before > 0);
+    const track = await range.boundingBox();
+    await p.mouse.click(track.x + track.width * 0.5, track.y + track.height / 2);
+    assert.equal(await top(), before, 'timeline keeps panel scroll');
+    assert.equal((await range.boundingBox()).width, track.width);
+    await panel.evaluate(el => { el.scrollTop = 50; });
+    await button('重置').click();
+    assert.equal(await top(), 50, 'reset keeps panel scroll');
+    await panel.evaluate(el => el.removeAttribute('style'));
+    await range.focus();await p.keyboard.press('Home');
     await node(2).waitFor({state:'detached'});assert.equal(await node(1).count(),1);
     await button('回到全部时间').click();await node(2).waitFor();
     const initial=await transform(node(1));
@@ -116,7 +133,16 @@ if(process.argv.includes('--browser')){
     const originalScope=scope;scope='be4d634c-482a-47f4-a04b-d633213fffe3';await mount('graph');assert.equal(await transform(node(1)),initial);
     scope=originalScope;await mount('graph');assert.equal(await transform(node(1)),saved);
     p.once('dialog',dialog=>dialog.accept());await button('重置').click();assert.equal(await transform(node(1)),initial);
-    await mount('owner');await p.getByText('最近经历',{exact:true}).waitFor();
+    const recent = p.locator('.sl-library > section:last-child');
+    await recent.getByText('最近经历', { exact: true }).waitFor();
+    assert.equal(await recent.locator('.sl-owner-numbers').count(), 0);
+    assert.equal(await recent.locator('.sl-owner-recent button').count(), 0);
+    assert.equal(await recent.locator('button.sl-owner-recent > strong').count(), 2);
+    await mount('owner');
+    await p.getByText('从记忆补充档案', { exact: true }).waitFor();
+    assert.deepEqual(await p.locator('.sl-owner > .sl-owner-card').evaluateAll(cards =>
+      cards.map(card => card.querySelector('h3')?.textContent)), ['档案内容', '待审核建议', '从记忆补充档案']);
+    assert.equal(await p.getByText('最近经历', { exact: true }).count(), 0);
     const png=await p.evaluate(()=>{const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;return canvas.toDataURL().split(',')[1]});
     const upload=p.getByLabel('选择本地头像');
     await upload.setInputFiles({name:'bad.svg',mimeType:'image/svg+xml',buffer:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" />')});

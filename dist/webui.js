@@ -1,3 +1,8 @@
+// src/time.js
+var MINUTE = 6e4;
+var DAY = 1440 * MINUTE;
+var BEIJING_OFFSET = 480 * MINUTE;
+
 // ui/dom.js
 function el(tag, cls = "", text) {
   const node = document.createElement(tag);
@@ -18,19 +23,43 @@ function button(label2, onClick, primary = false) {
   if (onClick) node.addEventListener("click", onClick);
   return node;
 }
-function formatBeijingTime(ts, missing = "—") {
+var minuteFormat = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "UTC",
+  hourCycle: "h23",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit"
+});
+var secondFormat = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "UTC",
+  hourCycle: "h23",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit"
+});
+function formatBeijingTime(ts, missing = "—", precision = "seconds") {
   if (!Number.isFinite(ts) || ts <= 0) return missing;
-  return new Date(ts).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
+  const local = new Date(ts + BEIJING_OFFSET);
+  if (!Number.isFinite(+local)) return missing;
+  return (precision === "minutes" ? minuteFormat : secondFormat).format(local);
 }
-var beijingOffset = 8 * 60 * 60 * 1e3;
-var latestFieldTime = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - beijingOffset;
-function beijingFieldValue(ts) {
+var latestFieldTime = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - BEIJING_OFFSET;
+function beijingFieldValue(ts, withSeconds = false) {
   if (!Number.isFinite(ts) || ts <= 0 || ts > latestFieldTime) return "";
-  return new Date(ts + beijingOffset).toISOString().slice(0, 16);
+  return new Date(ts + BEIJING_OFFSET).toISOString().slice(0, withSeconds ? 19 : 16);
 }
-function parseBeijingField(value) {
-  const ts = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? Date.parse(`${value}:00+08:00`) : NaN;
-  if (!Number.isFinite(ts) || beijingFieldValue(ts) !== value) throw Error("请填写有效的北京时间。");
+function parseBeijingField(value, withSeconds = false) {
+  const matches = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!matches || matches[0] !== value || !withSeconds && matches[2]) throw Error("请填写有效的北京时间。");
+  const [, minute, second = "00"] = matches;
+  const canonical = `${minute}:${second}`;
+  const ts = Date.parse(`${canonical}+08:00`);
+  if (beijingFieldValue(ts, true) !== canonical) throw Error("请填写有效的北京时间。");
   return ts;
 }
 var reminderStates = {
@@ -227,14 +256,10 @@ function trustLabel(m) {
 
 // ui/memory-detail.js
 var pct = (n) => `${Math.round((n ?? 0) * 100)}%`;
-var fmt = (ms) => ms ? new Date(ms).toLocaleString("zh-CN", {
-  hour12: false,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit"
-}) : "—";
+function fmt(ms) {
+  const time2 = formatBeijingTime(ms, "", "minutes");
+  return time2 ? `${time2}（北京时间）` : "—";
+}
 var cut = (s, n) => {
   const a = Array.from(s || "");
   return a.length > n ? a.slice(0, n).join("") + "…" : a.join("");
@@ -563,7 +588,12 @@ function createLibraryDetail(ctx, {
             target,
             btn(
               "添加关联",
-              () => mutate("link", { from: id, to: target.value, type: type.value }, () => memoryDetail(id))
+              () => mutate(
+                "link",
+                { from: id, to: target.value, type: type.value, requireNewEdge: true },
+                () => memoryDetail(id),
+                "已添加关联。"
+              )
             )
           )
         );
@@ -660,8 +690,12 @@ function createLibraryDetail(ctx, {
   }
   function reminderForm(m, report, snooze = false) {
     const future = Math.max(Date.now(), report.remindAt ?? 0) + 36e5;
-    const remindAt = input("datetime-local", beijingFieldValue(snooze ? future : report.remindAt || future));
-    const dueAt = input("datetime-local", beijingFieldValue(report.dueAt));
+    const initial = !snooze && report.remindAt;
+    const remindAt = input("datetime-local", beijingFieldValue(initial || future, true));
+    const dueAt = input("datetime-local", beijingFieldValue(report.dueAt, true));
+    remindAt.step = dueAt.step = "1";
+    const originalReminder = remindAt.value;
+    const originalDeadline = dueAt.value;
     remindAt.required = true;
     const fields = [
       el("p", "sl-sub sl-wide", "使用北京时间。会话提醒只安排一次，不是系统闹钟。"),
@@ -669,12 +703,12 @@ function createLibraryDetail(ctx, {
       label("截止时间（北京时间，可留空）", dueAt)
     ];
     editForm(snooze ? "稍后提醒" : "设置会话提醒", fields, () => {
-      const time2 = parseBeijingField(remindAt.value);
+      const time2 = initial && remindAt.value === originalReminder ? initial : parseBeijingField(remindAt.value, true);
       if (time2 <= Date.now()) throw Error("提醒时间应晚于现在。");
       if (snooze && time2 <= report.remindAt) throw Error("延期后的提醒时间应晚于原提醒。");
       const args = { id: m.id, remindAt: time2, version: report.version };
-      if (dueAt.value !== beijingFieldValue(report.dueAt)) {
-        args.dueAt = dueAt.value ? parseBeijingField(dueAt.value) : null;
+      if (dueAt.value !== originalDeadline) {
+        args.dueAt = dueAt.value ? parseBeijingField(dueAt.value, true) : null;
       }
       const deadline = Object.hasOwn(args, "dueAt") ? args.dueAt : report.dueAt;
       if (deadline !== null && deadline !== void 0 && time2 > deadline)
@@ -697,7 +731,10 @@ var groups = [
   ["attribution", "主体归属", "可能有说话人或归属混淆，请结合证据核对。不会自动更改归属。"],
   ["sources", "来源与证据", "缺少标注或证据摘录不等于信息失实；可在记忆库补充。"]
 ];
-var time = (ts) => formatBeijingTime(ts, "未标注");
+var time = (ts) => {
+  const value = formatBeijingTime(ts, "");
+  return value ? `${value}（北京时间）` : "未标注";
+};
 var anchors = (m) => [m.id, subjects[m.subject], kinds[m.kind], tiers[m.tier], states[m.status]].filter(Boolean).join(" · ");
 var name = (m) => m.title || m.id;
 var candidateLabel = { same: "疑似同一事件", related: "建议关联", next: "建议后续（从早到晚）" };
@@ -1909,32 +1946,58 @@ function anchor(group, track, phase, orbits) {
     });
   });
 }
+var spanOf = (item) => 2 * item.radius + 54;
+function spreadRing(items, length) {
+  const groups2 = items.filter((item) => item.radius);
+  if (groups2.length < 2 || groups2.length === items.length) return items;
+  const singles = items.filter((item) => !item.radius);
+  const ordered = [];
+  const stride = length / groups2.length;
+  let used = 0, cursor = 0;
+  for (const [i, group] of groups2.entries()) {
+    ordered.push(group);
+    used += spanOf(group);
+    const next = groups2[(i + 1) % groups2.length];
+    const target = (i + 1) * stride + groups2[0].radius - next.radius;
+    while (cursor < singles.length && used + spanOf(singles[cursor]) / 2 <= target) {
+      used += spanOf(singles[cursor]);
+      ordered.push(singles[cursor++]);
+    }
+  }
+  return ordered.concat(singles.slice(cursor));
+}
 function pack(items, baseX, baseY) {
   const layers = [];
-  let cursor = 0, step = 0;
+  let cursor = 0;
   while (cursor < items.length) {
-    const layer = [], capacity = Math.PI * (baseX + baseY + 2 * step);
-    let length = 0, radius = 0;
+    const layer = [];
+    const prev = layers.at(-1);
+    let length = 0, radius = 0, step = 0;
     while (cursor < items.length) {
       const item = items[cursor];
-      const span = 2 * item.radius + 54;
+      const span = spanOf(item);
+      const rim = Math.max(radius, item.radius + 17);
+      const offset = prev ? prev.step + Math.ceil((prev.radius + rim + 8) * 1.1) : 0;
+      const capacity = Math.PI * (baseX + baseY + 2 * offset);
       if (length + span > capacity) break;
-      layer.push({ item, middle: length + span / 2 });
-      radius = Math.max(radius, item.radius + 17);
+      layer.push(item);
+      radius = rim;
+      step = offset;
       length += span;
       cursor++;
     }
-    const prev = layers.at(-1);
-    if (prev) step += Math.ceil((prev.radius + radius + 8) * 1.1);
-    layers.push({ layer, length, radius, step });
+    layers.push({ layer: spreadRing(layer, length), length, radius, step });
   }
   return layers;
 }
 function assignLayers(layers, x, y, rx, ry, period, orbits) {
   layers.forEach(({ layer, length, step }, i) => {
     const track = orbitTrack(x, y, rx + step, ry + step, period);
-    for (const { item, middle } of layer) {
-      const phase = 0.067 + i * 0.382 + middle / length;
+    let used = 0;
+    for (const item of layer) {
+      const span = spanOf(item);
+      const phase = 0.067 + i * 0.382 + (used + span / 2) / length;
+      used += span;
       if (item.radius) anchor(item, track, phase, orbits);
       else orbits.set(item.ids[0], { track, phase });
     }
@@ -2091,11 +2154,6 @@ var arr = (s) => [
     s.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean)
   )
 ];
-function localTime(stamp) {
-  if (!stamp) return "";
-  const d = new Date(stamp);
-  return new Date(+d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 19);
-}
 var validScope = (value) => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 function presentation(scope) {
   const local = /* @__PURE__ */ new Map(), prefix = validScope(scope) ? `shiyi-public:${scope}:v1:` : "";
@@ -2224,6 +2282,8 @@ function mountLibrary(ctx) {
     views.append(button2);
   }
   base.append(top, stats, toolbar, notice, output, overlay, dialog, organize.dialog);
+  const recentCard = el("section", "sl-owner-card");
+  base.append(recentCard);
   const resetFilters = () => {
     filter.cancel();
     appliedQuery = "";
@@ -2349,6 +2409,7 @@ function mountLibrary(ctx) {
       Object.assign(graphView, parseGraphLayout(preferences.read("layout")), { cutoff: null });
     }
     data = view2;
+    recentCard.replaceChildren(recentExperiences(recentRows(data.rows), (m) => memoryDetail(m.id)));
     commitQuery();
     byId = new Map(data.rows.map((m) => [m.id, m]));
     eventChildren = /* @__PURE__ */ new Map();
@@ -2450,6 +2511,12 @@ function mountLibrary(ctx) {
     );
   }
   function draw(backTo) {
+    const offsets = [];
+    if (graphMount && tab === "graph" && ["timeline", "play", "reset"].includes(backTo)) {
+      for (let el2 = graphMount.graph.parentElement; el2; el2 = el2.parentElement) {
+        if (el2.scrollTop) offsets.push([el2, el2.scrollTop]);
+      }
+    }
     if (backTo !== "play") graphView.playing = false;
     const previous = removeGraph(backTo === "timeline" || backTo === "play");
     output.replaceChildren();
@@ -2524,6 +2591,7 @@ function mountLibrary(ctx) {
       if (overlay.open) expandMount();
       else output.append(graphMount.graph);
       graphMount.control(backTo)?.focus({ preventScroll: true });
+      for (const [el2, top2] of offsets) el2.scrollTop = top2;
       return;
     }
     const matching = new Set(list.map((m) => m.id));
@@ -2673,15 +2741,19 @@ function mountLibrary(ctx) {
     const confidence = input("number", Math.round((editing ? m.confidence : 0.6) * 100));
     confidence.min = 0;
     confidence.max = 100;
-    const when = input("datetime-local", localTime(editing ? m.occurredAt : Date.now())), until = input("datetime-local", localTime(editing ? m.expiresAt : 0));
+    const when = input("datetime-local", beijingFieldValue(editing ? m.occurredAt : Date.now(), true));
+    const until = input("datetime-local", beijingFieldValue(editing ? m.expiresAt : 0, true));
     when.step = until.step = "1";
+    const originalWhen = when.value;
+    const originalUntil = until.value;
     content.required = true;
     content.rows = 6;
     content.maxLength = 16e3;
     title2.maxLength = 256;
     summary.maxLength = 1200;
     evidence.maxLength = 2e3;
-    confidence.required = when.required = true;
+    confidence.required = true;
+    when.required = !editing || Boolean(originalWhen);
     const flags = wrap("sl-pills sl-checks"), guards = /* @__PURE__ */ new Map();
     for (const [k, v] of Object.entries(protections)) {
       const [l, x] = check(v, m?.[k]);
@@ -2706,8 +2778,8 @@ function mountLibrary(ctx) {
       label("标签", tags),
       label("情绪", mood),
       label("来源", source),
-      label("发生时间", when),
-      label("到期时间", until),
+      label("发生时间（北京时间）", when),
+      label("到期时间（北京时间）", until),
       label("可信度 (%)", confidence),
       body[4],
       body[3]
@@ -2732,14 +2804,10 @@ function mountLibrary(ctx) {
           source: source.value,
           evidence: evidence.value,
           confidence: confidence.valueAsNumber / 100,
-          occurredAt: +new Date(when.value),
-          expiresAt: until.value ? +new Date(until.value) : 0,
+          occurredAt: editing && when.value === originalWhen ? m.occurredAt : parseBeijingField(when.value, true),
+          expiresAt: editing && until.value === originalUntil ? m.expiresAt : until.value ? parseBeijingField(until.value, true) : 0,
           ...Object.fromEntries([...guards].map(([key, x]) => [key, x.checked]))
         };
-        if (editing) {
-          for (const k of ["occurredAt", "expiresAt"])
-            if (localTime(payload[k]) === localTime(m[k])) payload[k] = m[k];
-        }
         mutate(replace ? "supersede" : m ? "update" : "create", payload, (x) => memoryDetail(x.id));
       },
       m ? () => memoryDetail(m.id) : close
@@ -2953,13 +3021,16 @@ function ownerDetails(profile) {
 var ownerMemories = (rows) => rows.filter((m) => listed(m) && memorySubject(m) !== "self");
 var personalSource = (m) => !m.sensitive && !m.localOnly && !m.suppressed && !["candidate", "conflict", "expired", "faded"].includes(m.status);
 var recentFirst = (a, b) => b.occurredAt - a.occurredAt || b.updatedAt - a.updatedAt;
+function recentRows(rows) {
+  return ownerMemories(rows).filter((m) => m.kind === "experience" && personalSource(m)).sort(recentFirst).slice(0, 5);
+}
 function ownerOverview(rows) {
   const memories = ownerMemories(rows);
   return {
     owner: memories.filter((m) => m.subject === "owner").length,
     shared: memories.filter((m) => m.subject === "shared").length,
     precious: memories.filter((m) => m.tier === "precious").length,
-    recent: memories.filter((m) => m.kind === "experience" && personalSource(m)).sort(recentFirst).slice(0, 5)
+    recent: recentRows(rows)
   };
 }
 function ownerActivity(rows, open) {
@@ -2973,23 +3044,29 @@ function ownerActivity(rows, open) {
       ["珍贵记忆", precious]
     ].map(([name2, n]) => wrap("sl-owner-value", el("span", "sl-sub", name2), el("strong", "sl-name", n)))
   );
+  return wrap("sl-stack", box("记忆统计 · 不含已归档或替代", numbers), recentExperiences(recent, open));
+}
+function recentExperiences(recent, open) {
   const experiences = wrap("sl-stack");
   for (const m of recent) {
-    const name2 = memoTitle(m), item = open ? btn(name2, () => open(m), "sl-activity-link") : el("strong", "sl-h", name2);
-    experiences.append(
-      wrap("sl-owner-recent", item, el("span", "sl-sub", `${subjects[m.subject]} · ${fmt(m.occurredAt)}`))
-    );
+    const name2 = memoTitle(m);
+    const row = el("button", "sl-owner-recent");
+    row.type = "button";
+    row.setAttribute("aria-label", `查看最近经历：${name2}`);
+    row.onclick = () => open(m);
+    row.append(el("strong", "sl-h", name2), el("span", "sl-sub", `${subjects[m.subject]} · ${fmt(m.occurredAt)}`));
+    experiences.append(row);
   }
   if (!recent.length)
     experiences.append(
-      el("p", "sl-sub", "还没有可在档案中展示的最近经历。可在记忆库建立一条主人记忆或共同经历。")
+      el("p", "sl-sub", "暂无可展示的主人或共同经历。")
     );
-  return wrap("sl-stack", box("记忆统计 · 不含已归档或替代", numbers), box("最近经历", experiences));
+  return box("最近经历", experiences);
 }
 function mountOwner(ctx) {
   const base = el("section", "sl-library sl-owner"), notice = el("div", "sl-notice");
   notice.setAttribute("role", "status");
-  const profileCard = el("section", "sl-owner-card"), activityCard = el("section", "sl-owner-card"), sourceCard = el("section", "sl-owner-card"), suggestionCard = el("section", "sl-owner-card");
+  const profileCard = el("section", "sl-owner-card"), sourceCard = el("section", "sl-owner-card"), suggestionCard = el("section", "sl-owner-card");
   const suggestionHeading = el("h3", "sl-h", "待审核建议");
   suggestionHeading.tabIndex = -1;
   const refresh = btn("刷新", () => run());
@@ -2997,9 +3074,8 @@ function mountOwner(ctx) {
     wrap("sl-row sl-top", el("h2", "sl-title", "主人档案"), refresh),
     notice,
     profileCard,
-    activityCard,
-    sourceCard,
-    suggestionCard
+    suggestionCard,
+    sourceCard
   );
   ctx.root.append(base);
   let profile = null, suggestions = null, rows = null, editing = false, busy = false, stopped = false, scope, preferences = presentation(), sourceDraft = null;
@@ -3092,9 +3168,6 @@ function mountOwner(ctx) {
       ],
       ownerDetails(profile)
     );
-  }
-  function activityView() {
-    activityCard.replaceChildren(ownerActivity(rows));
   }
   let choiceFilter;
   function sourceView() {
@@ -3328,7 +3401,6 @@ function mountOwner(ctx) {
           profile = current;
           sourceDraft = null;
           profileView();
-          activityView();
           sourceView();
           return tell("当前档案已切换，请重新选择记忆。", true);
         }
@@ -3338,7 +3410,6 @@ function mountOwner(ctx) {
           profile = current;
           sourceDraft = null;
           profileView();
-          activityView();
           sourceView();
           return tell("来源记忆已更新或不可用，请重新选择。", true);
         }
@@ -3376,7 +3447,6 @@ function mountOwner(ctx) {
         library.status === "rejected" && `记忆读取失败：${errorText(library.reason)}`
       ].filter(Boolean);
       profileView();
-      activityView();
       sourceView();
       suggestionView();
       tell([success, ...failures].filter(Boolean).join("。"), !!failures.length);
@@ -3859,7 +3929,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     reset();
     Object.assign(view2, camera);
     saveLayout(true);
-    refocus("");
+    refocus("", "reset");
   });
   clear.title = "清除已保存的节点位置和视角";
   bar2.append(
@@ -3882,7 +3952,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   timeline.disabled = !marks.length;
   const markIndex = marks.findIndex((n) => n >= view2.cutoff);
   timeline.value = view2.cutoff === null ? marks.length : markIndex < 0 ? Math.max(0, marks.length - 1) : markIndex;
-  const value = el("span", "sl-sub", view2.cutoff === null ? "全部时间" : `截至 ${fmt(view2.cutoff)}`);
+  const value = el("p", "sl-sub", view2.cutoff === null ? "全部时间" : `截至 ${fmt(view2.cutoff)}`);
   timeline.setAttribute("aria-valuetext", value.textContent);
   timeline.oninput = () => {
     const next = marks[Number(timeline.value)];
@@ -3894,7 +3964,6 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     "sl-row sl-timeline",
     el("span", "sl-h", "时间回看"),
     timeline,
-    value,
     btn("回到全部时间", () => time2.update(null))
   );
   timelineBar.lastElementChild.disabled = view2.cutoff === null;
@@ -3916,7 +3985,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     advance();
   });
   play.disabled = !marks.length;
-  timelineBar.append(play);
+  timelineBar.append(play, value);
   if (view2.playing) playback = setTimeout(advance, 1600);
   const stopOnInput = (e) => {
     if (view2.playing && !play.contains(e.target)) pause();
@@ -3989,7 +4058,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   };
   queueMicrotask(measureCaptions);
   document.fonts?.ready.then(measureCaptions);
-  const control = (key) => key === "play" ? play : key === "timeline" ? timeline : key === "linked" ? checkLinked : key === "node" ? focal?.el : void 0;
+  const control = (key) => key === "reset" ? clear : key === "play" ? play : key === "timeline" ? timeline : key === "linked" ? checkLinked : key === "node" ? focal?.el : void 0;
   return {
     graph,
     bar: bar2,
@@ -5288,9 +5357,10 @@ function dataManagement(ctx, page, editor) {
     selector.replaceChildren(new Option(rows.length ? "请选择备份" : "暂无备份", ""));
     for (const name2 of rows) {
       const [kind, ts] = name2.split("-");
+      const label2 = { legacy: "旧版记忆", manual: "手动", before: "操作前", auto: "自动" }[kind] ?? kind;
       selector.add(
         new Option(
-          `${formatBeijingTime(Number(ts))} · ${{ legacy: "旧版记忆", manual: "手动", before: "操作前", auto: "自动" }[kind] ?? kind} · ${name2.slice(-13, -5)}`,
+          `${formatBeijingTime(Number(ts))}（北京时间） · ${label2} · ${name2.slice(-13, -5)}`,
           name2
         )
       );
@@ -5330,7 +5400,9 @@ function dataManagement(ctx, page, editor) {
       };
     }
   );
-  backups.append(bar(backup, selector, restore));
+  const reminderNotice = hint();
+  reminderNotice.append(el("strong", "", "备份不含提醒计划和提醒日志，恢复备份或清空数据后，两者都会被删除，无法从备份找回。"));
+  backups.append(bar(backup, selector, restore), reminderNotice);
   const backupFields = grid(advanced(backups, "高级设置 · 自动备份"));
   editor.add(backupFields, "backupEnabled", "每天自动备份");
   number(editor.add, backupFields, "backupKeep", "自动备份保留份数", 1, 100);

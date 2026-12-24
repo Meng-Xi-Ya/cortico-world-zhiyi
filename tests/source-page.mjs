@@ -8,6 +8,7 @@ export async function loadSourcePage(page, names, html, unexpected) {
     resources.set('/' + name, await readFile(new URL('../ui/' + name, import.meta.url)));
   }
   resources.set('/src/trust.js', await readFile(new URL('../src/trust.js', import.meta.url)));
+  resources.set('/src/time.js', await readFile(new URL('../src/time.js', import.meta.url)));
   const origin = 'http://shiyi.test';
   await page.route('**/*', (route) => {
     const url = new URL(route.request().url());

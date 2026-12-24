@@ -294,7 +294,77 @@ test('finds prior entries without merging cross-subject copies or exposing restr
   const sameText = anotherDay.items.find((x) => x.id === first.id);
   assert.equal(sameText.exact, false);
   assert(sameText.reasons.includes('正文一致，但已知事件日期不同'));
-  assert.deepEqual(await findExisting(w, { title: '不存在的齐奥尔科夫斯基公式' }), { items: [], semanticCount: 0 });
+  const { snapshot, ...empty } = await findExisting(w, { title: '不存在的齐奥尔科夫斯基公式' });
+  assert.match(snapshot, /^[0-9a-f]{64}$/u);
+  assert.deepEqual(empty, { items: [], total: 0, next: null, truncated: false, semanticCount: 0 });
   await assert.rejects(findExisting(w, { tags: [1] }), /无效/);
   await assert.rejects(findExisting(w, {}), /填写/);
+});
+
+test('find_existing ranks the full result set and pages it under one query snapshot', async (t) => {
+  const { w, make, db } = fixture(t);
+  const content = '铜叶秋海棠在玻璃温室长出许多鲜红嫩叶。';
+  const root = make({ title: '窗台植物观察', content });
+  const known = [root.id];
+  const insert = db.prepare('INSERT INTO memories VALUES (?,?,?)');
+  for (let i = 1; i < 57; i++) {
+    const id = `M${i.toString(16).padStart(16, '0')}`;
+    insert.run(id, JSON.stringify({ ...root, id }), content);
+    known.push(id);
+  }
+  const external = t.mock.method(globalThis, 'fetch', () => { throw Error('查找已有记忆不可请求网络'); });
+  const before = db.prepare('SELECT total_changes() AS count').get().count;
+  const first = await findExisting(w, { content, limit: 50 });
+  assert.equal(first.total, 57);
+  assert.equal(first.items.length, 50);
+  assert.equal(first.next, 50);
+  assert.equal(first.truncated, true);
+  // Other first-page queries, including the internal backfill shape, must not invalidate this continuation.
+  await findExisting(w, { content: '无关查询', backfill: true });
+  const rest = await findExisting(w, {
+    act: 'find_existing', content: ` ${content} `, tags: [], kind: 'experience', subject: 'self', occurredAt: 0,
+    offset: first.next, limit: 8, snapshot: first.snapshot,
+  });
+  assert.equal(rest.snapshot, first.snapshot);
+  assert.equal(rest.total, first.total);
+  assert.equal(rest.next, null);
+  assert.equal(rest.truncated, false);
+  const all = [...first.items, ...rest.items];
+  assert.deepEqual(all.map(({ id }) => id), known.sort());
+  assert(all.every(({ exact }) => exact));
+  const pastEnd = await findExisting(w, { content, offset: Number.MAX_SAFE_INTEGER, snapshot: first.snapshot });
+  assert.deepEqual(pastEnd, { ...rest, items: [] });
+  assert.equal(external.mock.callCount(), 0);
+  assert.equal(db.prepare('SELECT total_changes() AS count').get().count, before);
+});
+
+test('find_existing rejects changed query, changed data and revoked asynchronous scans', async (t) => {
+  const { w, make, db } = fixture(t);
+  const { first, same } = events(make);
+  const query = { content: first.content, title: first.title, tags: first.tags, limit: 1 };
+  const page = await findExisting(w, query);
+  assert.equal(page.next, 1);
+  const next = { ...query, offset: page.next, snapshot: page.snapshot };
+  await assert.rejects(findExisting(w, { ...next, snapshot: undefined }), /重新扫描/);
+  await assert.rejects(findExisting(w, { ...next, snapshot: '0'.repeat(64) }), /重新扫描/);
+  for (const changed of [
+    { title: same.title }, { content: same.content }, { summary: '补述' }, { tags: [] },
+    { kind: 'profile' }, { subject: 'shared' }, { occurredAt: occurredAt + DAY },
+  ]) await assert.rejects(findExisting(w, { ...next, ...changed }), /重新扫描/);
+
+  const newlyAdded = make({ title: '新增观测', content: first.content });
+  await assert.rejects(findExisting(w, next), /重新扫描/);
+  const afterInsert = await findExisting(w, query);
+  assert.equal(afterInsert.total, page.total + 1);
+  const pending = findExisting(w, { ...next, snapshot: afterInsert.snapshot });
+  db.prepare('DELETE FROM memories WHERE id=?').run(newlyAdded.id);
+  await assert.rejects(pending, /检查期间数据已变更/);
+  await assert.rejects(findExisting(w, { ...next, snapshot: afterInsert.snapshot }), /重新扫描/);
+
+  const beforeUpdate = await findExisting(w, query);
+  w.store.run('update', { id: first.id, title: '观测报告已改题' }, true);
+  await assert.rejects(findExisting(w, { ...next, snapshot: beforeUpdate.snapshot }), /重新扫描/);
+  const revoked = findExisting(w, query, () => { if (!w.cfg.memoryRead) throw Error('用例撤销读取权限'); });
+  w.cfg.memoryRead = false;
+  await assert.rejects(revoked, /撤销读取权限/);
 });

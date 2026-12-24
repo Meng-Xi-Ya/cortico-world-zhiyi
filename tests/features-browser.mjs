@@ -6,6 +6,8 @@ import { loadSourcePage } from './source-page.mjs';
 const id = (n) => `M${String(n).padStart(16, '0')}`;
 const [main, child, backfill, commitment, reviewBackfill, hypothesis, disputed] = [1, 2, 3, 4, 5, 6, 7].map(id);
 const time = new Date().setMilliseconds(0);
+const detailTime = Date.parse('2026-12-24T22:15:37.246Z');
+const minute = 60_000;
 const fixture = (id, title, patch = {}) => ({
   id, title, content: title, kind: 'experience', subject: 'self', tier: 'normal', status: 'active',
   confidence: 0.6, tags: [], strength: 0.7, source: '手动录入',
@@ -19,7 +21,9 @@ const memories = new Map([
     historicalEntry: true, occurredAt: 0 })],
   [commitment, fixture(commitment, '合成待办', { kind: 'commitment' })],
   [reviewBackfill, fixture(reviewBackfill, '清单中的最新补记', { content: '这是还没查过的原文。',
-    status: 'candidate', backfill: true, historicalEntry: true, occurredAt: 0, source: '未核实旧事补记' })],
+    status: 'candidate', backfill: true, historicalEntry: true, source: '未核实旧事补记',
+    occurredAt: detailTime, createdAt: detailTime + minute, updatedAt: detailTime + 2 * minute,
+    expiresAt: detailTime + 3 * minute, confirmedAt: detailTime + 4 * minute })],
   [hypothesis, fixture(hypothesis, '合成推测', { status: 'candidate', confidence: 0.97 })],
   [disputed, fixture(disputed, '合成争议', { status: 'conflict', confirmedAt: time, confirmCount: 2 })],
 ]);
@@ -64,8 +68,15 @@ function rpc(action, a) {
       scanRev++;
       return { ...a, ignored };
     case 'link': {
-      assert.deepEqual(a, { from: main, to: commitment, type: 'next', requireNew: true });
       const { from, to, type } = a;
+      if (to === commitment) {
+        assert.deepEqual(a, { from: main, to: commitment, type: 'next', requireNew: true });
+      } else {
+        assert.deepEqual(a, { from: main, to: child, type, requireNewEdge: true });
+        if (edges.some((edge) => edge.from === from && edge.to === to && edge.type === type)) {
+          throw Error('这条关联已存在。');
+        }
+      }
       const edge = { from, to, type, version: edgeVersion };
       edges.push(edge);
       return edge;
@@ -90,7 +101,7 @@ function rpc(action, a) {
     case 'update': {
       if (a.id === reviewBackfill) {
         assert.deepEqual(a, { id: reviewBackfill, title: memories.get(reviewBackfill).title,
-          content: '从清单纠正的印象', occurredAt: 0, expectedUpdatedAt: time });
+          content: '从清单纠正的印象', occurredAt: detailTime, expectedUpdatedAt: detailTime + 2 * minute });
         if (rejectCorrection) {
           rejectCorrection = false;
           throw Error('补记已变更，请重新查看。');
@@ -175,6 +186,11 @@ try {
   await text('这是还没查过的原文。', dialog).waitFor();
   await text('未核实补记', dialog).waitFor();
   await text('未核实旧事补记', dialog).waitFor();
+  for (const [label, minutes] of [['发生', 15], ['录入', 16], ['更新', 17], ['到期', 18], ['最近确认', 19]]) {
+    const field = dialog.locator('dt').filter({ hasText: new RegExp(`^${label}$`) })
+      .locator('xpath=following-sibling::dd[1]');
+    assert.equal(await field.textContent(), `2026/12/25 06:${minutes}（北京时间）`);
+  }
   await button('纠正补记', dialog).click();
   await dialog.getByLabel('正文 · 必填').fill('这段放弃的改动不能保存');
   await button('取消', dialog).click();
@@ -189,6 +205,7 @@ try {
   await text('补记已纠正，仍待确认。', dialog).waitFor();
   await text('修订历史', dialog).click();
   await text('这是还没查过的原文。', dialog).waitFor();
+  await text('2026/12/25 06:17（北京时间）', dialog.locator('.sl-version')).waitFor();
   await button('确认补记', dialog).click();
   assert.equal(count('confirmBackfill'), 0);
   await button('确认补记为正式记忆', dialog).click();
@@ -285,6 +302,18 @@ try {
   await text('已撤销同事件聚合。').waitFor();
   assert.deepEqual(edges, [existingEdge], 'aggregation and undo preserve the ordinary relation');
   await button('关闭', dialog).click();
+  await row('合成活动经历').click();
+  await dialog.getByLabel('目标记忆').selectOption(child);
+  await dialog.getByLabel('关系类型').selectOption('related');
+  await button('添加关联', dialog).click();
+  await text('未保存：这条关联已存在。').waitFor();
+  assert.equal(await text('已添加关联。').count(), 0);
+  assert.deepEqual(edges, [existingEdge]);
+  await dialog.getByLabel('关系类型').selectOption('supports');
+  await button('添加关联', dialog).click();
+  await text('已添加关联。').waitFor();
+  assert.deepEqual(edges, [existingEdge, { ...existingEdge, type: 'supports' }]);
+  await button('关闭', dialog).click();
   memories.get(child).locked = true;
   await button('刷新').click();
   await text('锁定', row('合成活动资料')).waitFor();
@@ -339,6 +368,18 @@ try {
   await text('提醒状态：已排程', dialog).waitFor();
   assert.equal(reminder.remindAt, Math.floor((time + 24 * 3600000) / 60000) * 60000);
   assert.equal(reminder.dueAt, Math.floor((time + 30 * 3600000) / 60000) * 60000);
+  const precise = reminder.remindAt + 59825;
+  reminder.remindAt = precise;
+  await mount('library.js', 'mountLibrary');
+  await button('列表').click();
+  await row('合成待办').click();
+  await text('会话提醒与截止时间', dialog).click();
+  await button('修改提醒与截止时间', dialog).click();
+  await field('截止时间（北京时间，可留空）').fill(beijingText(54));
+  await button('保存', dialog).click();
+  await text('提醒状态：已排程', dialog).waitFor();
+  assert.equal(reminder.remindAt, precise, 'deadline-only edit preserves reminder milliseconds');
+  assert.equal(reminder.dueAt, Date.parse(beijingText(54) + '+08:00'));
   await button('稍后提醒', dialog).click();
   await field('提醒时间（北京时间）').fill(beijingText(25));
   await button('保存', dialog).click();

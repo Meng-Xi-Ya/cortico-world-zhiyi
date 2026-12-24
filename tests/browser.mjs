@@ -9,7 +9,12 @@ let b;const errors=[];
 try{
   b=await chromium.launch({channel:'msedge',headless:true});
   await w.start({store:{latestCursor:()=>0,range:()=>[]},log:console});
-  const ui=w.webUi('zh'),p=await b.newPage({offline:true,viewport:{width:1180,height:850}});p.setDefaultTimeout(4500);p.on('pageerror',e=>errors.push(e.message));
+  const ui = w.webUi('zh');
+  const timezoneId = 'America/Los_Angeles';
+  const p = await b.newPage({ offline: true, timezoneId, viewport: { width: 1180, height: 850 } });
+  p.setDefaultTimeout(4500);
+  p.on('pageerror', e => errors.push(e.message));
+  assert.equal(await p.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone), timezoneId);
   const panelIds=['library','owner','quality','settings','model','logs'];
   assert.deepEqual(ui.panels.map(({id})=>id).sort(),[...panelIds].sort());
   const newDefaults = ['memoryRead','memoryWrite','memoryManage','reminderEnabled'];
@@ -22,7 +27,14 @@ try{
   ['self','normal','第一次整理记忆','把近期经历和待办分开，回顾时不再重复记录。'],
   ['emotion','normal','傍晚的雨声','窗外细雨落在树叶上，心情渐渐安定下来。'],
   ['profile','important','开始练习摄影','最近开始学习构图，经常在傍晚带相机出门。']
-  ])ids.push((await w.invoke('create',{kind,tier,title,content,...(subject&&{subject}),tags:['示例']})).id);
+   ]) {
+     const times = subject === 'shared' ? {
+       occurredAt: Date.parse('2024-01-01T16:01:02.345Z'),
+       expiresAt: Date.parse('2099-01-01T16:03:00.678Z'),
+     } : {};
+     ids.push((await w.invoke('create', { kind, tier, title, content, ...(subject && { subject }),
+       ...times, tags: ['示例'] })).id);
+   }
  await w.invoke('link',{from:ids[1],to:ids[0],type:'related'});await w.invoke('search',{query:'枫叶'});
  await p.exposeFunction('rpc',(panel,method,args)=>ui.invoke(panel,method,args));
  const css=readFileSync(new URL('../dist/webui.css',import.meta.url),'utf8'),js=readFileSync(new URL('../dist/webui.js',import.meta.url),'utf8');
@@ -165,11 +177,35 @@ try{
     }
     await p.evaluate(()=>document.documentElement.style.removeProperty('--titlebar-height'));
   }
-  await button('＋ 新建记忆').click();assert.equal(await name('subject').inputValue(),'self');
-  const memory='模拟数据 <img src=x onerror=alert(1)>';
-  await p.getByPlaceholder('写下一件值得记住的事…').fill(memory);await button('保存').click();
-  await p.locator('dialog .sl-actions').waitFor();assert.equal(await p.locator('dialog img').count(),0);
-  assert.equal((await w.invoke('list',{})).rows.find(m=>m.content===memory)?.subject,'self');await p.keyboard.press('Escape');
+   await button('＋ 新建记忆').click();assert.equal(await name('subject').inputValue(),'self');
+   const memory='模拟数据 <img src=x onerror=alert(1)>';
+   const occurrence = p.getByLabel('发生时间（北京时间）', { exact: true });
+   const expiration = p.getByLabel('到期时间（北京时间）', { exact: true });
+   await occurrence.fill('2024-01-02T00:05:06');
+   await expiration.fill('2099-01-02T00:07');
+   await p.getByPlaceholder('写下一件值得记住的事…').fill(memory);await button('保存').click();
+   await p.locator('dialog .sl-actions').waitFor();assert.equal(await p.locator('dialog img').count(),0);
+   const created = (await w.invoke('list', {})).rows.find(m => m.content === memory);
+   assert.equal(created?.subject, 'self');
+   assert.equal(created.occurredAt, Date.parse('2024-01-01T16:05:06Z'));
+   assert.equal(created.expiresAt, Date.parse('2099-01-01T16:07:00Z'));
+   await p.keyboard.press('Escape');
+
+   await p.locator('.sl-name').and(plain('第一次共同设计记忆库')).click();
+   const detail = p.locator('dialog[open]');
+   await detail.getByText(/2024\/01\/02\s+00:01（北京时间）/).waitFor();
+   await detail.getByText(/2099\/01\/02\s+00:03（北京时间）/).waitFor();
+   await button('编辑').click();
+   assert.equal(await occurrence.inputValue(), '2024-01-02T00:01:02');
+   assert.match(await expiration.inputValue(), /^2099-01-02T00:03(?::00)?$/);
+   await p.getByLabel('摘要', { exact: true }).fill('透过编辑摘要验证时间精度');
+   await button('保存').click();
+   await detail.locator('.sl-actions').waitFor();
+   const edited = (await w.invoke('list', {})).rows.find(m => m.id === ids[0]);
+   assert.equal(edited.summary, '透过编辑摘要验证时间精度');
+   assert.equal(edited.occurredAt, Date.parse('2024-01-01T16:01:02.345Z'));
+   assert.equal(edited.expiresAt, Date.parse('2099-01-01T16:03:00.678Z'));
+   await p.keyboard.press('Escape');
 
   const approve='采纳后的名字 <img src=x onerror=alert(1)>';
   const reject='不采用的名字';
@@ -325,6 +361,14 @@ try{
     assert.equal(sent.length, 6);
     sent.length = 0;
     await tab('settings');
+    const reminderNotice = p.locator('.sa-data-group > .sa-bar + .sy-hint > strong').and(
+      plain('备份不含提醒计划和提醒日志，恢复备份或清空数据后，两者都会被删除，无法从备份找回。')
+    );
+    await reminderNotice.waitFor();
+    assert.deepEqual(await reminderNotice.evaluate(el =>
+      [...el.parentElement.previousElementSibling.querySelectorAll('button')].map(b => b.textContent)
+    ), ['立即备份', '恢复备份']);
+    assert(await reminderNotice.evaluate(el => Number(getComputedStyle(el).fontWeight) >= 700));
     await p.getByLabel('选择织忆文件').setInputFiles({
       name: 'append.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data)),
     });
@@ -355,6 +399,7 @@ try{
     await p.getByText(/^备份已保存/).waitFor();
     const backupName = await backupSelect.inputValue();
     assert(backupName.startsWith('manual-'));
+    assert.match(await backupSelect.locator('option:checked').innerText(), /（北京时间） · 手动 · /);
     await restore(backupName);
     await p.getByText(/^全库还有 7 条记忆待索引/).waitFor();
     await rebuild.click();

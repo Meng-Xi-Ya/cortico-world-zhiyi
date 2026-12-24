@@ -1,3 +1,5 @@
+import { BEIJING_OFFSET } from '../src/time.js';
+
 // Keep user, model and provider text out of HTML parsing.
 export function el(tag, cls = '', text) {
   const node = document.createElement(tag);
@@ -22,22 +24,35 @@ export function button(label, onClick, primary = false) {
   return node;
 }
 
-export function formatBeijingTime(ts, missing = '—') {
+const minuteFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'UTC', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit',
+});
+const secondFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'UTC', hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+export function formatBeijingTime(ts, missing = '—', precision = 'seconds') {
   if (!Number.isFinite(ts) || ts <= 0) return missing;
-  return new Date(ts).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+  const local = new Date(ts + BEIJING_OFFSET);
+  if (!Number.isFinite(+local)) return missing;
+  return (precision === 'minutes' ? minuteFormat : secondFormat).format(local);
 }
 
-const beijingOffset = 8 * 60 * 60 * 1000;
-const latestFieldTime = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - beijingOffset;
+const latestFieldTime = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - BEIJING_OFFSET;
 
-export function beijingFieldValue(ts) {
+export function beijingFieldValue(ts, withSeconds = false) {
   if (!Number.isFinite(ts) || ts <= 0 || ts > latestFieldTime) return '';
-  return new Date(ts + beijingOffset).toISOString().slice(0, 16);
+  return new Date(ts + BEIJING_OFFSET).toISOString().slice(0, withSeconds ? 19 : 16);
 }
 
-export function parseBeijingField(value) {
-  const ts = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? Date.parse(`${value}:00+08:00`) : NaN;
-  if (!Number.isFinite(ts) || beijingFieldValue(ts) !== value) throw Error('请填写有效的北京时间。');
+export function parseBeijingField(value, withSeconds = false) {
+  const matches = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!matches || matches[0] !== value || (!withSeconds && matches[2])) throw Error('请填写有效的北京时间。');
+  const [, minute, second = '00'] = matches;
+  const canonical = `${minute}:${second}`;
+  const ts = Date.parse(`${canonical}+08:00`);
+  if (beijingFieldValue(ts, true) !== canonical) throw Error('请填写有效的北京时间。');
   return ts;
 }
 

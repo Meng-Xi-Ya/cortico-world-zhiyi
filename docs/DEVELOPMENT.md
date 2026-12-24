@@ -16,8 +16,13 @@ node tests/features-browser.mjs --browser
 node tests/graph.mjs --browser
 node tests/quality.mjs --browser
 node tests/orbit-browser.mjs
+node tests/tune.mjs --browser
 node tests/browser.mjs
 ```
+
+`npm test` 已包含星座分布、轨道容量和自转断言。另用 `70,120,200 | ForEach-Object { $env:STARS=$_; node tests/tune.mjs }` 分档复查，结束后清除 STARS 环境变量。跨时区测试须验证编辑前后原时间戳一致。
+
+补录查询 `find_existing` 续页须保持条件并传 snapshot 和 offset；撤销读写授权后旧请求不能因重新授权而复活。模型和候选确认按记忆对排重，人工详情按方向和类型排重。备份不含提醒计划和提醒日志，恢复或清空后均不可找回。
 
 基线记录包括版本、命令、失败用例名、跳过原因。通过数相同也要核对失败名单。CI 使用已提交的前端产物，修改 UI 后本地重建并复核生成差异。
 

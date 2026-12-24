@@ -1,5 +1,5 @@
 import { mountMotion, orbitPoint } from './motion.js';
-import { el, wrap as block } from './dom.js';
+import { beijingFieldValue, el, parseBeijingField, wrap as block } from './dom.js';
 import { kinds, subjects, tiers, states, relations, protections } from './labels.js';
 
 import { btn, box, check, input, label, memoryDrawer, option, pill } from './library-controls.js';
@@ -27,11 +27,6 @@ const arr = (s) => [
       .filter(Boolean)
   ),
 ];
-function localTime(stamp) {
-  if (!stamp) return '';
-  const d = new Date(stamp);
-  return new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
-}
 const validScope = (value) =>
   typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 function presentation(scope) {
@@ -186,6 +181,8 @@ export function mountLibrary(ctx) {
     views.append(button);
   }
   base.append(top, stats, toolbar, notice, output, overlay, dialog, organize.dialog);
+  const recentCard = el('section', 'sl-owner-card');
+  base.append(recentCard);
   const resetFilters = () => {
     filter.cancel();
     appliedQuery = '';
@@ -313,6 +310,7 @@ export function mountLibrary(ctx) {
       Object.assign(graphView, parseGraphLayout(preferences.read('layout')), { cutoff: null });
     }
     data = view;
+    recentCard.replaceChildren(recentExperiences(recentRows(data.rows), m => memoryDetail(m.id)));
     commitQuery();
     byId = new Map(data.rows.map((m) => [m.id, m]));
     eventChildren = new Map();
@@ -423,6 +421,13 @@ export function mountLibrary(ctx) {
     );
   }
   function draw(backTo) {
+    // Removing the old SVG can temporarily collapse the host's scroll range.
+    const offsets = [];
+    if (graphMount && tab === 'graph' && ['timeline', 'play', 'reset'].includes(backTo)) {
+      for (let el = graphMount.graph.parentElement; el; el = el.parentElement) {
+        if (el.scrollTop) offsets.push([el, el.scrollTop]);
+      }
+    }
     if (backTo !== 'play') graphView.playing = false;
     const previous = removeGraph(backTo === 'timeline' || backTo === 'play');
     output.replaceChildren();
@@ -494,6 +499,7 @@ export function mountLibrary(ctx) {
       if (overlay.open) expandMount();
       else output.append(graphMount.graph);
       graphMount.control(backTo)?.focus({ preventScroll: true });
+      for (const [el, top] of offsets) el.scrollTop = top;
       return;
     }
     const matching = new Set(list.map((m) => m.id));
@@ -655,16 +661,20 @@ export function mountLibrary(ctx) {
     const confidence = input('number', Math.round((editing ? m.confidence : 0.6) * 100));
     confidence.min = 0;
     confidence.max = 100;
-    const when = input('datetime-local', localTime(editing ? m.occurredAt : Date.now())),
-      until = input('datetime-local', localTime(editing ? m.expiresAt : 0));
+    const when = input('datetime-local', beijingFieldValue(editing ? m.occurredAt : Date.now(), true));
+    const until = input('datetime-local', beijingFieldValue(editing ? m.expiresAt : 0, true));
     when.step = until.step = '1';
+    // Capture the browser-normalized values (it may omit :00). A text-only edit keeps the full timestamps.
+    const originalWhen = when.value;
+    const originalUntil = until.value;
     content.required = true;
     content.rows = 6;
     content.maxLength = 16000;
     title.maxLength = 256;
     summary.maxLength = 1200;
     evidence.maxLength = 2000;
-    confidence.required = when.required = true;
+    confidence.required = true;
+    when.required = !editing || Boolean(originalWhen);
     const flags = block('sl-pills sl-checks'),
       guards = new Map();
     for (const [k, v] of Object.entries(protections)) {
@@ -690,8 +700,8 @@ export function mountLibrary(ctx) {
       label('标签', tags),
       label('情绪', mood),
       label('来源', source),
-      label('发生时间', when),
-      label('到期时间', until),
+      label('发生时间（北京时间）', when),
+      label('到期时间（北京时间）', until),
       label('可信度 (%)', confidence),
       body[4],
       body[3],
@@ -716,13 +726,11 @@ export function mountLibrary(ctx) {
           source: source.value,
           evidence: evidence.value,
           confidence: confidence.valueAsNumber / 100,
-          occurredAt: +new Date(when.value),
-          expiresAt: until.value ? +new Date(until.value) : 0,
+          occurredAt: editing && when.value === originalWhen ? m.occurredAt : parseBeijingField(when.value, true),
+          expiresAt: editing && until.value === originalUntil ? m.expiresAt
+            : until.value ? parseBeijingField(until.value, true) : 0,
           ...Object.fromEntries([...guards].map(([key, x]) => [key, x.checked])),
         };
-        if (editing)
-          for (const k of ['occurredAt', 'expiresAt'])
-            if (localTime(payload[k]) === localTime(m[k])) payload[k] = m[k];
         mutate(replace ? 'supersede' : m ? 'update' : 'create', payload, (x) => memoryDetail(x.id));
       },
       m ? () => memoryDetail(m.id) : close
@@ -959,16 +967,19 @@ const personalSource = (m) =>
   !m.suppressed &&
   !['candidate', 'conflict', 'expired', 'faded'].includes(m.status);
 const recentFirst = (a, b) => b.occurredAt - a.occurredAt || b.updatedAt - a.updatedAt;
+function recentRows(rows) {
+  return ownerMemories(rows)
+    .filter(m => m.kind === 'experience' && personalSource(m))
+    .sort(recentFirst)
+    .slice(0, 5);
+}
 export function ownerOverview(rows) {
   const memories = ownerMemories(rows);
   return {
     owner: memories.filter((m) => m.subject === 'owner').length,
     shared: memories.filter((m) => m.subject === 'shared').length,
     precious: memories.filter((m) => m.tier === 'precious').length,
-    recent: memories
-      .filter((m) => m.kind === 'experience' && personalSource(m))
-      .sort(recentFirst)
-      .slice(0, 5),
+    recent: recentRows(rows),
   };
 }
 function ownerActivity(rows, open) {
@@ -982,19 +993,24 @@ function ownerActivity(rows, open) {
       ['珍贵记忆', precious],
     ].map(([name, n]) => block('sl-owner-value', el('span', 'sl-sub', name), el('strong', 'sl-name', n)))
   );
+  return block('sl-stack', box('记忆统计 · 不含已归档或替代', numbers), recentExperiences(recent, open));
+}
+function recentExperiences(recent, open) {
   const experiences = block('sl-stack');
   for (const m of recent) {
-    const name = memoTitle(m),
-      item = open ? btn(name, () => open(m), 'sl-activity-link') : el('strong', 'sl-h', name);
-    experiences.append(
-      block('sl-owner-recent', item, el('span', 'sl-sub', `${subjects[m.subject]} · ${fmt(m.occurredAt)}`))
-    );
+    const name = memoTitle(m);
+    const row = el('button', 'sl-owner-recent');
+    row.type = 'button';
+    row.setAttribute('aria-label', `查看最近经历：${name}`);
+    row.onclick = () => open(m);
+    row.append(el('strong', 'sl-h', name), el('span', 'sl-sub', `${subjects[m.subject]} · ${fmt(m.occurredAt)}`));
+    experiences.append(row);
   }
   if (!recent.length)
     experiences.append(
-      el('p', 'sl-sub', '还没有可在档案中展示的最近经历。可在记忆库建立一条主人记忆或共同经历。')
+      el('p', 'sl-sub', '暂无可展示的主人或共同经历。')
     );
-  return block('sl-stack', box('记忆统计 · 不含已归档或替代', numbers), box('最近经历', experiences));
+  return box('最近经历', experiences);
 }
 
 export function mountOwner(ctx) {
@@ -1002,7 +1018,6 @@ export function mountOwner(ctx) {
     notice = el('div', 'sl-notice');
   notice.setAttribute('role', 'status');
   const profileCard = el('section', 'sl-owner-card'),
-    activityCard = el('section', 'sl-owner-card'),
     sourceCard = el('section', 'sl-owner-card'),
     suggestionCard = el('section', 'sl-owner-card');
   const suggestionHeading = el('h3', 'sl-h', '待审核建议');
@@ -1012,9 +1027,8 @@ export function mountOwner(ctx) {
     block('sl-row sl-top', el('h2', 'sl-title', '主人档案'), refresh),
     notice,
     profileCard,
-    activityCard,
-    sourceCard,
-    suggestionCard
+    suggestionCard,
+    sourceCard
   );
   ctx.root.append(base);
 
@@ -1120,9 +1134,6 @@ export function mountOwner(ctx) {
           ]),
       ownerDetails(profile)
     );
-  }
-  function activityView() {
-    activityCard.replaceChildren(ownerActivity(rows));
   }
   let choiceFilter;
   function sourceView() {
@@ -1367,7 +1378,6 @@ export function mountOwner(ctx) {
           profile = current;
           sourceDraft = null;
           profileView();
-          activityView();
           sourceView();
           return tell('当前档案已切换，请重新选择记忆。', true);
         }
@@ -1377,7 +1387,6 @@ export function mountOwner(ctx) {
           profile = current;
           sourceDraft = null;
           profileView();
-          activityView();
           sourceView();
           return tell('来源记忆已更新或不可用，请重新选择。', true);
         }
@@ -1418,7 +1427,6 @@ export function mountOwner(ctx) {
         library.status === 'rejected' && `记忆读取失败：${errorText(library.reason)}`,
       ].filter(Boolean);
       profileView();
-      activityView();
       sourceView();
       suggestionView();
       tell([success, ...failures].filter(Boolean).join('。'), !!failures.length);
@@ -1962,7 +1970,7 @@ function constellation(
     reset();
     Object.assign(view, camera);
     saveLayout(true);
-    refocus('');
+    refocus('', 'reset');
   });
   clear.title = '清除已保存的节点位置和视角';
   bar.append(
@@ -1990,7 +1998,7 @@ function constellation(
   const markIndex = marks.findIndex((n) => n >= view.cutoff);
   timeline.value =
     view.cutoff === null ? marks.length : markIndex < 0 ? Math.max(0, marks.length - 1) : markIndex;
-  const value = el('span', 'sl-sub', view.cutoff === null ? '全部时间' : `截至 ${fmt(view.cutoff)}`);
+  const value = el('p', 'sl-sub', view.cutoff === null ? '全部时间' : `截至 ${fmt(view.cutoff)}`);
   timeline.setAttribute('aria-valuetext', value.textContent);
   timeline.oninput = () => {
     const next = marks[Number(timeline.value)];
@@ -2002,7 +2010,6 @@ function constellation(
     'sl-row sl-timeline',
     el('span', 'sl-h', '时间回看'),
     timeline,
-    value,
     btn('回到全部时间', () => time.update(null))
   );
   timelineBar.lastElementChild.disabled = view.cutoff === null;
@@ -2024,7 +2031,7 @@ function constellation(
     advance();
   });
   play.disabled = !marks.length;
-  timelineBar.append(play);
+  timelineBar.append(play, value);
   if (view.playing) playback = setTimeout(advance, 1600);
   const stopOnInput = (e) => {
     if (view.playing && !play.contains(e.target)) pause();
@@ -2110,7 +2117,7 @@ function constellation(
   queueMicrotask(measureCaptions);
   document.fonts?.ready.then(measureCaptions);
   const control = (key) =>
-    key === 'play'
+    key === 'reset' ? clear : key === 'play'
       ? play
       : key === 'timeline'
         ? timeline

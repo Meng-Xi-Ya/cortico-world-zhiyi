@@ -425,20 +425,24 @@ function queryText(value = '', max) {
 }
 
 export async function findExisting(w, a = {}, check = () => {}) {
-  const { limit } = validateOptions(a);
+  const options = validateOptions(a);
   check();
+  if (options.offset && options.snapshot === undefined)
+    throw Error('补录查找续页需要快照，请从第一页重新扫描。');
   const { store } = w;
   const { tags = [], kind = 'experience', subject = 'self', occurredAt = 0 } = a;
   if (!Array.isArray(tags) || tags.length > 80 || !kinds.includes(kind) || !subjects.includes(subject) ||
       !Number.isSafeInteger(occurredAt) || occurredAt < 0 || occurredAt > 8640000000000000)
     throw Error('补录查找类型、主体、时间或标签无效');
-  const query = profile({
+  const input = {
     title: queryText(a.title, 256), summary: queryText(a.summary, 1200), content: queryText(a.content, 16000),
-    tags: tags.map((t) => queryText(t, 128)), occurredAt,
-  }, true);
+    tags: tags.map((t) => queryText(t, 128)), occurredAt, kind, subject,
+  };
+  const query = profile(input, true);
   if (!query.title && !query.body.text && !query.tags.size && !query.terms.size) throw Error('请填写补录标题或内容');
+  // Bind explicit continuation to both the query and current data, without keeping a query history.
   const rows = store.all();
-  const guard = scanGuard(store, rows, store.edges(), 'find-existing');
+  const guard = scanGuard(store, rows, store.edges(), 'find-existing', options, input);
   const matches = [];
   function* search() {
     for (const m of rows) {
@@ -471,5 +475,10 @@ export async function findExisting(w, a = {}, check = () => {}) {
   await runScan(search(), guard, check);
   check();
   matches.sort((a, b) => b.score - a.score || byText(a.item.id, b.item.id));
-  return { items: matches.slice(0, limit).map(({ item }) => item), semanticCount: 0 };
+  const total = matches.length;
+  const start = Math.min(options.offset, total);
+  const items = matches.slice(start, start + options.limit).map(({ item }) => item);
+  const end = start + items.length;
+  const truncated = end < total;
+  return guard.finish({ items, total, next: truncated ? end : null, truncated, semanticCount: 0 });
 }

@@ -1106,9 +1106,10 @@ function dataManagement(ctx, page, editor) {
     selector.replaceChildren(new Option(rows.length ? '请选择备份' : '暂无备份', ''));
     for (const name of rows) {
       const [kind, ts] = name.split('-');
+      const label = { legacy: '旧版记忆', manual: '手动', before: '操作前', auto: '自动' }[kind] ?? kind;
       selector.add(
         new Option(
-          `${time(Number(ts))} · ${{ legacy: '旧版记忆', manual: '手动', before: '操作前', auto: '自动' }[kind] ?? kind} · ${name.slice(-13, -5)}`,
+          `${time(Number(ts))}（北京时间） · ${label} · ${name.slice(-13, -5)}`,
           name
         )
       );
@@ -1148,7 +1149,9 @@ function dataManagement(ctx, page, editor) {
       };
     }
   );
-  backups.append(bar(backup, selector, restore));
+  const reminderNotice = hint();
+  reminderNotice.append(dom('strong', '', '备份不含提醒计划和提醒日志，恢复备份或清空数据后，两者都会被删除，无法从备份找回。'));
+  backups.append(bar(backup, selector, restore), reminderNotice);
   const backupFields = grid(advanced(backups, '高级设置 · 自动备份'));
   editor.add(backupFields, 'backupEnabled', '每天自动备份');
   number(editor.add, backupFields, 'backupKeep', '自动备份保留份数', 1, 100);

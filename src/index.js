@@ -60,6 +60,7 @@ const migrationRetry = '旧版权限和设置尚未继承，下次启动织忆�
 class Zhiyi {
   id = 'zhiyi';
   running = false;
+  revoked = {};
   constructor(ctx) {
     this.ctx = ctx;
     this.cfg = configOf(ctx.cfg);
@@ -558,6 +559,10 @@ class Zhiyi {
     await this.ctx.persist(patch);
     signal.throwIfAborted();
     this.cfg = next;
+    // Re-enabling a permission must not revive work started before its revocation.
+    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage']) {
+      if (patch[key] === false) this.revoked = { ...this.revoked, [key]: Symbol(key) };
+    }
     if (vectorEndpoint) this.db.prepare("DELETE FROM meta WHERE k='endpoint'").run();
     if (rankEndpoint) this.db.prepare("DELETE FROM meta WHERE k='rerankEndpoint'").run();
     this.recall.configChanged();

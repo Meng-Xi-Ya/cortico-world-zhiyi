@@ -10,7 +10,10 @@ const groups = [
   ['attribution', '主体归属', '可能有说话人或归属混淆，请结合证据核对。不会自动更改归属。'],
   ['sources', '来源与证据', '缺少标注或证据摘录不等于信息失实；可在记忆库补充。'],
 ];
-const time = (ts) => formatBeijingTime(ts, '未标注');
+const time = (ts) => {
+  const value = formatBeijingTime(ts, '');
+  return value ? `${value}（北京时间）` : '未标注';
+};
 const anchors = (m) =>
   [m.id, subject[m.subject], kinds[m.kind], tiers[m.tier], status[m.status]].filter(Boolean).join(' · ');
 const name = (m) => m.title || m.id;

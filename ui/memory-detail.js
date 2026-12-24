@@ -5,17 +5,10 @@ import { btn, box, input, label, option, pill } from './library-controls.js';
 import { isUnverifiedBackfill, trustLabel } from '../src/trust.js';
 
 export const pct = (n) => `${Math.round((n ?? 0) * 100)}%`;
-export const fmt = (ms) =>
-  ms
-    ? new Date(ms).toLocaleString('zh-CN', {
-        hour12: false,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    : '—';
+export function fmt(ms) {
+  const time = formatBeijingTime(ms, '', 'minutes');
+  return time ? `${time}（北京时间）` : '—';
+}
 export const cut = (s, n) => {
   const a = Array.from(s || '');
   return a.length > n ? a.slice(0, n).join('') + '…' : a.join('');
@@ -316,7 +309,8 @@ export function createLibraryDetail(ctx, {
             type,
             target,
             btn('添加关联', () =>
-              mutate('link', { from: id, to: target.value, type: type.value }, () => memoryDetail(id))
+              mutate('link', { from: id, to: target.value, type: type.value, requireNewEdge: true },
+                () => memoryDetail(id), '已添加关联。')
             )
           )
         );
@@ -402,8 +396,12 @@ export function createLibraryDetail(ctx, {
   }
   function reminderForm(m, report, snooze = false) {
     const future = Math.max(Date.now(), report.remindAt ?? 0) + 3600000;
-    const remindAt = input('datetime-local', beijingFieldValue(snooze ? future : report.remindAt || future));
-    const dueAt = input('datetime-local', beijingFieldValue(report.dueAt));
+    const initial = !snooze && report.remindAt;
+    const remindAt = input('datetime-local', beijingFieldValue(initial || future, true));
+    const dueAt = input('datetime-local', beijingFieldValue(report.dueAt, true));
+    remindAt.step = dueAt.step = '1';
+    const originalReminder = remindAt.value;
+    const originalDeadline = dueAt.value;
     remindAt.required = true;
     const fields = [
       el('p', 'sl-sub sl-wide', '使用北京时间。会话提醒只安排一次，不是系统闹钟。'),
@@ -411,12 +409,12 @@ export function createLibraryDetail(ctx, {
       label('截止时间（北京时间，可留空）', dueAt),
     ];
     editForm(snooze ? '稍后提醒' : '设置会话提醒', fields, () => {
-      const time = parseBeijingField(remindAt.value);
+      const time = initial && remindAt.value === originalReminder ? initial : parseBeijingField(remindAt.value, true);
       if (time <= Date.now()) throw Error('提醒时间应晚于现在。');
       if (snooze && time <= report.remindAt) throw Error('延期后的提醒时间应晚于原提醒。');
       const args = { id: m.id, remindAt: time, version: report.version };
-      if (dueAt.value !== beijingFieldValue(report.dueAt)) {
-        args.dueAt = dueAt.value ? parseBeijingField(dueAt.value) : null;
+      if (dueAt.value !== originalDeadline) {
+        args.dueAt = dueAt.value ? parseBeijingField(dueAt.value, true) : null;
       }
       const deadline = Object.hasOwn(args, 'dueAt') ? args.dueAt : report.dueAt;
       if (deadline !== null && deadline !== undefined && time > deadline)
