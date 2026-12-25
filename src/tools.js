@@ -6,6 +6,7 @@ import { allowed, requirePermission } from './permissions.js';
 import { eventAction } from './events.js';
 import { findExisting, ignoreRelation, relationCandidates } from './relations.js';
 import { recordOperation } from './logs.js';
+import { checkWrite, shareable } from './write-check.js';
 import {
   backfillMode, changedEvidence, EvidenceError, evidenceFact, evidenceFor, evidenceKey, evidenceStamp,
   hasEvidenceInput, recentEvidenceEvent, requireMemoryRequest, sameEvidence, sharesDetail, supportedOccurrence,
@@ -110,10 +111,14 @@ export const declarations = [
   declare(
     'public_memory_write',
     'create update confirm supersede supplement backfill',
-    '先查重，一条一事。create 新增；update 修订；confirm 用独立原话证实；supersede 替代；supplement 补充。backfill 补旧事。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理仍须可信原话。不改主体绕过核验，不存凭据。修订补记不转正，未核实内容不作档案、授权或提醒依据。写入失败不称已保存。',
+    '一条一事。create 新增；update 修订；confirm 用独立原话证实；supersede 替代；supplement 补充。backfill 补旧事。新增与补记自动查重，saved:false 表示暂缓，不称已保存。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理仍须可信原话。不改主体绕过核验，不存凭据。修订补记不转正，未核实内容不作档案、授权或提醒依据。',
     {
       id: { ...text, description: 'create 不传；backfill 可填已确认是同一事件的主条编号；其他操作必填。' },
       relation,
+      independent: {
+        ...text, maxLength: 36,
+        description: '仅确认独立新增时使用，原参数不变，带上暂缓结果的 independent。失效时不要反复重试。',
+      },
       subject: { ...subject, description: subject.description + '；新建默认 self，不可变更已有主体' },
       kind: type,
       tier,
@@ -335,6 +340,7 @@ async function backfillMemory(w, a, mode, check) {
     localOnly: a.sensitive ? true : a.localOnly,
     suppressed: a.suppressed,
   };
+  let gate;
   if (allowed(w.cfg, 'memoryRead')) {
     const checkScan = () => {
       check();
@@ -342,14 +348,14 @@ async function backfillMemory(w, a, mode, check) {
       if (a.id !== undefined) requirePermission(w.cfg, 'memoryManage');
     };
     const stamp = proof && evidenceStamp(proof.event, proof.body);
-    const existing = await findExisting(w, data, checkScan);
+    const finish = await checkWrite(w, a, stamp, checkScan);
     checkScan();
     if (stamp) {
       proof = evidenceFor(w.host, a, true);
       if (!sameEvidence(stamp, proof.event, proof.body)) throw changedEvidence();
     }
-    const exact = existing.items.find((m) => m.exact);
-    if (exact) return { ok: true, duplicate: true, id: exact.id, ...(a.id && { attached: false }) };
+    gate = finish();
+    if (gate.result) return gate.result;
   }
   check();
   if (a.id !== undefined) {
@@ -375,9 +381,10 @@ async function backfillMemory(w, a, mode, check) {
     data.backfill = true;
   }
   const canRead = allowed(w.cfg, 'memoryRead');
-  const saved = mutate(canRead, () => w.store.run('create', data));
+  const saved = mutate(canRead, () => gate ? w.store.createChecked(data, gate.verify) : w.store.run('create', data));
+  gate?.consume?.(saved);
   if (saved.duplicate) {
-    if (!canRead || !unrestricted(saved)) return { ok: true };
+    if (!canRead || !shareable(saved)) return { ok: true };
     return { ok: true, duplicate: true, id: saved.id, ...(a.id && { attached: false }) };
   }
   recordWrite(w, now, key, exempt);
@@ -425,7 +432,7 @@ function confirmBackfill(w, a, old) {
   if (saved.kind === 'commitment') w.reminders?.changed();
   return { ok: true, id: old.id, uncertain: false };
 }
-function writeMemory(w, a, act) {
+async function writeMemory(w, a, act, check) {
   const { db, store, cfg, host, jobs } = w;
   const canRead = allowed(cfg, 'memoryRead'),
     explicit = a.requested === true;
@@ -448,7 +455,7 @@ function writeMemory(w, a, act) {
   const proof = evidenceFor(host, a, !correcting && (explicit || subj !== 'self' || act === 'confirm' || !!a.jobId));
   if (explicit) requireMemoryRequest(proof);
   const { event: ev, excerpt } = proof ?? {};
-  const { action, requested, saveUnverified, cursor: _cursor, jobId: _jobId, evidence: _evidence, ...data } = a;
+  const { action, requested, independent, saveUnverified, cursor: _cursor, jobId: _jobId, evidence: _evidence, ...data } = a;
   data.subject = subj;
   if (proof) data.evidence = excerpt;
   if (explicit && !a.tier && act === 'create') data.tier = 'important';
@@ -462,6 +469,21 @@ function writeMemory(w, a, act) {
   }
   if (a.sensitive) data.localOnly = true;
   if (a.status) data.confidence = 0.35;
+  let gate;
+  if (act === 'create' && canRead) {
+    const stamp = proof && evidenceStamp(proof.event, proof.body);
+    const finish = await checkWrite(w, a, stamp, check);
+    check();
+    if (job && jobs.evidence(a.jobId, a.cursor, a.evidence) !== job) throw Error('整理任务已变更');
+    if (stamp) {
+      const fresh = evidenceFor(host, a, true);
+      if (!sameEvidence(stamp, fresh.event, fresh.body)) throw changedEvidence();
+    }
+    gate = finish();
+    if (gate.result) return gate.result;
+  }
+  // A dated occurrence on a different Beijing day stays distinct even without read permission.
+  if (act === 'create' && data.occurredAt) data.historicalEntry = true;
   const now = Date.now();
   // Historical cursors remain valid evidence, but only a fresh request can
   // bypass the new-memory quota, even after maintenance prunes the write log.
@@ -470,11 +492,13 @@ function writeMemory(w, a, act) {
     recentEvidenceEvent(ev, now) &&
     !db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(eventKey);
   if (!a.jobId && ['create', 'supersede'].includes(act)) newMemoryQuota(w, now, exempt);
-  const m = jobs.write(a.jobId, act, () => mutate(canRead, () => store.run(act, data)));
+  const m = jobs.write(a.jobId, act, () => mutate(canRead, () =>
+    gate ? store.createChecked(data, gate.verify) : store.run(act, data)));
+  gate?.consume?.(m);
   if (!m.duplicate && ['create', 'supersede'].includes(act))
     recordWrite(w, now, eventKey, exempt || !!a.jobId);
   if (!m.duplicate && (m.kind === 'commitment' || old?.kind === 'commitment')) w.reminders?.changed();
-  if (m.duplicate) return canRead ? { ok: true, duplicate: true, id: m.id } : { ok: true };
+  if (m.duplicate) return canRead && shareable(m) ? { ok: true, duplicate: true, id: m.id } : { ok: true };
   return ['create', 'supersede'].includes(act) ? { ok: true, id: m.id } : { ok: true };
 }
 function readDetail(w, row) {
@@ -599,6 +623,10 @@ async function execute(w, name, a, ctx, audit) {
     }
     case 'public_memory_write': {
       requirePermission(cfg, 'memoryWrite');
+      if (a.independent !== undefined) {
+        requirePermission(cfg, 'memoryRead');
+        if (!['create', 'backfill'].includes(act)) throw Error('独立新增确认只用于新增或补记');
+      }
       if (act === 'create' && a.id !== undefined) throw Error('创建记忆不能指定既有编号');
       if (act !== 'backfill' && a.relation !== undefined) throw Error('只有补记可指定同事件附录类型');
       try {
@@ -618,7 +646,12 @@ async function execute(w, name, a, ctx, audit) {
         }
         if (a.jobId) requirePermission(cfg, 'memoryRead');
         if (organizing() && !a.jobId) throw Error('请先读取整理任务并使用对应的 jobId');
-        return writeMemory(w, a, act);
+        return await writeMemory(w, a, act, () => {
+          checkScan();
+          checkRevocation('memoryWrite');
+          requirePermission(w.cfg, 'memoryWrite');
+          if (jobs.job !== startedJob || (organizing() && !a.jobId)) throw Error('整理任务已变更');
+        });
       } catch (e) {
         if (e instanceof EvidenceError && ['create', 'backfill'].includes(act) && !a.requested && !a.jobId &&
           hasEvidenceInput(a)) {
@@ -752,7 +785,8 @@ export function tools(w) {
           action = args.action;
         ctx.signal?.throwIfAborted();
         validate(def, args);
-        result = await execute(w, def.name, args, ctx, audit);
+        const input = def.name === 'public_memory_write' ? structuredClone(args) : args;
+        result = await execute(w, def.name, input, ctx, audit);
         if (result === undefined) throw Error('操作没有返回结果');
         const serialized = JSON.stringify(result);
         log('success');

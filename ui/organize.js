@@ -1,13 +1,7 @@
 import { el, wrap as block, formatBeijingTime } from './dom.js';
 import { btn } from './library-controls.js';
+import { jobModes, jobStates } from './labels.js';
 
-const jobModes = {
-  auto: '自动', cognition: '独立认知', main: '主会话', manual: '手动', reflection: '记忆反思', reminisce: '自主回忆',
-};
-const jobStates = {
-  completed: '已完成', pending: '待处理', failed: '失败', reminded: '已提醒',
-  deferred: '已延后', skipped: '已跳过', cancelled: '已取消',
-};
 const jobTrigger = { manual: '手动整理', scheduled: '定时整理' };
 const jobOutcome = (r) => [jobStates[r.status] ?? r.status, r.reason].filter(Boolean).join(' · ');
 const jobCounts = (r) => `来源 ${r.count ?? '—'} · 新增 ${r.creates ?? '—'} · 修订 ${r.updates ?? '—'}`;

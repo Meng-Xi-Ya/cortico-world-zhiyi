@@ -1,0 +1,29 @@
+{
+  "inputs": [
+    "src/time.js",
+    "src/trust.js",
+    "ui/admin.css",
+    "ui/admin.js",
+    "ui/avatar.js",
+    "ui/constellation.js",
+    "ui/data-management.js",
+    "ui/dom.js",
+    "ui/graph-layout.js",
+    "ui/key-card.js",
+    "ui/labels.js",
+    "ui/library-controls.js",
+    "ui/library-shared.js",
+    "ui/library.css",
+    "ui/library.js",
+    "ui/log-view.js",
+    "ui/memory-detail.js",
+    "ui/model-settings.js",
+    "ui/motion.css",
+    "ui/motion.js",
+    "ui/organize.js",
+    "ui/owner.js",
+    "ui/quality.js",
+    "ui/settings-form.js"
+  ],
+  "digest": "2d965a0b5c471fd9a7848c59c0b6f7188b5b09c18b3a27bf71ed38e0a61965b5"
+}

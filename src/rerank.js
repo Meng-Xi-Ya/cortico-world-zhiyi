@@ -1,3 +1,4 @@
+import { cancellable } from './async.js';
 import { bounds, rerankEndpointUrl } from './config.js';
 
 const settings = [
@@ -48,24 +49,6 @@ export function rerankEndpoint(cfg, key) {
   } catch {
     throw new RerankFault('configuration');
   }
-}
-
-// Native fetch honors the signal; the race also bounds response readers and
-// adapters that are slow to acknowledge cancellation.
-function cancellable(signal, call) {
-  signal.throwIfAborted();
-  let listener;
-  const interrupted = new Promise((_, reject) => {
-    listener = () => reject(signal.reason);
-    signal.addEventListener('abort', listener, { once: true });
-  });
-  let operation;
-  try {
-    operation = call();
-  } catch (e) {
-    operation = Promise.reject(e);
-  }
-  return Promise.race([interrupted, operation]).finally(() => signal.removeEventListener('abort', listener));
 }
 
 async function responseJson(response, signal) {

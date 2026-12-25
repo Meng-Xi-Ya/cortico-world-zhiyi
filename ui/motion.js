@@ -1,7 +1,6 @@
 const modes = { static: '静态', gentle: '柔和', immersive: '沉浸' };
 const initialScopes = new WeakSet();
 const svgNS = 'http://www.w3.org/2000/svg';
-const interval = 1000 / 30;
 const presenceDuration = 300;
 const maxPresence = 24;
 const tau = 2 * Math.PI;
@@ -47,10 +46,25 @@ export function orbitPoint({ track, phase, spin }, elapsed = 0) {
   return [x + spin.radius * Math.cos(turn), y + spin.radius * Math.sin(turn)];
 }
 
-function modeFor(preference, reduced, nodes, edges) {
-  if (reduced || preference === 'static' || nodes > 160 || edges > 380) return 'static';
+function modeFor(preference, reduced, nodes, edges, orbital) {
+  if (reduced || preference === 'static') return 'static';
+  // Dense galaxies keep their orbit. Drop decorations and reduce repaint frequency, not speed.
+  if (orbital) return nodes > 100 || edges > 240 ? 'orbit' : preference;
+  if (nodes > 160 || edges > 380) return 'static';
   if (nodes > 84 || edges > 200) return 'light';
   return preference;
+}
+
+export function placeEdges(edges, position = node => node) {
+  for (const { a, b, el } of edges) {
+    const p = position(a), q = position(b);
+    const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
+    const ux = dx / d, uy = dy / d;
+    el.setAttribute('x1', p.x + ux * a.radius);
+    el.setAttribute('y1', p.y + uy * a.radius);
+    el.setAttribute('x2', q.x - ux * (b.radius + 2));
+    el.setAttribute('y2', q.y - uy * (b.radius + 2));
+  }
 }
 
 function phaseFor(id) {
@@ -132,7 +146,6 @@ export function mountMotion({
   }));
   const points = new Map(stars.map((s) => [s.node, s]));
   const orbital = nodes.some((node) => node.orbit);
-  const edges = [...links, ...connections];
   const initially = scope && typeof scope === 'object' && !initialScopes.has(scope);
   if (initially) initialScopes.add(scope);
   const incoming = previous?.scope === scope ? previous?.stars : null;
@@ -208,7 +221,7 @@ export function mountMotion({
     last = null;
   }
 
-  const hasGeometry = () => effective === 'gentle' || effective === 'immersive';
+  const hasGeometry = () => effective === 'gentle' || effective === 'immersive' || effective === 'orbit';
   function blocksMotion() {
     if (disposed || doc.hidden || !inView || !plot.isConnected || hovered || pointer !== null || dragging?.())
       return true;
@@ -240,7 +253,7 @@ export function mountMotion({
   }
 
   function configure() {
-    const next = modeFor(preference, reduced?.matches, nodes.length, edges.length);
+    const next = modeFor(preference, reduced?.matches, nodes.length, links.length + connections.length, orbital);
     status.textContent =
       preference === 'static'
         ? ''
@@ -248,9 +261,9 @@ export function mountMotion({
           ? '跟随系统「减少动态效果」'
           : next === 'static'
             ? '节点或连线较多，已停用动效'
-            : next === 'light'
-              ? '节点或连线较多，仅保留呼吸效果'
-              : '';
+            : next === 'orbit'
+              ? '星图较密，已降低刷新频率，保留旋转'
+              : next === 'light' ? '节点或连线较多，仅保留呼吸效果' : '';
     if (effective !== next) {
       stopFrame();
       // Static/reduced motion freezes the current galaxy instead of snapping it back.
@@ -291,19 +304,8 @@ export function mountMotion({
       }
       node.el.setAttribute('transform', `translate(${star.x.toFixed(2)} ${star.y.toFixed(2)})`);
     }
-    for (const { a, b, el } of edges) {
-      const p = points.get(a) || a,
-        q = points.get(b) || b;
-      const dx = q.x - p.x,
-        dy = q.y - p.y,
-        d = Math.hypot(dx, dy) || 1;
-      const ux = dx / d,
-        uy = dy / d;
-      el.setAttribute('x1', p.x + ux * a.radius);
-      el.setAttribute('y1', p.y + uy * a.radius);
-      el.setAttribute('x2', q.x - ux * (b.radius + 2));
-      el.setAttribute('y2', q.y - uy * (b.radius + 2));
-    }
+    placeEdges(connections, position);
+    placeEdges(links, position);
     for (const { edge, dot, phase, speed } of flows) {
       if (edge.el.classList.contains('sl-wash')) {
         dot.setAttribute('opacity', 0);
@@ -332,12 +334,14 @@ export function mountMotion({
       sync();
       return;
     }
+    const heavy = nodes.length > 180 || links.length + connections.length > 450;
+    const interval = effective === 'orbit' ? 1000 / (heavy ? 10 : 15) : 1000 / 30;
     if (last === null || now - last >= interval - 1) {
       if (canPresent) {
         addPresence();
         canPresent = false;
       }
-      const delta = last === null ? 0 : Math.min(50, now - last);
+      const delta = last === null ? 0 : Math.min(interval * 1.5, now - last);
       last = now;
       elapsed += delta;
       if (elapsed > presenceDuration + 50 && (entry.length || presence)) clearPresence();
@@ -445,6 +449,10 @@ export function mountMotion({
   }
   return Object.assign(dispose, {
     position,
+    linksChanged() {
+      configure();
+      placeEdges(links, position);
+    },
     refresh: (settle) => {
       if (orbital && (placed || hasGeometry())) projectVisuals(settle);
       else {

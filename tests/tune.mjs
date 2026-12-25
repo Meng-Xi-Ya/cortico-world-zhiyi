@@ -90,7 +90,8 @@ if (process.argv.includes('--browser')) {
     const lines = () => p.locator('.sl-belongs').evaluateAll(items => items.filter(x => +getComputedStyle(x).opacity > 0).length);
     const initial = await captions();
     assert(initial >= 15 && initial <= 20);
-    assert.equal(await lines(), 126 + 2*(size-70));
+    const persistent = rows.reduce((n, r) => n + (r.tier === 'normal' ? 0 : r.subject === 'shared' ? 2 : 1), 0);
+    assert.equal(await lines(), persistent);
     assert.equal(await p.locator('.sl-stage ellipse, .sl-orbit').count(), 0);
     assert.equal(await p.locator('.sl-edge').count(), 32);
     if (process.env.DENSE_PREVIEW) {
@@ -98,7 +99,20 @@ if (process.argv.includes('--browser')) {
       await p.screenshot({ path: process.env.DENSE_PREVIEW, clip: { x: 0, y: Math.floor(rect.y) - 4, width: 1094, height: 658 } });
     }
     await p.getByRole('button', { name: titles[0], exact: true }).focus();
+    assert.equal(await lines(), persistent);
     assert(await p.locator('.sl-belongs.sl-lit').count() >= 2);
+    await p.getByRole('button', { name: titles[2], exact: true }).focus();
+    assert.equal(await lines(), persistent + 2);
+    await p.getByRole('button', { name: '居中', exact: true }).focus();
+    let total = 0;
+    for (const core of await p.locator('.sl-core').all()) {
+      await core.hover();
+      total += await lines();
+    }
+    assert.equal(total - persistent, 126 + 2*(size-70));
+    await p.mouse.move(0, 0);
+    assert.equal(await lines(), persistent);
+    assert.equal(await p.locator('.sl-edge').count(), 32);
     await p.getByRole('button', { name: '＋', exact: true }).click();
     assert(await captions() > initial);
     await p.getByRole('button', { name: '居中', exact: true }).click();
@@ -113,6 +127,32 @@ if (process.argv.includes('--browser')) {
     assert(await p.locator('.sl-layout-status').textContent());
     await p.setViewportSize({ width: 360, height: 850 });
     assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await p.setViewportSize({ width: 1094, height: 1150 });
+    await p.mouse.move(0, 0);
+    await p.emulateMedia({ reducedMotion: 'no-preference' });
+    const timeline = p.getByRole('slider', { name: '按发生时间回看' });
+    const moving = async () => {
+      await p.waitForFunction(() => document.querySelector('.sl-graph')?.dataset.motionPaused === 'false');
+      const selector = '.sl-node:not(.sl-core)';
+      const initial = await p.locator(selector).evaluateAll(nodes => nodes.map(n => n.getAttribute('transform')));
+      await p.waitForFunction(({ selector, initial }) => [...document.querySelectorAll(selector)].some((n, i) =>
+        initial[i] !== n.getAttribute('transform')), { selector, initial }, { timeout: 2500 });
+    };
+    await moving();
+    await p.locator('.sl-core-self').hover();
+    assert.equal(await lines(), persistent + rows.filter(r => r.tier === 'normal' && r.subject !== 'owner').length);
+    assert.equal(await p.locator('.sl-graph').getAttribute('data-motion-paused'), 'true');
+    await p.mouse.move(0, 0);
+    await moving();
+    assert.equal(await lines(), persistent);
+    await timeline.press('Home');
+    await timeline.press('End');
+    await moving();
+    assert.equal(await lines(), persistent);
+    assert.equal(await p.locator('.sl-node:not(.sl-core)').count(), size);
+    assert.equal(await p.locator('.sl-edge').count(), 32);
+    await p.emulateMedia({ reducedMotion: 'reduce' });
+    await p.locator('[data-motion-effective="static"][data-motion-paused="true"]').waitFor();
     assert.deepEqual(errors, []);
     console.log('PASS dense graph, keyboard focus, zoom, reset, narrow viewport');
   } finally { await browser.close(); }

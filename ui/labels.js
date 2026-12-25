@@ -1,4 +1,11 @@
 // Display names only. Writable states and relations are restricted separately by the backend.
+export const jobModes = Object.freeze({
+  auto: '自动', cognition: '独立认知', main: '主会话', manual: '手动', reflection: '记忆反思', reminisce: '自主回忆',
+});
+export const jobStates = Object.freeze({
+  completed: '已完成', pending: '待处理', failed: '失败', reminded: '已提醒',
+  deferred: '已延后', skipped: '已跳过', cancelled: '已取消',
+});
 export const kinds = Object.freeze({
   profile: '个人资料',
   preference: '喜好习惯',

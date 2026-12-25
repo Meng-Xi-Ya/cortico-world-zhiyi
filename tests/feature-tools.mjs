@@ -45,6 +45,151 @@ function fixture(t, settings = {}) {
   return { call, cfg, store, w, push, now: () => now, advance: (ms) => { now += ms; } };
 }
 
+const original = '我和主人在南山小屋一起做了一盏彩色玻璃台灯';
+const rewrite = '我在南山小屋和主人一起做了一盏彩色玻璃台灯';
+
+test('high similarity pauses before quota, returns at most three minimal candidates and never merges', async t => {
+  const { call, store, w } = fixture(t, { maxNewHour: 1 });
+  const network = t.mock.method(globalThis, 'fetch', () => { throw Error('unexpected network'); });
+  for (const suffix of ['留念', '拍照', '展示', '试灯', ''])
+    store.run('create', { content: original + suffix, summary: '台灯'.repeat(100) }, true);
+  const count = () => w.db.prepare('SELECT count(*) n FROM writes').get().n;
+  const input = { content: rewrite, title: '另一盏台灯' };
+  const paused = await call('write', 'create', input);
+  assert.equal(paused.saved, false);
+  assert.equal(paused.candidates.length, 3);
+  for (const row of paused.candidates) {
+    assert.ok(row.reason && row.summary.length <= 120 && row.id && row.title);
+    assert.ok(!('content' in row || 'evidence' in row || 'source' in row));
+  }
+  assert.equal(count(), 0);
+  assert.equal(store.all().length, 5);
+  const retry = { ...input, independent: paused.independent };
+  await assert.rejects(call('write', 'create', { ...retry, content: original }), /失效/);
+  await assert.rejects(call('write', 'create', { ...retry, title: '偷换标题' }), /失效/);
+  await assert.rejects(call('write', 'backfill', retry), /失效/);
+  await assert.rejects(call('write', 'update', { ...retry, id: paused.candidates[0].id }), /只用于/);
+  const saved = await call('write', 'create', retry);
+  assert.ok(saved.id);
+  assert.deepEqual(await call('write', 'create', retry), { ok: true, duplicate: true, id: saved.id });
+  await assert.rejects(call('write', 'create', { ...retry, independent: 'invalid' }), /失效/);
+  w.revoked = { memoryRead: Symbol() };
+  await assert.rejects(call('write', 'create', retry), /失效/);
+  assert.equal(store.all().length, 6);
+  assert.equal(count(), 1);
+  assert.deepEqual(store.edges(), []);
+  assert.equal(network.mock.callCount(), 0);
+  assert.ok(store.run('create', { content: original + '完成' }, true).id, 'manual entry does not pause');
+});
+
+test('confirmation is tied to the current request, evidence, permissions, expiry and live candidate', async t => {
+  const { call, store, cfg, w, advance, push } = fixture(t);
+  const first = store.run('create', { content: original }, true);
+  const input = { content: rewrite, evidence: rewrite, cursor: push(rewrite) };
+  const attempt = async () => {
+    const result = await call('write', 'backfill', input);
+    assert.equal(result.saved, false);
+    return { ...input, independent: result.independent };
+  };
+  const expired = await attempt();
+  advance(600_001);
+  await assert.rejects(call('write', 'backfill', expired), /失效/);
+  const edited = await attempt();
+  store.run('update', { id: first.id, title: '已修订' }, true);
+  await assert.rejects(call('write', 'backfill', edited), /失效/);
+  const revoked = await attempt();
+  cfg.memoryRead = false;
+  await assert.rejects(call('write', 'backfill', revoked), /未授权/);
+  cfg.memoryRead = true;
+  w.revoked = { memoryRead: Symbol() };
+  await assert.rejects(call('write', 'backfill', revoked), /失效/);
+  const changed = await attempt();
+  w.host.store.get(1).meta.body += '另有解释';
+  await assert.rejects(call('write', 'backfill', changed), /失效/);
+  const retry = await attempt();
+  cfg.maxNewHour = 0;
+  await assert.rejects(call('write', 'backfill', retry), /额度/);
+  cfg.maxNewHour = 1;
+  assert.equal((await call('write', 'backfill', retry)).uncertain, false);
+  assert.equal(store.all().length, 2);
+});
+
+test('an independent confirmation cannot attach to an event whose meaning changed', async t => {
+  const { store, call } = fixture(t);
+  const { id } = store.run('create', { content: '我在小屋参加了手工课。' }, true);
+  store.run('create', { content: original }, true);
+  const input = { id, content: rewrite };
+  const paused = await call('write', 'backfill', input);
+  assert.equal(paused.saved, false);
+  store.run('update', { id, content: '我在展厅第一次参加了绘画比赛。' }, true);
+  await assert.rejects(call('write', 'backfill', { ...input, independent: paused.independent }), /失效/);
+  assert.equal(store.eventChildren(id).length, 0);
+});
+
+test('unverified ordinary create stays unverified after pause; evidence failure is checked first', async t => {
+  const { store, call } = fixture(t);
+  const input = { subject: 'owner', content: rewrite };
+  store.run('create', { subject: 'owner', content: original }, true);
+  await assert.rejects(call('write', 'create', { ...input, evidence: '不可信摘录' }), /核对/);
+  const paused = await call('write', 'create', input);
+  assert.equal(paused.saved, false);
+  const result = await call('write', 'create', { ...input, independent: paused.independent });
+  assert.equal(result.uncertain, true);
+  assert.equal(store.raw(result.id).status, 'candidate');
+});
+
+test('write-only and protected matches never disclose existing identifiers or candidate text', async t => {
+  const { store, call, cfg } = fixture(t, { maxNewHour: 50 });
+  for (const flag of ['sensitive', 'localOnly', 'suppressed', 'locked', 'writeOnly']) {
+    const content = `${flag} ${original}`;
+    cfg.memoryRead = flag !== 'writeOnly';
+    const m = store.run('create', { content, [flag]: true }, true);
+    assert.deepEqual(await call('write', 'create', { content }), { ok: true });
+    const result = await call('write', 'create', { content: `${flag} ${rewrite}` });
+    assert.ok(result.id && result.id !== m.id && !result.candidates);
+    store.run('archive', { id: result.id }, true);
+  }
+});
+
+test('in-flight cancellation, evidence edits, concurrent inserts and revoke/regrant cannot commit', async t => {
+  const { store, w, call, push } = fixture(t);
+  const input = { content: rewrite, cursor: push(rewrite), evidence: rewrite };
+  const run = () => call('write', 'create', input);
+  const changed = run();
+  w.host.store.get(1).meta.body += '补充';
+  await assert.rejects(changed, /核对期间已变化/);
+  for (const key of ['memoryRead', 'memoryWrite']) {
+    const pending = run();
+    w.revoked = { ...w.revoked, [key]: Symbol() };
+    await assert.rejects(pending, /撤销/);
+  }
+  const controller = new AbortController();
+  const aborted = call('write', 'create', input, { signal: controller.signal });
+  controller.abort(Error('取消本次写入'));
+  await assert.rejects(aborted, /取消/);
+  const stale = run();
+  store.run('create', { content: original }, true);
+  await assert.rejects(stale, /失效/);
+  const { independent } = await run();
+  const both = await Promise.allSettled([1, 2].map(() => call('write', 'create', { ...input, independent })));
+  assert.equal(both.filter(x => x.status === 'fulfilled' && x.value.id).length, 1);
+  assert.equal(store.all().length, 2);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM writes').get().n, 1);
+});
+
+test('known separate days keep identical activities with or without read access', async t => {
+  const { call, cfg, store, now } = fixture(t, { maxNewHour: 6 });
+  for (const read of [true, false]) {
+    cfg.memoryRead = read;
+    const content = read ? '在桥头跑完日常路线' : '准时出发绕湖散步';
+    const add = days => call('write', 'create', { content, occurredAt: now() - days * 86400000 });
+    const a = await add(1), b = await add(2);
+    assert.ok(a.id && b.id && a.id !== b.id);
+    assert.deepEqual(await add(2), read ? { ok: true, duplicate: true, id: b.id } : { ok: true });
+  }
+  assert.equal(store.all().length, 4);
+});
+
 test('backfill checks evidence, quota, duplicate days and live write permission', async (t) => {
   const { call, cfg, store, w, push, now } = fixture(t, { maxNewHour: 2 });
   const content = '我们在松林营地第一次搭帐篷。';

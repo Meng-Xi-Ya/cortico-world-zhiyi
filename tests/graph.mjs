@@ -105,6 +105,15 @@ if(process.argv.includes('--browser')){
     const transform=locator=>locator.getAttribute('transform');
     await mount('graph');assert.equal(await p.locator('.sl-core').count(),2);
     await node(3).hover();assert(await node(1).evaluate(n=>n.classList.contains('sl-lit')));assert(await node(5).evaluate(n=>n.classList.contains('sl-wash')));
+    assert.equal(await p.locator('.sl-belongs').count(), 2);
+    await node(1).locator('circle').last().hover();
+    assert.equal(await p.locator('.sl-belongs').count(), 3);
+    await node(5).locator('circle').last().hover();
+    assert.equal(await p.locator('.sl-belongs').count(), 4);
+    await p.mouse.move(0, 0);
+    assert.equal(await p.locator('.sl-belongs').count(), 2);
+    assert.equal(await p.locator('.sl-edge').count(), 3);
+    assert.equal(await p.locator('.sl-edge-next[marker-end]').count(), 1);
     const range = p.getByRole('slider', { name: '按发生时间回看' });
     const panel = p.locator('main');
     await panel.evaluate(el => {
@@ -116,6 +125,7 @@ if(process.argv.includes('--browser')){
     assert(before > 0);
     const track = await range.boundingBox();
     await p.mouse.click(track.x + track.width * 0.5, track.y + track.height / 2);
+    assert.equal(await p.locator('.sl-belongs').count(), 2, 'precious shared membership survives time changes');
     assert.equal(await top(), before, 'timeline keeps panel scroll');
     assert.equal((await range.boundingBox()).width, track.width);
     await panel.evaluate(el => { el.scrollTop = 50; });

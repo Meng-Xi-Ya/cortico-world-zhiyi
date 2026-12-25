@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mountMotion} from '../ui/motion.js';
+import {mountMotion, orbitPoint, orbitTrack} from '../ui/motion.js';
 
 // Small deterministic DOM/clock double. The real browser tests cover SVG hit targets and styles.
 class Events {
@@ -62,7 +62,7 @@ function preferences() {
   return {read:key => values.get(key), write:(key,value) => values.set(key,value)};
 }
 
-function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous} = {}) {
+function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous,orbital=false} = {}) {
   const win = new Events(), doc = new Events(), media = new Events();
   const callbacks = new Map();
   let next = 0, timestamp = 0, observer, dragging = false, placeCalls = 0;
@@ -86,6 +86,10 @@ function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous} =
     m:{id:ids?.[i] ?? `M${i}`}, x:80 + i*65, y:82 + i*17, radius:6, el:doc.createElement('g'),
   }));
   const cores = [{x:60,y:20,radius:10,el:doc.createElement('g')}];
+  if (orbital) {
+    const track = orbitTrack(240, 220, 100, 100, 132000);
+    nodes.forEach((node, i) => { node.orbit = { track, phase: i / nodes.length }; });
+  }
   for (const {el} of [...nodes,...cores]) { el.className = 'sl-node'; field.append(el); }
   const links = nodes.map(b => ({a:cores[0],b,el:doc.createElement('line')}));
   const connections = !nodes.length ? [] : Array.from({length:relations}, (_, i) => ({
@@ -192,6 +196,33 @@ test('mode persists per scope; reduced motion and dense graphs limit effects', (
     assert.equal(many.graph.dataset.motionEffective,mode);
     assert.equal(many.scheduled,0);
     many.dispose();
+  }
+});
+
+test('dense orbital views reduce frame rate but preserve orbital time, hover and static choices', () => {
+  for (const [count, relations, step] of [[100, 140, 1], [101, 2, 2], [70, 171, 2], [200, 400, 3]]) {
+    const f = fixture({ count, relations, orbital: true, motion: 'immersive' });
+    assert.equal(f.graph.dataset.motionEffective, step === 1 ? 'immersive' : 'orbit');
+    f.visibility(1);
+    f.frames();
+    const n = f.nodes[0], start = n.el.getAttribute('transform');
+    f.frames(step - 1);
+    assert.equal(n.el.getAttribute('transform'), start);
+    f.frames();
+    const [x, y] = orbitPoint(n.orbit, 34 * step);
+    assert.equal(n.el.getAttribute('transform'), `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
+    f.plot.fire('pointerover', { target: n.el, pointerType: 'mouse' });
+    assert.equal(f.scheduled, 0);
+    f.plot.fire('pointerout', { target: n.el, relatedTarget: f.plot, pointerType: 'mouse' });
+    assert.equal(f.scheduled, 1);
+    f.choose('static');
+    assert.equal(f.scheduled, 0);
+    f.choose('gentle');
+    assert.equal(f.scheduled, 1);
+    f.media.matches = true;
+    f.media.fire('change');
+    assert.equal(f.scheduled, 0);
+    f.dispose();
   }
 });
 

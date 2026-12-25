@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { kinds } from './config.js';
 import { allowed } from './permissions.js';
 import { runScan, scanGuard } from './scan.js';
-import { conflict, features, normalize, pairKey, similarity } from './similarity.js';
+import { compact, conflict, features, normalize, pairKey, similarity } from './similarity.js';
 import { active, subjects } from './store.js';
 import { beijingDay } from './time.js';
+import { readFloat32Vector, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
 
 const scans = new WeakMap();
 const memoryId = /^M[0-9a-f]{16}$/u;
@@ -18,8 +19,6 @@ const routine = new Set(
   '会议 日常 工作 学习 备注 总结 主题 客户 项目 模板 表格 编号 系统 相关内容 情况 结果'.split(' ')
 );
 const followUp = /后续|续篇|复盘|继续|接着|再次|第二次|第[二三四五]轮|回访|复诊|复测|跟进|兑现|如约|follow[ -]?up|continued|resumed|revisited/iu;
-const compact = (text) => normalize(text).replace(/[\s\p{P}]/gu, '');
-const hash = (data) => createHash('sha256').update(data).digest('hex');
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const hasLetter = /\p{L}/u;
 const root = (m) => !m.eventRoot || m.eventRoot === m.id;
@@ -161,23 +160,20 @@ function vectorState(store, rows, load) {
   const save = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_vectors'");
   if (!allowed(cfg, 'semantic') || !cfg.model || !cfg.baseUrl || !save.get()) return { vectors, signature: '' };
   const byId = new Map(rows.filter(discoverable).map((m) => [m.id, m]));
-  // These two hashes match Recall's provider fingerprint and exact title/summary indexing input.
-  const provider = hash(JSON.stringify([cfg.provider, cfg.baseUrl, cfg.model]));
+  const provider = vectorFingerprint(cfg);
   const digest = createHash('sha256').update(provider);
   const sizes = new Map();
   const saved = store.db.prepare('SELECT id,hash,vector FROM recall_vectors WHERE provider=? ORDER BY id');
   for (const row of saved.iterate(provider)) {
     const m = byId.get(row.id);
     if (!m || !row.vector.length || row.vector.length % 4 || row.vector.length > 65536) continue;
-    const input = Array.from(`${m.title}\n${m.summary}`).slice(0, 1200).join('');
-    if (hash(input) !== row.hash) continue;
-    const bytes = row.vector.byteOffset % 4 ? row.vector.slice() : row.vector;
-    const values = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+    if (vectorHash(vectorInput(m)) !== row.hash) continue;
+    const values = readFloat32Vector(row.vector);
     let sum = 0;
     for (const value of values) sum += value * value;
     if (!Number.isFinite(sum) || !sum) continue;
     digest.update(row.id).update(row.hash).update(String(row.vector.length) + ':').update(row.vector);
-    if (load) vectors.set(row.id, { values, norm: Math.sqrt(sum), fingerprint: hash(row.vector) });
+    if (load) vectors.set(row.id, { values, norm: Math.sqrt(sum), fingerprint: vectorHash(row.vector) });
     sizes.set(values.length, (sizes.get(values.length) ?? 0) + 1);
   }
   // A lone vector of any one size cannot contribute to pairwise comparison.

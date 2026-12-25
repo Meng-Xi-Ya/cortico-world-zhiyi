@@ -42,7 +42,11 @@
 
 ## 使用方式
 
-记忆库默认显示双核心星图，可切换列表。虚线表示自身、主人、共同经历的归属，不是数据库关系或访问隔离。时间回溯按发生时间筛选现有记录，不还原历史数据库。主人档案只有一份，所有字段可留空。手动修改后保存；模型提出的建议只进入待审核区，采纳后生效，拒绝不改资料。
+记忆库默认显示双核心星图，可切换列表。事件关系线和方向箭头正常显示。重要、珍贵记忆常显归属虚线，普通记忆在悬停或键盘聚焦星点、核心时显示对应归属，离开即收起。点击星点仍打开详情。归属不是数据库关系或访问隔离。密集星图降低刷新频率但保留旋转；静态和系统减少动态效果仍然优先。时间回溯按发生时间筛选现有记录，不还原历史数据库。
+
+主人档案只有一份，所有字段可留空。手动修改后保存；模型提出的建议只进入待审核区，采纳后生效，拒绝不改资料。
+
+模型日常新增、补记和整理新增会在本地查重，不增加模型请求。完全重复不新增。有读取权限时，高度相似的记录会暂缓，返回 `saved: false` 和最多 3 条线索，不自动合并，也不占用新增额度。只有核实为不同事件时才按原参数带 `independent` 重试；确认在 10 分钟内有效，撤权、重启、候选变化或任务结束后须重新核对。大幅改写可能漏检。手动录入和修订不触发这一暂缓流程。
 
 在「记忆质量」的待整理清单里可以直接查看、纠正或确认未核实补记。同一事件的不同视角可以聚合查看，不必把两条正文合成一条。关联候选会说明依据；只复用可用的本地向量，不为推荐额外调用服务。找到了相似内容不代表它已经得到证实。
 
@@ -70,11 +74,11 @@
 
 ## 开发与测试
 
-使用 Node.js 24+。设置 `COOPANION_APP` 指向本机 Coopanion 的 `resources/app` 绝对路径，构建使用宿主的 esbuild。
+使用 Node.js 24+。离线检查无需安装依赖，入口为 `npm run verify`（当前依次执行语法与 `describe.json` 检查、隐私扫描、离线测试和 npm 包预检）；也可单跑 `npm run check`、`npm run privacy`、`npm test`、`npm run pack:check`。CI 在 Node.js 24 上运行 `npm run verify`。
 
-```sh
-npm run build
-node --test tests/store.mjs tests/jobs.mjs tests/recall.mjs tests/proactive.mjs tests/quality.mjs tests/motion.mjs
-```
+修改 UI 后，将 `COOPANION_APP` 指向本机 Coopanion 的 `resources/app` 绝对路径，运行 `npm run build`（使用宿主的 esbuild，更新 `dist/`、`scripts/ui-build.json` 与 `describe.json`）。离线检查同时核对六个面板导出和构建指纹。
 
-浏览器测试需安装 Microsoft Edge 和 playwright-core，运行 `node tests/browser.mjs`。宿主测试需安装 tsx，运行 `node --import tsx tests/integration.mjs`。请勿提交个人数据或配置。
+- 浏览器测试：需本机安装 Microsoft Edge 和可被 Node 解析的 `playwright-core`（本仓不声明该依赖）。`node tests/features-browser.mjs`、`node tests/browser.mjs`、`node tests/orbit-browser.mjs` 直接运行；`node tests/graph.mjs --browser`、`node tests/quality.mjs --browser`、`node tests/tune.mjs --browser`（可设 `STARS` 分档）需带 `--browser`。
+- 宿主相关测试：需 `COOPANION_APP` 和宿主自带的 tsx，包括 `tests/evidence.mjs`、`tests/integration.mjs`、`tests/upgrade.mjs`（`ZHIYI_TEST_UPGRADE_HOST=1`）和 `tests/reminders.mjs`（`ZHIYI_TEST_HOST=1`）。
+
+完整命令、分档与基准说明见[开发指南](docs/DEVELOPMENT.md)。请勿提交个人数据或配置。

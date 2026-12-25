@@ -7,15 +7,18 @@
 | src/events.js、relations.js | 跨主体同事件整合与撤销、按线索推荐候选。推荐不新建向量，不自动改库 |
 | src/store.js、migration.js、quality.js | SQLite 持久化、旧库快照、归并和撤销 |
 | src/similarity.js | 质量检查、待整理清单与反思工具共用文本采样、评分和冲突判断。扫描范围由入口决定，分页只限制返回量 |
+| src/write-check.js | 模型新增的本地查重。先查规范化正文，再按同主体、类型、日期与冲突规则筛选。批次仅复用有限的规范化正文；编辑、删除、其他连接提交使缓存失效，结束或取消时释放。确认只保存有时限的摘要和回执，不持久化 |
 | src/scan.js | 分批执行查重，以记忆和关联的摘要校验续页和异步结果。排除查询日志、召回计数及连续衰减值 |
 | src/recall.js、query.js、ranking.js、vectors.js、rerank.js | 检索编排、查询解析、本地排序、向量处理、重排。网络返回后重新核对权限和候选快照 |
+| src/async.js | 向量和重排请求的取消与监听器释放；向量输入、指纹和字节解码由 vectors.js 统一提供 |
 | src/jobs.js、reminders.js、logs.js | 整理、回忆、提醒投递和日志。清空日志不能删除提醒计划或重置额度 |
 | src/time.js | 北京时间的每日额度、调度、备份和相对日期边界 |
 | ui/dom.js、labels.js | 公共控件、安全文本渲染和显示名称。可写状态与关系由后端单独校验 |
-| ui/library.js、organize.js、graph-layout.js、motion.js | 记忆库与档案、整理入口、星图布局及动效 |
+| ui/library.js、library-shared.js、organize.js、owner.js、avatar.js | 记忆库入口、设备偏好与本地搜索、整理入口、档案及本地头像 |
+| ui/constellation.js、graph-layout.js、motion.js | 星图交互与临时归属线、星座布局、轨道投影与限帧。归属查看不写入事件关系，也不随视角保存 |
 | ui/quality.js、memory-detail.js、library-controls.js | 质量检查、两处共用的详情与纠正、表单及弹层 |
-| ui/admin.js、log-view.js | 设置、升级异常说明、操作日志及重排诊断 |
-| build.mjs | 将 UI 打包到 dist，按工具声明与提示词生成 describe.json |
+| ui/admin.js、settings-form.js、model-settings.js、key-card.js、data-management.js、log-view.js | 设置入口、跨页保存队列、模型配置、密钥绑定、数据管理、操作日志及重排诊断 |
+| build.mjs | 将 UI 打包到 dist，记录 scripts/ui-build.json 输入和产物指纹，按工具声明与提示词生成 describe.json |
 
 新增表时逐项核对清空、导入、导出、历史版本与索引失效路径。旧库迁移不得覆盖已有目标。
 

@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 export async function loadSourcePage(page, names, html, unexpected) {
   const resources = new Map();
   for (const name of new Set(['dom.js', 'labels.js', 'organize.js', 'library-controls.js',
+    'avatar.js', 'owner.js', 'constellation.js', 'library-shared.js',
+    'settings-form.js', 'data-management.js', 'key-card.js', 'model-settings.js',
     'memory-detail.js', 'graph-layout.js', 'log-view.js', ...names])) {
     resources.set('/' + name, await readFile(new URL('../ui/' + name, import.meta.url)));
   }

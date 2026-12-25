@@ -116,6 +116,74 @@ test('only supported trusted events are exposed and writes require the current b
   f.day(); assert.equal(f.status().today,0);
 });
 
+test('organize pauses cost no creates or progress, tracks newly inserted rows and rejects cancelled retries', async t => {
+  const f = fixture(t, { ...enabled, jobCreates: 2 });
+  const store = new Store(f.db, () => f.cfg);
+  f.db.exec('CREATE TABLE writes(ts INTEGER,evidence TEXT,exempt INTEGER)');
+  f.start();
+  const original = '我和主人在山谷木屋一起完成了彩色台灯的设计草图';
+  const rewrite = original + '留念';
+  const cursor = f.add(original), next = f.add(rewrite);
+  const { jobId } = await f.run();
+  f.j.run('pending', { jobId });
+  const w = { running: true, db: f.db, cfg: f.cfg, jobs: f.j, store, host: f.host };
+  const api = tools(w).find(x => x.name === 'public_memory_write');
+  async function write(content, cursor, extra) {
+    const result = await api.handler({ action: 'create', jobId, content, cursor, evidence: content, ...extra });
+    if (result.failed) throw Error(result.text);
+    return JSON.parse(result);
+  }
+  const first = await write(original, cursor);
+  const paused = await write(rewrite, next);
+  assert.equal(paused.saved, false);
+  assert.equal(paused.candidates[0].id, first.id);
+  assert.equal(f.status().pending.creates, 1);
+  assert.equal(f.status().cursor, 0);
+  const retry = { independent: paused.independent };
+  await assert.rejects(write(rewrite, cursor, retry), /原文/);
+  const pending = write(rewrite, next, retry);
+  f.j.run('cancelJob', { jobId });
+  await assert.rejects(pending, /取消|结束|abort/i);
+  await assert.rejects(write(rewrite, next, retry), /jobId/);
+  assert.equal(f.status().cursor, 0);
+  assert.equal(f.status().creates, 1);
+  assert.equal(store.all().length, 1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM writes').get().n, 1);
+});
+
+test('batch edits invalidate the lookup, independent retry consumes one slot and only finish advances', async t => {
+  const f = fixture(t, { ...enabled, jobCreates: 1 });
+  const store = new Store(f.db, () => f.cfg);
+  f.db.exec('CREATE TABLE writes(ts INTEGER,evidence TEXT,exempt INTEGER)');
+  f.start();
+  const original = '去年我们在溪边种下了一排白色的绣球花';
+  const { id } = store.run('create', { content: original }, true);
+  const content = original + '留念';
+  const cursor = f.add(content);
+  const { jobId } = await f.run();
+  f.j.run('pending', { jobId });
+  const api = tools({ running: true, db: f.db, cfg: f.cfg, jobs: f.j, store, host: f.host });
+  const request = { action: 'create', jobId, cursor, content, evidence: content };
+  const write = extra => api.find(x => x.name === 'public_memory_write').handler({ ...request, ...extra });
+  const paused = JSON.parse(await write());
+  assert.equal(paused.saved, false);
+  store.run('update', { id, content: original + '合影' }, true);
+  assert.match((await write({ independent: paused.independent })).text, /失效/);
+  assert.equal(f.status().pending.creates, 0);
+  const fresh = JSON.parse(await write());
+  assert.equal(fresh.candidates[0].id, id);
+  const retry = { independent: fresh.independent };
+  const saved = JSON.parse(await write(retry));
+  assert.ok(saved.id);
+  assert.equal(JSON.parse(await write(retry)).duplicate, true);
+  assert.equal(f.status().pending.creates, 1);
+  assert.equal(f.status().cursor, 0);
+  assert.equal(store.all().length, 2);
+  f.j.run('finish', { jobId });
+  assert.equal(f.status().cursor, cursor);
+  assert.equal(f.status().creates, 1);
+});
+
 test('scheduled jobs are revoked and do not revisit opt-out messages after re-enabling',async t=>{
   const f=fixture(t); f.start();
   f.add('待处理'); const task=await f.tick();

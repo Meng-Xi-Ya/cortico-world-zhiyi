@@ -1,26 +1,12 @@
 import { createHash } from 'node:crypto';
+import { cancellable } from './async.js';
 import { endpoint } from './config.js';
 import { clip } from './query.js';
 
-export const vectorHash = (text) => createHash('sha256').update(text).digest('hex');
+export const vectorHash = (data) => createHash('sha256').update(data).digest('hex');
 export const vectorInput = (m) => clip(m.title + '\n' + m.summary, 1200);
 export const vectorFingerprint = (c) => vectorHash(JSON.stringify([c.provider, c.baseUrl, c.model]));
 export const vectorMinSimilarity = 0.55;
-function cancellable(signal, call) {
-  signal.throwIfAborted();
-  let listener;
-  const interrupted = new Promise((_, reject) => {
-    listener = () => reject(signal.reason);
-    signal.addEventListener('abort', listener, { once: true });
-  });
-  let operation;
-  try {
-    operation = call();
-  } catch (e) {
-    operation = Promise.reject(e);
-  }
-  return Promise.race([interrupted, operation]).finally(() => signal.removeEventListener('abort', listener));
-}
 
 function normalize(v) {
   if (!Array.isArray(v) || !v.length || v.length > 16384 || !v.every(Number.isFinite)) throw Error('invalid');
@@ -105,16 +91,22 @@ export function pruneVectors(db, provider, eligible) {
   return { eligible: eligible.size, indexed: ready.size, pending, dimensions };
 }
 
+// Callers validate the byte length. Respect the view's boundaries and copy only unaligned blobs.
+export function readFloat32Vector(bytes) {
+  const { buffer, byteOffset, byteLength } = bytes;
+  const width = Float32Array.BYTES_PER_ELEMENT;
+  return byteOffset % width
+    ? new Float32Array(buffer.slice(byteOffset, byteOffset + byteLength))
+    : new Float32Array(buffer, byteOffset, byteLength / width);
+}
+
 export function vectorScores(db, provider, q, vector) {
   for (const row of db
     .prepare('SELECT id,hash,vector FROM recall_vectors WHERE provider=?')
     .iterate(provider)) {
     const { vector: bytes } = row;
-    if (bytes.byteLength !== 4 * q.length) continue;
-    // SQLite returns a byte view. Respect its offset/length and copy only unaligned blobs.
-    const v = bytes.byteOffset % 4
-      ? new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
-      : new Float32Array(bytes.buffer, bytes.byteOffset, q.length);
+    if (bytes.byteLength !== Float32Array.BYTES_PER_ELEMENT * q.length) continue;
+    const v = readFloat32Vector(bytes);
     let cos = 0;
     for (let i = 0; i < q.length; i++) cos += q[i] * v[i];
     // Still score every vector, but don't retain scores the ranker cannot use.

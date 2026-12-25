@@ -2,7 +2,7 @@ import { runScan, scanGuard } from './scan.js';
 
 export const THRESHOLD = 0.72;
 export const normalize = (text) => text.normalize('NFKC').toLowerCase();
-const compact = (text) => normalize(text).replace(/[\s\p{P}]/gu, '');
+export const compact = (text) => normalize(text).replace(/[\s\p{P}]/gu, '');
 export const pairKey = (a, b) => (a < b ? `${a}/${b}` : `${b}/${a}`);
 
 function numberFacts(text) {

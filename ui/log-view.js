@@ -1,4 +1,5 @@
 import { el as dom, hint, bar, formatBeijingTime as time, reminderState, reminderReason } from './dom.js';
+import { jobModes, jobStates } from './labels.js';
 
 const textError = (e) => (e instanceof Error ? e.message : '操作失败，请重试');
 const logModes = { hybrid: '混合检索', local: '本地检索', fallback: '已回退本地' };
@@ -16,23 +17,6 @@ const rerankReasons = {
   request: '重排序接口请求失败',
   response: '重排序接口响应无效',
   'data-changed': '检索期间数据已变更',
-};
-const jobModes = {
-  auto: '自动',
-  cognition: '独立认知',
-  main: '主会话',
-  manual: '手动',
-  reflection: '记忆反思',
-  reminisce: '自主回忆',
-};
-const jobStates = {
-  completed: '已完成',
-  pending: '待处理',
-  failed: '失败',
-  reminded: '已提醒',
-  deferred: '已延后',
-  skipped: '已跳过',
-  cancelled: '已取消',
 };
 const logCategories = {
   memory: '记忆', owner: '主人档案', system: '系统', recall: '召回', reminder: '约定提醒', job: '整理',

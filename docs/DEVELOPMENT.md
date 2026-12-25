@@ -1,10 +1,11 @@
 # 开发和验证
 
-在项目根目录使用 Node.js 24+ 和 npm。离线检查无需安装依赖。`npm run verify` 依次执行语法与自描述检查、隐私扫描、离线测试和 npm 包预检。单独运行可用 `npm run check`、`npm run privacy`、`npm test`、`npm run pack:check`。用 `node tests/similarity.mjs --benchmark` 对照密集模板查重的耗时和候选数量。
+在项目根目录使用 Node.js 24+ 和 npm。离线检查无需安装依赖，入口为 `npm run verify`：当前依次执行语法与 `describe.json` 自描述检查（`npm run check`）、隐私扫描（`npm run privacy`）、离线测试（`npm test`）和 npm 包预检（`npm run pack:check`）。`npm test` 运行 `package.json` 中列出的全部离线测试文件，包含星座分布、轨道容量和自转断言，不需要宿主、浏览器或网络。CI（`.github/workflows/ci.yml`）在 Node.js 24 上只运行 `npm run verify`。用 `node tests/similarity.mjs --benchmark` 对照密集模板查重的耗时和候选数量。
 
-完整验证另需安装 Coopanion、Edge 及浏览器测试使用的 Playwright。将 COOPANION_APP 指向宿主的 resources/app 目录。以下 PowerShell 命令在开发副本执行，逐项检查退出状态。
+完整验证另需本机安装 Coopanion、Microsoft Edge 及 `playwright-core`。将 `COOPANION_APP` 指向宿主的 `resources/app` 目录；`npm run build` 通过宿主的 esbuild 生成 `dist/webui.js`、`dist/webui.css` 和 `describe.json`（会更新已提交产物，执行前先核对工作区差异）。浏览器测试直接以模块名导入 `playwright-core`，本仓不声明该依赖，需把它安装到本仓或上层目录的 `node_modules`（例如在本仓执行 `npm install --no-save --no-package-lock playwright-core`，不会改动 `package.json` 或锁文件）。以下 PowerShell 命令在开发副本执行，逐项检查退出状态。
 
 ```powershell
+$env:COOPANION_APP = 'C:\path\to\Coopanion\resources\app'
 npm run build
 npm run verify
 $loader = ([uri](Resolve-Path "$env:COOPANION_APP/node_modules/tsx/dist/loader.mjs").Path).AbsoluteUri
@@ -12,21 +13,28 @@ node --import $loader tests/evidence.mjs
 node --import $loader tests/integration.mjs
 $env:ZHIYI_TEST_UPGRADE_HOST = '1'
 node --import $loader --test --test-isolation=none tests/upgrade.mjs
-node tests/features-browser.mjs --browser
+$env:ZHIYI_TEST_HOST = '1'
+node --import $loader --test --test-isolation=none tests/reminders.mjs
+node tests/features-browser.mjs
+node tests/browser.mjs
 node tests/graph.mjs --browser
 node tests/quality.mjs --browser
 node tests/orbit-browser.mjs
 node tests/tune.mjs --browser
-node tests/browser.mjs
+Remove-Item Env:ZHIYI_TEST_UPGRADE_HOST, Env:ZHIYI_TEST_HOST -ErrorAction SilentlyContinue
 ```
 
-`npm test` 已包含星座分布、轨道容量和自转断言。另用 `70,120,200 | ForEach-Object { $env:STARS=$_; node tests/tune.mjs }` 分档复查，结束后清除 STARS 环境变量。跨时区测试须验证编辑前后原时间戳一致。
+`tests/upgrade.mjs` 和 `tests/reminders.mjs` 的宿主用例分别由 `ZHIYI_TEST_UPGRADE_HOST=1`、`ZHIYI_TEST_HOST=1` 开启；不设置时，两者的离线用例已包含在 `npm test` 中。`tests/browser.mjs`、`tests/orbit-browser.mjs` 与 `tests/tune.mjs --browser` 读取已构建的 `dist/webui.js` 和 `dist/webui.css`，须先构建；`tests/features-browser.mjs`、`tests/graph.mjs --browser` 和 `tests/quality.mjs --browser` 通过 `tests/source-page.mjs` 直接加载 `ui/` 源码，不需要构建。`tests/features-browser.mjs` 和 `tests/orbit-browser.mjs` 无需（也不解析）`--browser`，始终运行浏览器检查。`tests/tune.mjs --browser` 默认 70 条，可用 `STARS` 调整规模。
+
+`npm test` 已包含星座分布、轨道容量和自转断言（`tests/tune.mjs` 的默认 70 条纯逻辑部分）。另用 `70,120,200 | ForEach-Object { $env:STARS=$_; node tests/tune.mjs }` 分档复查，结束后清除 STARS 环境变量；密集星图的浏览器检查需先构建，再运行 `$env:STARS='120'; node tests/tune.mjs --browser`（需 Edge 与 `playwright-core`）。跨时区测试须验证编辑前后原时间戳一致。
 
 补录查询 `find_existing` 续页须保持条件并传 snapshot 和 offset；撤销读写授权后旧请求不能因重新授权而复活。模型和候选确认按记忆对排重，人工详情按方向和类型排重。备份不含提醒计划和提醒日志，恢复或清空后均不可找回。
 
-基线记录包括版本、命令、失败用例名、跳过原因。通过数相同也要核对失败名单。CI 使用已提交的前端产物，修改 UI 后本地重建并复核生成差异。
+基线记录包括版本、命令、失败用例名、跳过原因。通过数相同也要核对失败名单。CI 使用已提交的前端产物。构建会记录 `scripts/ui-build.json`；检查时核对所有实际打包输入、构建脚本、JS/CSS 指纹和六个面板的顺序及挂载入口。不要手改指纹。密集星图用 70、120、200 三档验证重要与珍贵常显、普通悬停显示、事件线保留和拖回最新端后的实际位移。超过 100 颗星或 240 条可见连线时目标刷新率 15 帧/秒，超过 180 颗或 450 条时 10 帧/秒。
 
-检索、推荐与界面基准均使用合成数据。`node tests/recall-benchmark.mjs` 可用 `ZHIYI_BENCH_ROOT` 指定另一个源码根，比较命中指纹与耗时。`node scripts/bench-relations.mjs --quality-only` 对照标注样本，去掉该参数可测多档规模；设置上述变量时会先测试基线。`node scripts/bench-ui.mjs` 测已构建页面，可用 `--project` 切换副本、`--playwright` 指定测试工具目录。不同基准的语料、向量维度、预热次数不同，不混比。
+`node --expose-gc scripts/bench-write.mjs` 使用四档合成内存库，测单次新增及连续整理 16 条（测试将单批新增上限设为 16）。`--long` 加长背景正文；将 `ZHIYI_BENCH_ROOT` 指向旧版并加 `--lookup` 可测逐条显式 `find_existing` 后再写的对照，去掉该选项是旧版不查相似项直接写。计时不包括模型推理；内存为工具返回时的 JS 堆增量采样，不是进程峰值。`node scripts/bench-write-quality.mjs` 比较单次、批次和三字全文预筛选，记录误报与漏报。数据库变更后，确认请求须重校验候选、主条、原话与任务；撤权再恢复不复用旧确认。
+
+检索、推荐与界面基准均使用合成数据。`node tests/recall-benchmark.mjs` 可用 `ZHIYI_BENCH_ROOT` 指定另一个源码根，比较命中指纹与耗时；`ZHIYI_BENCH_MODE` 可选 `local` 或 `hybrid`，`ZHIYI_BENCH_SIZE` 限定单档条数。`node scripts/bench-relations.mjs --quality-only` 对照标注样本，去掉该参数可测多档规模（可用 `--sizes=`、`--samples=` 调整）；设置上述变量时会先测试基线。`node scripts/bench-ui.mjs` 测已构建页面，可用 `--project` 切换副本、`--playwright`（或环境变量 `ZHIYI_PLAYWRIGHT`）指定 `playwright-core` 的所在目录或入口文件，`--source` 改测 `ui/` 源码。不同基准的语料、向量维度、预热次数不同，不混比。
 
 ## 本地检索基线（2026-12-20）
 

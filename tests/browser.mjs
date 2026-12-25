@@ -151,7 +151,9 @@ try{
     if(v!=='graph')continue;
     await p.locator('.sl-graph svg').first().waitFor();
     assert.equal(await p.locator('.sl-core').count(),2);
-    assert.equal(await p.locator('.sl-belongs').count(),7);
+    const membership = p.locator('.sl-belongs');
+    assert.equal(await membership.count(), 4);
+    assert.equal(await p.locator('.sl-edge').count(), 1);
     const motion=p.getByLabel('星图动效',{exact:true});
     const checkMotion=async mode=>p.locator(`.sl-graph[data-motion-effective="${mode}"]`).waitFor();
     await p.emulateMedia({reducedMotion:'no-preference'});
@@ -160,7 +162,33 @@ try{
     await p.emulateMedia({reducedMotion:'no-preference'});await checkMotion('immersive');
     await motion.selectOption('static');await checkMotion('static');await motion.selectOption('gentle');
     await button('播放回看').click();await button('暂停回看').click();await button('回到全部时间').click();
-    for(const core of await p.locator('.sl-core').all()){await core.click();await button('关闭').click()}
+    for (const core of await p.locator('.sl-core').all()) {
+      const self = await core.evaluate(el => el.classList.contains('sl-core-self'));
+      await core.hover();
+      assert.equal(await membership.count(), self ? 7 : 4);
+      assert.equal(await p.locator('.sl-edge').count(), 1);
+      await core.click();
+      await button('关闭').click();
+      await p.mouse.move(0, 0);
+      assert.equal(await membership.count(), 4);
+    }
+    await motion.selectOption('static');
+    const sharedStar = p.locator('.sl-node[aria-label="第一次共同设计记忆库"]');
+    await sharedStar.locator('circle').last().hover();
+    assert.equal(await membership.count(), 4);
+    await sharedStar.locator('circle').last().click();
+    await button('关闭').click();
+    await p.mouse.move(0, 0);
+    assert.equal(await membership.count(), 4);
+    const ownerStar = p.locator('.sl-node[aria-label="偏爱黑白灰的界面"]');
+    await ownerStar.locator('circle').last().hover();
+    assert.equal(await membership.count(), 4);
+    await ownerStar.press('Enter');
+    await button('关闭').click();
+    await motion.focus();
+    await p.mouse.move(0, 0);
+    assert.equal(await membership.count(), 4);
+    await motion.selectOption('gentle');
     if(process.env.SHIYI_PREVIEW)await p.screenshot({path:join(process.env.SHIYI_PREVIEW,'graph.png'),fullPage:true});
     // Headless Edge has no native titlebar; exercise the fallback and host CSS height contract.
     const overlay=p.locator('dialog.sl-graph-overlay[open]'),exit=button('退出全屏');

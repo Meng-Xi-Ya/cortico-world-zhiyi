@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { kinds } from './config.js';
 import { allowed } from './permissions.js';
 import { DAY, beijingDay } from './time.js';
+import { compact as canonical } from './similarity.js';
 
 export { DAY };
 export const tiers = Object.freeze(['normal', 'important', 'precious']);
@@ -57,11 +58,6 @@ function readRows(db, sql, ...args) {
     .all(...args)
     .map((r) => JSON.parse(r.data));
 }
-const canonical = (s) =>
-  s
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s\p{P}]/gu, '');
 const flags = ['locked', 'pinned', 'sensitive', 'localOnly', 'suppressed', 'done'];
 const statuses = ['active', 'candidate', 'conflict', 'superseded', 'archived'];
 const edgeTypes = ['related', 'cause', 'next', 'supersedes', 'conflict', 'supports'];
@@ -209,14 +205,19 @@ function relationPair(from, to) {
   if (!validId(from, 'M') || !validId(to, 'M') || from === to) throw Error('无效的关联端点');
   return from < to ? { from, to } : { from: to, to: from };
 }
+const eventDay = row => row.occurredAt > 0 && row.occurredAt !== row.createdAt ? beijingDay(row.occurredAt) : null;
+export function differentDays(a, b) {
+  const first = eventDay(a), second = eventDay(b);
+  return first !== null && second !== null && first !== second;
+}
 function findDuplicate(db, m, norm = canonical(m.content)) {
-  const date = (row) => row.occurredAt > 0 && row.occurredAt !== row.createdAt ? beijingDay(row.occurredAt) : null;
-  const day = m.historicalEntry || m.backfill ? date(m) : null;
-  return readRows(db, 'SELECT data FROM memories WHERE canonical=? AND id<>?', norm, m.id).find((x) => {
-    if (x.kind !== m.kind || x.subject !== m.subject) return false;
-    const other = date(x);
-    return day === null || other === null || day === other;
-  });
+  const rows = db.prepare('SELECT data FROM memories WHERE canonical=? AND id<>?');
+  for (const { data } of rows.iterate(norm, m.id)) {
+    const x = JSON.parse(data);
+    if (x.kind !== m.kind || x.subject !== m.subject) continue;
+    if ((m.historicalEntry || m.backfill) && differentDays(m, x)) continue;
+    return x;
+  }
 }
 export class Store {
   constructor(db, getConfig) {
@@ -365,6 +366,16 @@ export class Store {
       'INSERT INTO memories VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,canonical=excluded.canonical'
     ).run(row.id, JSON.stringify(row), canonical(row.content));
     return this.view(row);
+  }
+  exactForWrite(input, norm) {
+    return findDuplicate(this.db, { ...input, id: '', historicalEntry: true }, norm);
+  }
+  // Check the optimistic scan revision again under the SQLite writer lock.
+  createChecked(data, verify) {
+    return transaction(this.db, () => {
+      verify();
+      return this.modify('create', data, false);
+    });
   }
   run(action, a = {}, admin = false) {
     if (

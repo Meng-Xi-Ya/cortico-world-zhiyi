@@ -36,7 +36,7 @@
     "build": "node build.mjs",
     "check": "node scripts/check.mjs",
     "privacy": "node scripts/privacy-check.mjs",
-    "test": "node --test tests/store.mjs tests/jobs.mjs tests/graph.mjs tests/quality.mjs tests/similarity.mjs tests/rerank.mjs tests/motion.mjs tests/proactive.mjs tests/recall.mjs tests/upgrade.mjs tests/relations.mjs tests/events.mjs tests/reminders.mjs tests/feature-tools.mjs tests/logs.mjs tests/tune.mjs",
+    "test": "node --test tests/store.mjs tests/jobs.mjs tests/graph.mjs tests/quality.mjs tests/similarity.mjs tests/rerank.mjs tests/motion.mjs tests/proactive.mjs tests/recall.mjs tests/upgrade.mjs tests/relations.mjs tests/events.mjs tests/reminders.mjs tests/feature-tools.mjs tests/logs.mjs tests/tune.mjs tests/vector-shared.mjs",
     "pack:check": "node scripts/verify-package.mjs",
     "verify": "npm run check && npm run privacy && npm test && npm run pack:check"
   },
