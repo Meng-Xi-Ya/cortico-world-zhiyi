@@ -139,6 +139,34 @@ test('parallel update waits for semantic create', async t => {
   assert.equal(store.raw(old.id).content, '新的湖边笔记');
 });
 
+for (const limit of ['maxNewHour', 'maxNewDay']) {
+  test(`exhausted ${limit} blocks create and backfill before local and remote checks`, async t => {
+    const { cfg, store, calls, handler, writes } = await fixture(t);
+    cfg[limit] = 1;
+    store.db.prepare('INSERT INTO writes VALUES(?,?,0)').run(Date.now(), 'used');
+    const lookup = t.mock.method(store, 'exactForWrite');
+    for (const action of ['create', 'backfill']) {
+      const result = await handler({ ...draft, action });
+      assert.equal(result.failed, true);
+      assert.match(result.text, /自主记录额度/);
+    }
+    assert.equal(lookup.mock.callCount(), 0);
+    assert.deepEqual(calls, []);
+    assert.equal(writes(), 1);
+  });
+}
+
+test('queued request sees the last slot taken before calling either model', async t => {
+  const { cfg, calls, handler, server, writes } = await fixture(t);
+  cfg.maxNewHour = 1;
+  server.score = 0.1;
+  const [first, second] = await Promise.all([handler(draft), handler({ ...draft, content: '周末坐火车去外地看朋友' })]);
+  assert.ok(JSON.parse(first).id);
+  assert.match(second.text, /自主记录额度/);
+  assert.deepEqual(calls.map(x => x.stage), ['embed', 'rerank']);
+  assert.equal(writes(), 1);
+});
+
 test('low rerank relevance rejects a strong vector candidate', async t => {
   const { server, create, calls } = await fixture(t);
   server.score = 0.15;

@@ -322,16 +322,25 @@ function enqueue(w, a, run) {
   return result;
 }
 
+function creationQuota(w, a, event, now = Date.now()) {
+  const key = evidenceKey(event);
+  const exempt = !!a.jobId || (a.requested === true && recentEvidenceEvent(event, now) &&
+    !w.db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(key));
+  newMemoryQuota(w, now, exempt);
+  return { now, key, exempt };
+}
+function preflight(w, a, event) {
+  if (a.jobId) w.jobs.checkWriteQuota(a.jobId, 'create');
+  else creationQuota(w, a, event);
+}
+
 function commitWrite(w, a, act, data, gate, canRead, event) {
   let publish;
   const saved = transaction(w.db, () => w.jobs.write(a.jobId, act, () => {
     gate?.verify();
     const creates = act === 'create' || act === 'supersede';
-    const now = Date.now(), key = evidenceKey(event);
     // Check one-time exemptions and quota under the same writer lock as the receipt.
-    const exempt = !!a.jobId || (a.requested === true && recentEvidenceEvent(event, now) &&
-      !w.db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(key));
-    if (creates) newMemoryQuota(w, now, exempt);
+    const { now, key, exempt } = creates ? creationQuota(w, a, event) : {};
     const row = mutate(canRead, () => w.store.modify(act, data, false));
     if (!row.duplicate && creates)
       w.db.prepare('INSERT INTO writes VALUES(?,?,?)').run(now, key, exempt ? 1 : 0);
@@ -387,7 +396,7 @@ async function backfillMemory(w, a, mode, check, previous, signal) {
       if (a.id !== undefined) checkTarget();
     };
     const stamp = proof && evidenceStamp(proof.event, proof.body);
-    const finish = await checkWrite(w, a, stamp, checkScan, previous, signal);
+    const finish = await checkWrite(w, a, stamp, checkScan, previous, signal, () => preflight(w, a, proof?.event));
     checkScan();
     if (stamp) {
       proof = evidenceFor(w.host, a, true);
@@ -514,7 +523,7 @@ async function writeMemory(w, a, act, check, previous, signal) {
   let gate;
   if (act === 'create' && canRead) {
     const stamp = proof && evidenceStamp(proof.event, proof.body);
-    const finish = await checkWrite(w, a, stamp, check, previous, signal);
+    const finish = await checkWrite(w, a, stamp, check, previous, signal, () => preflight(w, a, ev));
     check();
     if (job && jobs.evidence(a.jobId, a.cursor, a.evidence) !== job) throw Error('整理任务已变更');
     if (stamp) {

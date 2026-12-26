@@ -228,7 +228,7 @@ async function semanticRows(w, args, query, eligible, verify, signal) {
 }
 
 // Called after permission and provenance checks. The caller rechecks both after every async boundary.
-export async function checkWrite(w, args, stamp, check, previous, signal) {
+export async function checkWrite(w, args, stamp, check, previous, signal, preflight) {
   const { store, db } = w;
   const read = tracker(db);
   if (previous) {
@@ -237,6 +237,10 @@ export async function checkWrite(w, args, stamp, check, previous, signal) {
     check();
     if (read().version !== version) throw stale();
   }
+  // A completed ticket can only return its existing receipt, never authorize another write.
+  const ticket = pending.get(store)?.get(args.independent);
+  if (args.independent !== undefined && (!ticket || Date.now() >= ticket.until)) throw stale();
+  if (!ticket?.savedId) preflight?.();
   const epoch = read();
   const verify = () => {
     check();

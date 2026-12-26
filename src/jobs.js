@@ -296,14 +296,18 @@ export class Jobs {
       throw Error('只能引用本次整理所提供的可信原文');
     return job;
   }
-  write(jobId, action, fn, afterCommit = publish => publish()) {
-    if (!jobId && !this.inJobScope()) return fn();
+  checkWriteQuota(jobId, action) {
     const job = this.requireWritableJob(jobId);
     const c = this.getConfig(),
       create = Number(action === 'create' || action === 'supersede'),
       update = Number(action !== 'create');
     if (job.creates + create > c.jobCreates || job.updates + update > c.jobUpdates)
       throw Error('本次整理已达到写入上限');
+    return { job, create, update };
+  }
+  write(jobId, action, fn, afterCommit = publish => publish()) {
+    if (!jobId && !this.inJobScope()) return fn();
+    const { job, create, update } = this.checkWriteQuota(jobId, action);
     const result = fn();
     if (!result?.duplicate) {
       const { today, reminisced, reflection, creates, updates } = this.usage();
