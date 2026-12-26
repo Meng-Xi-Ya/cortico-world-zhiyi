@@ -39,6 +39,7 @@ export class Recall {
     this.indexing = false;
     this.lastError = '';
     this.generation = 0;
+    this.configRevision = 0;
     this.inFlight = new Set();
     db.exec(`CREATE TABLE IF NOT EXISTS recall_logs(time INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS recall_log_time ON recall_logs(time);
@@ -110,6 +111,7 @@ export class Recall {
     return latest;
   }
   configChanged() {
+    this.configRevision++;
     if (!allowed(this.getConfig(), 'memoryRead')) {
       for (const controller of this.#toolSearches) controller.abort(new RerankFault('permission'));
     }

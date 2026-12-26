@@ -348,6 +348,10 @@ function eventTarget(w, id, eligible = applicable) {
   return row;
 }
 async function backfillMemory(w, a, mode, check, previous, signal) {
+  const checkTarget = () => {
+    requirePermission(w.cfg, 'memoryManage');
+    if (eventTarget(w, a.id, eventPerspective).locked) throw Error(unreadableOperation);
+  };
   if (a.jobId) throw Error('整理任务不能补录旧事');
   if (!a.content?.trim()) throw Error('请填写记忆正文');
   if (a.relation !== undefined && !a.id) throw Error('请提供同事件主条编号');
@@ -357,8 +361,7 @@ async function backfillMemory(w, a, mode, check, previous, signal) {
   if (a.requested) requireMemoryRequest(proof);
   if (a.id !== undefined) {
     requirePermission(w.cfg, 'memoryRead');
-    requirePermission(w.cfg, 'memoryManage');
-    eventTarget(w, a.id, eventPerspective);
+    checkTarget();
   }
   const data = {
     historicalEntry: true,
@@ -381,7 +384,7 @@ async function backfillMemory(w, a, mode, check, previous, signal) {
     const checkScan = () => {
       check();
       requirePermission(w.cfg, 'memoryRead');
-      if (a.id !== undefined) requirePermission(w.cfg, 'memoryManage');
+      if (a.id !== undefined) checkTarget();
     };
     const stamp = proof && evidenceStamp(proof.event, proof.body);
     const finish = await checkWrite(w, a, stamp, checkScan, previous, signal);
@@ -470,6 +473,16 @@ async function writeMemory(w, a, act, check, previous, signal) {
     throw Error('请填写记忆正文');
   if (act !== 'create' && !a.id) throw Error('缺少目标记忆编号');
   noSecrets([a.title, a.summary, a.content, a.evidence, a.mood, ...(a.tags ?? [])]);
+  if (previous && act !== 'create') {
+    const initial = evidenceFor(host, a, false);
+    const stamp = initial && evidenceStamp(initial.event, initial.body);
+    await previous;
+    check();
+    if (stamp) {
+      const fresh = evidenceFor(host, a, true);
+      if (!sameEvidence(stamp, fresh.event, fresh.body)) throw changedEvidence();
+    }
+  }
   const job = a.jobId ? jobs.evidence(a.jobId, a.cursor, a.evidence) : null;
   const old = act === 'create' ? null : mutate(canRead, () => store.run('read', { id: a.id }));
   if (old && a.subject !== undefined && a.subject !== subjectOf(old))
@@ -669,7 +682,7 @@ async function execute(w, name, a, ctx, audit) {
           requirePermission(w.cfg, 'memoryWrite');
           if (jobs.job !== startedJob || (organizing() && !a.jobId)) throw Error('整理任务已变更');
         }, previous, ctx.signal);
-        return await (act === 'create' ? enqueue(w, a, run) : run());
+        return await enqueue(w, a, run);
       } catch (e) {
         if (e instanceof EvidenceError && ['create', 'backfill'].includes(act) && !a.requested && !a.jobId &&
           hasEvidenceInput(a)) {

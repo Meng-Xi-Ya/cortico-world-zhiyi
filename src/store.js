@@ -87,21 +87,21 @@ function cleanSuggestion(suggestion) {
     createdAt: stamp(suggestion.createdAt),
   };
 }
+export function memoryText(input) {
+  const content = str(input.content ?? '', 16000);
+  if (!content) throw Error('记忆正文不能为空');
+  return { content, title: str(input.title ?? '', 256) || content.slice(0, 40),
+    summary: str(input.summary ?? '', 1200) || content.slice(0, 300) };
+}
 function clean(input) {
-  const m = {};
+  const m = memoryText(input);
   for (const [k, max] of Object.entries({
-    title: 256,
-    summary: 1200,
-    content: 16000,
     mood: 64,
     source: 256,
     evidence: 2000,
     provider: 128,
   }))
     m[k] = str(input[k] ?? '', max);
-  if (!m.content) throw Error('记忆正文不能为空');
-  m.title ||= m.content.slice(0, 40);
-  m.summary ||= m.content.slice(0, 300);
   m.id = input.id;
   if (!validId(m.id, 'M')) throw Error('记忆编号错误');
   m.kind = pick(input.kind, kinds);

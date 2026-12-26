@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { runScan } from './scan.js';
 import { conflict, features, similarity, THRESHOLD } from './similarity.js';
-import { active, differentDays } from './store.js';
+import { active, differentDays, memoryText } from './store.js';
+import { allowed } from './permissions.js';
 import { vectorFingerprint, vectorHash, vectorInput, vectorScores } from './vectors.js';
 import { indexable } from './ranking.js';
 
@@ -19,7 +20,9 @@ function tracker(db) {
     INSERT INTO write_epoch VALUES(0,0);
     CREATE TEMP TRIGGER write_added AFTER INSERT ON main.memories BEGIN
       UPDATE write_epoch SET added=added+1; END;
-    CREATE TEMP TRIGGER write_edited AFTER UPDATE OF canonical ON main.memories BEGIN
+    CREATE TEMP TRIGGER write_edited AFTER UPDATE OF canonical, data ON main.memories
+      WHEN OLD.canonical IS NOT NEW.canonical OR
+        json_remove(OLD.data,'$.lastRecall','$.recallCount') IS NOT json_remove(NEW.data,'$.lastRecall','$.recallCount') BEGIN
       UPDATE write_epoch SET edited=edited+1; END;
     CREATE TEMP TRIGGER write_removed AFTER DELETE ON main.memories BEGIN
       UPDATE write_epoch SET edited=edited+1; END;`);
@@ -108,7 +111,26 @@ export const shareable = m => !m.sensitive && !m.suppressed && !m.localOnly && !
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stable = ({ lastRecall, recallCount, strength, ...row }) => row;
 
-function confirmation(w, args, evidence, rows, same) {
+// Watch only index changes: quota/log writes must not invalidate a confirmation.
+const vectorRevisions = new WeakMap();
+function semanticScope({ db, cfg, recall }, epoch) {
+  if (!vectorRevisions.has(db)) {
+    db.exec(`CREATE TEMP TABLE write_vector_epoch(n INTEGER);
+      INSERT INTO write_vector_epoch VALUES(0);
+      CREATE TEMP TRIGGER write_vector_add AFTER INSERT ON main.recall_vectors BEGIN
+        UPDATE write_vector_epoch SET n=n+1; END;
+      CREATE TEMP TRIGGER write_vector_edit AFTER UPDATE ON main.recall_vectors BEGIN
+        UPDATE write_vector_epoch SET n=n+1; END;
+      CREATE TEMP TRIGGER write_vector_remove AFTER DELETE ON main.recall_vectors BEGIN
+        UPDATE write_vector_epoch SET n=n+1; END;`);
+    vectorRevisions.set(db, db.prepare('SELECT n FROM temp.write_vector_epoch'));
+  }
+  return hash([epoch, vectorRevisions.get(db).get().n, recall.generation, recall.configRevision,
+    cfg.embeddingEnabled, vectorFingerprint(cfg), cfg.rerankEnabled, cfg.rerankUrl, cfg.rerankModel,
+    cfg.rerankCandidates, cfg.rerankLimit]);
+}
+
+function confirmation(w, args, evidence, rows, same, scope) {
   const { independent, ...input } = args;
   if (!rows.length && independent === undefined) return {};
   const tokens = pending.get(w.store) ?? new Map();
@@ -123,16 +145,17 @@ function confirmation(w, args, evidence, rows, same) {
   const permissions = ['memoryRead', 'memoryWrite', ...(args.id ? ['memoryManage'] : [])];
   if (independent !== undefined) {
     const ticket = tokens.get(independent);
-    if (!ticket || ticket.request !== request || ticket.jobId !== w.jobs.job?.id ||
+    if (!ticket || ticket.request !== request || ticket.jobId !== w.jobs?.job?.id ||
       permissions.some(key => ticket.revoked?.[key] !== w.revoked?.[key])) throw stale();
     // A completed ticket is a receipt, not a second authorization (even if the row is deleted).
     if (same && ticket.savedId === same.id) return {};
-    if (ticket.savedId || !rows.length || ticket.digest !== digest) throw stale();
+    if (ticket.savedId || !rows.length || ticket.digest !== digest || ticket.snapshot?.scope !== scope) throw stale();
     return { consume: saved => { ticket.savedId = saved.id; } };
   }
   const token = randomUUID();
   if (tokens.size >= 64) tokens.delete(tokens.keys().next().value);
-  tokens.set(token, { request, digest, revoked: w.revoked, jobId: w.jobs.job?.id, until: now + 10 * 60_000 });
+  const snapshot = scope && { scope, hits: rows.map(({ id, reason }) => ({ id, reason })) };
+  tokens.set(token, { request, digest, snapshot, revoked: w.revoked, jobId: w.jobs?.job?.id, until: now + 10 * 60_000 });
   return { result: {
     ok: true, saved: false, independent: token,
     candidates: rows.map(({ id, title, summary, subject, occurredAt, reason, backfill }) => ({
@@ -143,27 +166,30 @@ function confirmation(w, args, evidence, rows, same) {
   } };
 }
 
+const vectorOnlyMin = 0.94, vectorPoolMin = 0.80, relevanceMin = 0.85;
+const configured = c => allowed(c, 'semantic') && c.baseUrl?.trim() && c.model?.trim() &&
+  (!allowed(c, 'rerank') || (c.rerankUrl?.trim() && c.rerankModel?.trim()));
 // Only query an existing index. No automatic indexing, recall log or recall touches on writes.
 async function semanticRows(w, args, query, eligible, verify, signal) {
   const { recall, db, store } = w, c = { ...w.cfg };
-  if (!recall || !c.embeddingEnabled || !c.memoryRead || !c.memoryWrite ||
+  if (!recall || !configured(c) || !allowed(c, 'memoryRead') || !allowed(c, 'memoryWrite') ||
     args.localOnly || args.sensitive || args.suppressed || args.locked || args.status === 'archived' ||
     (args.expiresAt && args.expiresAt <= Date.now())) return [];
   const provider = vectorFingerprint(c), generation = recall.generation;
   if (!db.prepare('SELECT 1 FROM recall_vectors WHERE provider=? LIMIT 1').get(provider)) return [];
-  const text = vectorInput({ title: args.title || args.content.slice(0, 40), summary: args.summary || args.content.slice(0, 300) });
-  const signals = [signal, w.cancel?.signal, w.jobs.job?.token?.signal].filter(Boolean);
+  const text = vectorInput(memoryText(args));
+  const signals = [signal, w.cancel?.signal, w.jobs?.job?.token?.signal].filter(Boolean);
   const combined = AbortSignal.any(signals);
   let embed, rank, vector;
   const current = () => {
     combined.throwIfAborted();
     recall.current(c, embed);
     if (rank) recall.currentRerank(c, rank);
-    if (generation !== recall.generation || !w.cfg.memoryWrite) throw stale();
+    if (generation !== recall.generation || !allowed(w.cfg, 'memoryWrite')) throw stale();
   };
   try {
     embed = { requiresRead: true, key: recall.getKey?.() ?? '', writeCheck: current };
-    if (c.rerankEnabled) rank = { requiresRead: true, key: recall.getRerankKey?.() ?? '', writeCheck: current };
+    if (allowed(c, 'rerank')) rank = { requiresRead: true, key: recall.getRerankKey?.() ?? '', writeCheck: current };
     [vector] = await recall.embed(c, [text], combined, embed);
     current();
   } catch { return []; }
@@ -172,7 +198,7 @@ async function semanticRows(w, args, query, eligible, verify, signal) {
   vectorScores(db, provider, vector, scores);
   const lookup = db.prepare('SELECT data FROM memories WHERE id=?');
   for (const [id, { cos, hash }] of scores) {
-    if (cos < (rank ? 0.8 : 0.94)) continue;
+    if (cos < (rank ? vectorPoolMin : vectorOnlyMin)) continue;
     const raw = lookup.get(id);
     if (!raw) continue;
     const m = store.view(JSON.parse(raw.data));
@@ -187,12 +213,16 @@ async function semanticRows(w, args, query, eligible, verify, signal) {
       const result = await recall.rerankRequest(c, text, pool.map(({ m }) => vectorInput(m)),
         Math.min(pool.length, c.rerankLimit), combined, rank);
       current();
-      for (const [i, score] of result) pool[i].score = score;
+      // Even one hit needs relevance validation. Raw logits are not comparable to this threshold.
+      for (const [i, score] of result) {
+        if (score < 0 || score > 1) return [];
+        pool[i].score = score;
+      }
     } catch { return []; }
     verify();
     pool.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity));
   }
-  return pool.filter(x => !rank || x.score >= 0.85).slice(0, 3).map(({ m }) => ({
+  return pool.filter(x => !rank || x.score >= relevanceMin).slice(0, 3).map(({ m }) => ({
     ...m, reason: rank ? '向量相近且重排序高分，请核对是否为同一事件' : '向量高度相近，请核对是否为同一事件',
   }));
 }
@@ -233,17 +263,32 @@ export async function checkWrite(w, args, stamp, check, previous, signal) {
     if (rows.length > 3) rows.pop();
   }
   const same = store.exactForWrite({ subject, kind, occurredAt: args.occurredAt, content: args.content }, query.text);
-  const steps = same ? [] : possible(db, args.jobId && w.jobs.job, epoch, query, visit, verify);
+  const steps = same ? [] : possible(db, args.jobId && w.jobs?.job, epoch, query, visit, verify);
   await runScan(steps, { verify }, check);
-  if (!same && !rows.length && w.cfg.embeddingEnabled) {
+  let scope;
+  if (!same && !rows.length && args.independent === undefined && configured(w.cfg) && w.recall) {
     verify();
+    const initial = semanticScope(w, epoch);
     rows.push(...await semanticRows(w, args, query, eligible, verify, signal));
     verify();
+    if (rows.length) scope = initial;
   }
   return () => {
     verify();
+    // Never retry a remote request for a ticket. Rehydrate only live rows, then check the full digest.
+    const snapshot = args.independent && pending.get(store)?.get(args.independent)?.snapshot;
+    if (snapshot && !same) {
+      if (rows.length || !configured(w.cfg) || !w.recall || snapshot.scope !== semanticScope(w, epoch)) throw stale();
+      scope = snapshot.scope;
+      for (const { id, reason } of snapshot.hits) {
+        const m = store.run('read', { id });
+        if (!eligible(m) || !indexable(m)) throw stale();
+        rows.push({ ...m, reason });
+      }
+    }
+    if (scope && scope !== semanticScope(w, epoch)) throw stale();
     if (rows.some(row => !shareable(store.run('read', { id: row.id })))) throw stale();
-    const decision = confirmation(w, args, stamp, rows, same);
+    const decision = confirmation(w, args, stamp, rows, same, scope);
     if (same) return { result: shareable(store.view(same))
       ? { ok: true, duplicate: true, id: same.id, ...(args.id && { attached: false }) } : { ok: true } };
     return { verify, ...decision };

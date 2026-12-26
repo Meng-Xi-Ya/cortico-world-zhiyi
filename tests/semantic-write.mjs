@@ -5,6 +5,16 @@ import { defaults } from '../src/config.js';
 import { Recall } from '../src/recall.js';
 import { Store } from '../src/store.js';
 import { tools } from '../src/tools.js';
+import { checkWrite } from '../src/write-check.js';
+import { vectorInput } from '../src/vectors.js';
+
+test('lightweight benchmark context without cfg uses local checks', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = new Store(db, defaults);
+  const finish = await checkWrite({ db, store }, { content: '轻量上下文测试' }, null, () => {});
+  assert.equal(finish().result, undefined);
+});
 
 const existing = {
   title: '湖边落日', summary: '在湖边散步看日落', content: '傍晚我沿着湖畔散步，看见红日沉入远山。',
@@ -53,8 +63,81 @@ async function fixture(t) {
     return JSON.parse(result);
   };
   const writes = () => db.prepare('SELECT count(*) n FROM writes').get().n;
-  return { cfg, store, old, calls, server, create, writes, recall, handler };
+  return { cfg, store, old, calls, server, create, writes, recall, handler, world };
 }
+
+test('semantic confirmation and receipt use no further requests even with exhausted quota', async t => {
+  const { cfg, calls, create, recall, writes, store, old } = await fixture(t);
+  const { independent } = await create();
+  assert.ok(independent);
+  cfg.dailyRequests = recall.status().today;
+  store.touch([old.id]);
+  const saved = await create({ independent });
+  assert.ok(saved.id);
+  assert.equal((await create({ independent })).duplicate, true);
+  assert.equal(calls.length, 2);
+  assert.equal(writes(), 1);
+});
+
+for (const change of ['index', 'settings', 'model', 'added', 'metadata', 'request']) {
+  test(`changed ${change} rejects semantic ticket without any new requests`, async t => {
+    const { store, recall, cfg, handler, create, calls, writes } = await fixture(t);
+    const { independent } = await create();
+    assert.ok(independent);
+    const input = { ...draft, independent };
+    if (change === 'index') store.db.exec('DELETE FROM recall_vectors');
+    if (change === 'settings') recall.configChanged();
+    if (change === 'model') cfg.rerankModel += '-new';
+    if (change === 'added') store.run('create', { content: '另一条新记录' }, true);
+    if (change === 'metadata') store.db.exec("UPDATE memories SET data=json_set(data,'$.occurredAt',123)");
+    if (change === 'request') input.title += '改';
+    assert.equal((await handler(input)).failed, true);
+    assert.equal(writes(), 0);
+    assert.equal(calls.length, 2);
+  });
+}
+
+test('whitespace defaults match stored vector input, out-of-range logit falls back locally', async t => {
+  const { create, calls, store, server } = await fixture(t);
+  server.score = 9;
+  const result = await create({ title: '   ', summary: '  ', content: '  ' + draft.content.repeat(18) + '  ' });
+  assert.ok(result.id);
+  assert.deepEqual(calls[0].body.input, [vectorInput(store.raw(result.id))]);
+  assert.equal(calls.length, 2);
+});
+
+test('minimal context with no job object supports semantic checks and missing model falls back', async t => {
+  const { world, cfg, calls } = await fixture(t);
+  delete world.jobs;
+  const run = async () => (await checkWrite(world, draft, null, () => {}))();
+  assert.equal((await run()).result.saved, false);
+  cfg.rerankModel = '';
+  assert.equal((await run()).result, undefined);
+  assert.equal(calls.length, 2);
+});
+
+test('queued backfill cannot issue a ticket for a newly locked parent', async t => {
+  const { store, handler, server, cfg } = await fixture(t);
+  cfg.memoryManage = true;
+  const parent = store.run('create', { content: '主条：出门远足' }, true);
+  server.onCall = () => store.db.prepare("UPDATE memories SET data=json_set(data,'$.locked',1) WHERE id=?").run(parent.id);
+  const first = handler(draft);
+  const other = handler({ action: 'backfill', id: parent.id, content: existing.content + '真美。' });
+  await first;
+  const result = await other;
+  assert.equal(result.failed, true);
+  assert.match(result.text, /目标记录/);
+});
+
+test('parallel update waits for semantic create', async t => {
+  const { handler, old, store, server } = await fixture(t);
+  server.score = 0.1;
+  const [insert, update] = await Promise.all([handler(draft), handler({ action: 'update', id: old.id, content: '新的湖边笔记' })]);
+  assert.equal(insert.failed, undefined, insert.text);
+  assert.equal(update.failed, undefined, update.text);
+  assert.equal(store.all().length, 2);
+  assert.equal(store.raw(old.id).content, '新的湖边笔记');
+});
 
 test('low rerank relevance rejects a strong vector candidate', async t => {
   const { server, create, calls } = await fixture(t);
