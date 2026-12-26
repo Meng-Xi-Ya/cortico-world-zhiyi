@@ -104,6 +104,7 @@ export async function prepareDatabase(root) {
   if (existsSync(target) || !existsSync(old)) return target;
   const tmp = target + '.' + randomUUID() + '.tmp';
   const source = new DatabaseSync(old, { readOnly: true });
+  let linking = false;
   try {
     await backup(source, tmp);
     const copy = new DatabaseSync(tmp);
@@ -127,13 +128,17 @@ export async function prepareDatabase(root) {
       copy.close();
     }
     try {
+      linking = true;
       linkSync(tmp, target);
     } catch (error) {
       if (error?.code !== 'EEXIST' || !existsSync(target)) throw error;
       // A parallel migration already committed its verified snapshot. Never replace that target.
     }
   } catch (cause) {
-    throw Error('织忆旧库迁移失败，请保留旧库并检查数据库完整性、磁盘空间和目录权限。', { cause });
+    const reason = linking && ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(cause?.code)
+      ? '无法创建硬链接，请检查目录权限或改用支持硬链接的存储位置。'
+      : '请检查数据库完整性、磁盘空间和目录权限。';
+    throw Error('织忆旧库迁移失败，请保留旧库。' + reason, { cause });
   } finally {
     source.close();
     if (existsSync(tmp)) unlinkSync(tmp);

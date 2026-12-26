@@ -142,8 +142,9 @@ test('organize pauses cost no creates or progress, tracks newly inserted rows an
   const retry = { independent: paused.independent };
   await assert.rejects(write(rewrite, cursor, retry), /原文/);
   const pending = write(rewrite, next, retry);
+  const queued = write(original, cursor);
   f.j.run('cancelJob', { jobId });
-  await assert.rejects(pending, /取消|结束|abort/i);
+  await Promise.all([assert.rejects(pending, /取消|结束|abort/i), assert.rejects(queued, /取消|结束|abort/i)]);
   await assert.rejects(write(rewrite, next, retry), /jobId/);
   assert.equal(f.status().cursor, 0);
   assert.equal(f.status().creates, 1);
@@ -173,6 +174,12 @@ test('batch edits invalidate the lookup, independent retry consumes one slot and
   const fresh = JSON.parse(await write());
   assert.equal(fresh.candidates[0].id, id);
   const retry = { independent: fresh.independent };
+  f.db.exec(`CREATE TRIGGER reject_usage BEFORE INSERT ON job_state BEGIN SELECT RAISE(ABORT,'usage error'); END`);
+  assert.match((await write(retry)).text, /usage error/);
+  assert.equal(f.status().pending.creates, 0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM writes').get().n, 0);
+  assert.equal(store.all().length, 1);
+  f.db.exec('DROP TRIGGER reject_usage');
   const saved = JSON.parse(await write(retry));
   assert.ok(saved.id);
   assert.equal(JSON.parse(await write(retry)).duplicate, true);

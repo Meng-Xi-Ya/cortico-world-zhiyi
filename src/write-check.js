@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { runScan } from './scan.js';
 import { conflict, features, similarity, THRESHOLD } from './similarity.js';
 import { active, differentDays } from './store.js';
+import { vectorFingerprint, vectorHash, vectorInput, vectorScores } from './vectors.js';
+import { indexable } from './ranking.js';
 
 const trackers = new WeakMap();
 const batches = new WeakMap();
@@ -39,6 +41,9 @@ function* possible(db, job, epoch, query, visit, verify) {
   // Dice >= T requires overlap >= T * query.size / (2 - T), even for a perfect subset.
   const minHits = Math.ceil(query.size * THRESHOLD / (2 - THRESHOLD));
   const grams = [...query.grams];
+  // Compact removes punctuation but preserves every normalized digit. Different digits
+  // imply a numeric conflict; equal digits still require full sign/decimal checks.
+  const digits = query.text.replace(/\D+/g, '');
   let index = job && batches.get(job);
   if (job && (!index || index.version !== epoch.version)) {
     index = { version: epoch.version, last: 0, added: -1, chars: 0, count: 0, lengths: new Map() };
@@ -79,7 +84,7 @@ function* possible(db, job, epoch, query, visit, verify) {
     for (const gram of grams) {
       if (canonical.includes(gram)) {
         if (++hits >= minHits) {
-          visit(rowid);
+          if (digits === canonical.replace(/\D+/g, '')) visit(rowid);
           break;
         }
       } else if (++misses > grams.length - minHits) break;
@@ -138,10 +143,71 @@ function confirmation(w, args, evidence, rows, same) {
   } };
 }
 
+// Only query an existing index. No automatic indexing, recall log or recall touches on writes.
+async function semanticRows(w, args, query, eligible, verify, signal) {
+  const { recall, db, store } = w, c = { ...w.cfg };
+  if (!recall || !c.embeddingEnabled || !c.memoryRead || !c.memoryWrite ||
+    args.localOnly || args.sensitive || args.suppressed || args.locked || args.status === 'archived' ||
+    (args.expiresAt && args.expiresAt <= Date.now())) return [];
+  const provider = vectorFingerprint(c), generation = recall.generation;
+  if (!db.prepare('SELECT 1 FROM recall_vectors WHERE provider=? LIMIT 1').get(provider)) return [];
+  const text = vectorInput({ title: args.title || args.content.slice(0, 40), summary: args.summary || args.content.slice(0, 300) });
+  const signals = [signal, w.cancel?.signal, w.jobs.job?.token?.signal].filter(Boolean);
+  const combined = AbortSignal.any(signals);
+  let embed, rank, vector;
+  const current = () => {
+    combined.throwIfAborted();
+    recall.current(c, embed);
+    if (rank) recall.currentRerank(c, rank);
+    if (generation !== recall.generation || !w.cfg.memoryWrite) throw stale();
+  };
+  try {
+    embed = { requiresRead: true, key: recall.getKey?.() ?? '', writeCheck: current };
+    if (c.rerankEnabled) rank = { requiresRead: true, key: recall.getRerankKey?.() ?? '', writeCheck: current };
+    [vector] = await recall.embed(c, [text], combined, embed);
+    current();
+  } catch { return []; }
+  verify();
+  const scores = new Map(), pool = [];
+  vectorScores(db, provider, vector, scores);
+  const lookup = db.prepare('SELECT data FROM memories WHERE id=?');
+  for (const [id, { cos, hash }] of scores) {
+    if (cos < (rank ? 0.8 : 0.94)) continue;
+    const raw = lookup.get(id);
+    if (!raw) continue;
+    const m = store.view(JSON.parse(raw.data));
+    if (!eligible(m) || !indexable(m) || vectorHash(vectorInput(m)) !== hash || conflict(query, features(m), 1)) continue;
+    pool.push({ m, cos });
+    pool.sort((a, b) => b.cos - a.cos || a.m.id.localeCompare(b.m.id));
+    if (pool.length > c.rerankCandidates) pool.pop();
+  }
+  if (!pool.length) return [];
+  if (rank) {
+    try {
+      const result = await recall.rerankRequest(c, text, pool.map(({ m }) => vectorInput(m)),
+        Math.min(pool.length, c.rerankLimit), combined, rank);
+      current();
+      for (const [i, score] of result) pool[i].score = score;
+    } catch { return []; }
+    verify();
+    pool.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity));
+  }
+  return pool.filter(x => !rank || x.score >= 0.85).slice(0, 3).map(({ m }) => ({
+    ...m, reason: rank ? '向量相近且重排序高分，请核对是否为同一事件' : '向量高度相近，请核对是否为同一事件',
+  }));
+}
+
 // Called after permission and provenance checks. The caller rechecks both after every async boundary.
-export async function checkWrite(w, args, stamp, check) {
+export async function checkWrite(w, args, stamp, check, previous, signal) {
   const { store, db } = w;
-  const read = tracker(db), epoch = read();
+  const read = tracker(db);
+  if (previous) {
+    const { version } = read();
+    await previous;
+    check();
+    if (read().version !== version) throw stale();
+  }
+  const epoch = read();
   const verify = () => {
     check();
     const current = read();
@@ -151,13 +217,14 @@ export async function checkWrite(w, args, stamp, check) {
   if (!query.text) throw Error('请填写记忆正文');
   const subject = args.subject ?? 'self', kind = args.kind ?? 'experience';
   const rows = [];
+  const eligible = m => m.subject === subject && m.kind === kind && m.id !== args.id &&
+    !m.eventRoot && shareable(m) && !differentDays(args, m);
   const get = db.prepare('SELECT data FROM memories WHERE rowid=?');
   function visit(id) {
     const raw = get.get(id);
     if (!raw) throw stale();
     const m = store.view(JSON.parse(raw.data));
-    if (m.subject !== subject || m.kind !== kind || m.id === args.id || m.eventRoot || !shareable(m)) return;
-    if (differentDays(args, m)) return;
+    if (!eligible(m)) return;
     const other = features(m);
     const score = similarity(query, other);
     if (score < THRESHOLD || conflict(query, other, score)) return;
@@ -165,9 +232,14 @@ export async function checkWrite(w, args, stamp, check) {
     rows.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
     if (rows.length > 3) rows.pop();
   }
-  const same = store.exactForWrite({ subject, kind, occurredAt: args.occurredAt }, query.text);
+  const same = store.exactForWrite({ subject, kind, occurredAt: args.occurredAt, content: args.content }, query.text);
   const steps = same ? [] : possible(db, args.jobId && w.jobs.job, epoch, query, visit, verify);
   await runScan(steps, { verify }, check);
+  if (!same && !rows.length && w.cfg.embeddingEnabled) {
+    verify();
+    rows.push(...await semanticRows(w, args, query, eligible, verify, signal));
+    verify();
+  }
   return () => {
     verify();
     if (rows.some(row => !shareable(store.run('read', { id: row.id })))) throw stale();

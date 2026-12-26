@@ -115,6 +115,7 @@ export class Recall {
     }
     for (const { config, options, controller, rerank } of this.inFlight) {
       try {
+        options.writeCheck?.();
         if (rerank) this.currentRerank(config, options);
         else this.current(config, options);
       } catch (e) {

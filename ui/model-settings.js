@@ -16,13 +16,13 @@ export async function modelSettings(ctx, page) {
     { add } = editor;
   const connection = page.card('向量检索');
   const vectorSwitch = add(connection, 'embeddingEnabled', '启用向量检索', {
-    description: '更换协议、地址或模型后需重新开启并补齐索引。',
+    description: '也用于 AI 新增、补记和整理查重，可能发送待存标题和摘要（缺省时取正文开头）。更换协议、地址或模型后需重新开启并补齐索引。',
     enableScope: (c, d) =>
       c.baseUrl && c.model && !['provider', 'baseUrl', 'model'].some((k) => d.has(k))
         ? JSON.stringify([c.provider, c.baseUrl, c.model])
         : '',
     confirm:
-      '检索词会发送到所配置的模型接口。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。',
+      '检索词、AI 写入查重的待存标题和摘要（缺省时取正文开头）会发往该接口，可能产生费用。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。',
   });
   const fields = grid(connection);
   add(fields, 'provider', '协议', {
@@ -157,9 +157,9 @@ function rerankSettings(ctx, page, editor) {
   const destination = (cfg) =>
     cfg.rerankUrl && cfg.rerankModel ? JSON.stringify([cfg.rerankUrl, cfg.rerankModel]) : '';
   const rankSwitch = add(body, 'rerankEnabled', '启用重排序', {
-    description: '更换地址或模型后需重新开启，向量检索不受影响。',
+    description: '同时开启向量检索后，AI 写入查重也可能发送待存和候选标题、摘要。更换地址或模型后需重新开启，向量检索不受影响。',
     confirm:
-      '开启后，主动检索词和符合条件的记忆标题、摘要将发往当前已保存的重排序接口。外部服务可能记录输入或产生费用。',
+      '开启后，主动检索词、向量查重时的待存标题和摘要（缺省时取正文开头）及候选标题、摘要可能发往当前重排序接口。外部服务可能记录输入或产生费用。',
     enableScope: (cfg, dirty) => (dirty.has('rerankUrl') || dirty.has('rerankModel') ? '' : destination(cfg)),
   });
   const fields = grid(body);

@@ -356,6 +356,20 @@ test('parallel legacy snapshots, interrupted config commit and restart preserve 
     CREATE TABLE owner_suggestions(id,data); CREATE TABLE meta(k PRIMARY KEY,v); CREATE TABLE edges(src,dst,type);
     INSERT INTO meta VALUES ('test', 'source');`);
   source.close();
+  const bytes = readFileSync(oldPath);
+  const link = fs.linkSync;
+  try {
+    for (const code of ['EPERM', 'ENOTSUP']) {
+      fs.linkSync = () => { throw Object.assign(Error('blocked'), { code }); };
+      syncBuiltinESMExports();
+      await assert.rejects(prepareDatabase(f.dir), /保留旧库.*硬链接/);
+      assert.deepEqual(readFileSync(oldPath), bytes);
+      assert.deepEqual(fs.readdirSync(join(f.dir, 'zhiyi')), []);
+    }
+  } finally {
+    fs.linkSync = link;
+    syncBuiltinESMExports();
+  }
   const [first, second] = await Promise.all([prepareDatabase(f.dir), prepareDatabase(f.dir)]);
   assert.equal(first, second);
   const a = new DatabaseSync(first), b = new DatabaseSync(second);

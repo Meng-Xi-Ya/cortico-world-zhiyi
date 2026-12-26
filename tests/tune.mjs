@@ -91,6 +91,13 @@ if (process.argv.includes('--browser')) {
     const initial = await captions();
     assert(initial >= 15 && initial <= 20);
     const persistent = rows.reduce((n, r) => n + (r.tier === 'normal' ? 0 : r.subject === 'shared' ? 2 : 1), 0);
+    const steady = async () => {
+      const opacity = await p.locator('.sl-belongs:not(.sl-temp)').evaluateAll(items =>
+        items.map(x => Number(getComputedStyle(x).opacity)));
+      assert.equal(opacity.length, persistent);
+      assert(opacity.every(value => value >= 0.085), 'permanent lines retain baseline opacity');
+    };
+    await steady();
     assert.equal(await lines(), persistent);
     assert.equal(await p.locator('.sl-stage ellipse, .sl-orbit').count(), 0);
     assert.equal(await p.locator('.sl-edge').count(), 32);
@@ -101,12 +108,25 @@ if (process.argv.includes('--browser')) {
     await p.getByRole('button', { name: titles[0], exact: true }).focus();
     assert.equal(await lines(), persistent);
     assert(await p.locator('.sl-belongs.sl-lit').count() >= 2);
+    await steady();
     await p.getByRole('button', { name: titles[2], exact: true }).focus();
     assert.equal(await lines(), persistent + 2);
+    await steady();
+    await p.keyboard.press('Shift+Enter');
+    await p.locator('.sl-halo').waitFor({ timeout: 3000 });
+    await p.getByRole('button', { name: '居中', exact: true }).focus();
+    await steady();
+    await p.getByRole('button', { name: titles[2], exact: true }).locator('circle').last().hover();
+    assert.equal(await lines(), persistent + 2);
+    await steady();
+    await p.mouse.move(0, 0);
+    await p.getByRole('button', { name: '重置', exact: true }).click();
+    await p.locator('.sl-halo').waitFor({ state: 'detached', timeout: 3000 });
     await p.getByRole('button', { name: '居中', exact: true }).focus();
     let total = 0;
     for (const core of await p.locator('.sl-core').all()) {
       await core.hover();
+      await steady();
       total += await lines();
     }
     assert.equal(total - persistent, 126 + 2*(size-70));

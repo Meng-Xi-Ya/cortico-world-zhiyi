@@ -1484,6 +1484,7 @@ function mountMotion({
   place,
   paintLabels,
   scope,
+  persistentLinks,
   dragging,
   previous
 }) {
@@ -1496,6 +1497,7 @@ function mountMotion({
   let inView = !win.IntersectionObserver, frame = null, last = null, elapsed = 0, placed = false;
   let observer, layer, glows = [], flows = [], entry = [], presence = null, canPresent = true;
   const listeners = [];
+  const steadyEdges = () => (persistentLinks ?? links.length) + connections.length;
   const watch = (target, name2, fn, options) => {
     if (!target?.addEventListener) return;
     target.addEventListener(name2, fn, options);
@@ -1617,7 +1619,7 @@ function mountMotion({
     placed = false;
   }
   function configure() {
-    const next = modeFor(preference, reduced?.matches, nodes.length, links.length + connections.length, orbital);
+    const next = modeFor(preference, reduced?.matches, nodes.length, steadyEdges(), orbital);
     status.textContent = preference === "static" ? "" : reduced?.matches ? "跟随系统「减少动态效果」" : next === "static" ? "节点或连线较多，已停用动效" : next === "orbit" ? "星图较密，已降低刷新频率，保留旋转" : next === "light" ? "节点或连线较多，仅保留呼吸效果" : "";
     if (effective !== next) {
       stopFrame();
@@ -1684,7 +1686,7 @@ function mountMotion({
       sync();
       return;
     }
-    const heavy = nodes.length > 180 || links.length + connections.length > 450;
+    const heavy = nodes.length > 180 || steadyEdges() > 450;
     const interval = effective === "orbit" ? 1e3 / (heavy ? 10 : 15) : 1e3 / 30;
     if (last === null || now - last >= interval - 1) {
       if (canPresent) {
@@ -1824,6 +1826,7 @@ function parseGraphLayout(raw) {
   try {
     state = typeof raw === "string" && raw.length <= 6e4 ? JSON.parse(raw) : null;
   } catch {
+    state = null;
   }
   const viewport = state?.viewport;
   const pad = Number.isFinite(state?.pad) ? clamp(state.pad, 0, 1400) : 0;
@@ -2289,8 +2292,12 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
   const links = [], membership = svg("g", { "aria-hidden": "true", "pointer-events": "none" });
   field2.append(membership);
   const permanent = (b) => b.m.tier === "important" || b.m.tier === "precious";
-  function addLink(a, b) {
-    const el2 = svg("line", { class: "sl-belongs", "stroke-dasharray": "5 5", stroke: "currentColor" });
+  function addLink(a, b, temp) {
+    const el2 = svg("line", {
+      class: temp ? "sl-belongs sl-temp" : "sl-belongs",
+      "stroke-dasharray": "5 5",
+      stroke: "currentColor"
+    });
     membership.append(el2);
     links.push({ a, b, el: el2 });
   }
@@ -2309,7 +2316,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
         for (const b of nodes) {
           if (permanent(b) || target.id && target.id !== b.m.id) continue;
           if (b.key !== a.key && b.key !== "shared") continue;
-          addLink(a, b);
+          addLink(a, b, true);
         }
       }
     }
@@ -2722,6 +2729,7 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     place,
     paintLabels: captions.paint,
     scope: preferences,
+    persistentLinks: persistentCount,
     dragging: () => !!drag,
     previous
   });
@@ -4641,7 +4649,8 @@ function systemSettings(page, editor) {
   const scheduleFields = grid(
     advanced(schedule, "高级设置 · 整理方式、时段和上限", "指定时刻和休眠区间按北京时间填写。")
   );
-  add(scheduleFields, "jobMode", "整理方式", { choices: Object.entries(jobModes).slice(0, 4) });
+  const organizeModes = ["auto", "cognition", "main", "manual"];
+  add(scheduleFields, "jobMode", "整理方式", { choices: organizeModes.map((key) => [key, jobModes[key]]) });
   add(scheduleFields, "scheduleMode", "时间模式", {
     choices: [
       ["random", "随机间隔"],
@@ -4779,9 +4788,9 @@ async function modelSettings(ctx, page) {
   const editor = await settings(ctx, page), { add } = editor;
   const connection = page.card("向量检索");
   const vectorSwitch = add(connection, "embeddingEnabled", "启用向量检索", {
-    description: "更换协议、地址或模型后需重新开启并补齐索引。",
+    description: "也用于 AI 新增、补记和整理查重，可能发送待存标题和摘要（缺省时取正文开头）。更换协议、地址或模型后需重新开启并补齐索引。",
     enableScope: (c, d) => c.baseUrl && c.model && !["provider", "baseUrl", "model"].some((k) => d.has(k)) ? JSON.stringify([c.provider, c.baseUrl, c.model]) : "",
-    confirm: "检索词会发送到所配置的模型接口。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。"
+    confirm: "检索词、AI 写入查重的待存标题和摘要（缺省时取正文开头）会发往该接口，可能产生费用。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。"
   });
   const fields = grid(connection);
   add(fields, "provider", "协议", {
@@ -4896,8 +4905,8 @@ function rerankSettings(ctx, page, editor) {
   const body = page.card("重排序");
   const destination = (cfg) => cfg.rerankUrl && cfg.rerankModel ? JSON.stringify([cfg.rerankUrl, cfg.rerankModel]) : "";
   const rankSwitch = add(body, "rerankEnabled", "启用重排序", {
-    description: "更换地址或模型后需重新开启，向量检索不受影响。",
-    confirm: "开启后，主动检索词和符合条件的记忆标题、摘要将发往当前已保存的重排序接口。外部服务可能记录输入或产生费用。",
+    description: "同时开启向量检索后，AI 写入查重也可能发送待存和候选标题、摘要。更换地址或模型后需重新开启，向量检索不受影响。",
+    confirm: "开启后，主动检索词、向量查重时的待存标题和摘要（缺省时取正文开头）及候选标题、摘要可能发往当前重排序接口。外部服务可能记录输入或产生费用。",
     enableScope: (cfg, dirty) => dirty.has("rerankUrl") || dirty.has("rerankModel") ? "" : destination(cfg)
   });
   const fields = grid(body);

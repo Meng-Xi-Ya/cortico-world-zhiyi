@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { kinds } from './config.js';
 import { allowed } from './permissions.js';
 import { DAY, beijingDay } from './time.js';
-import { compact as canonical } from './similarity.js';
+import { compact as canonical, conflict, features } from './similarity.js';
 
 export { DAY };
 export const tiers = Object.freeze(['normal', 'important', 'precious']);
@@ -211,11 +211,15 @@ export function differentDays(a, b) {
   return first !== null && second !== null && first !== second;
 }
 function findDuplicate(db, m, norm = canonical(m.content)) {
+  let facts;
   const rows = db.prepare('SELECT data FROM memories WHERE canonical=? AND id<>?');
   for (const { data } of rows.iterate(norm, m.id)) {
     const x = JSON.parse(data);
     if (x.kind !== m.kind || x.subject !== m.subject) continue;
     if ((m.historicalEntry || m.backfill) && differentDays(m, x)) continue;
+    // The legacy index discards punctuation, including decimal points and signs.
+    facts ??= features(m, norm, false);
+    if (conflict(facts, features(x, norm, false), 1)) continue;
     return x;
   }
 }
@@ -369,13 +373,6 @@ export class Store {
   }
   exactForWrite(input, norm) {
     return findDuplicate(this.db, { ...input, id: '', historicalEntry: true }, norm);
-  }
-  // Check the optimistic scan revision again under the SQLite writer lock.
-  createChecked(data, verify) {
-    return transaction(this.db, () => {
-      verify();
-      return this.modify('create', data, false);
-    });
   }
   run(action, a = {}, admin = false) {
     if (

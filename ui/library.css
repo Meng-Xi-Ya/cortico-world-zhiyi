@@ -721,7 +721,9 @@
 .sy .sl-edge.sl-wash {
   opacity: 0.12;
 }
-.sy .sl-belongs.sl-wash {
+/* The wash dimming only applies to hover-added (.sl-temp) membership lines;
+   permanent lines keep their resting opacity in every highlight state. */
+.sy .sl-belongs.sl-wash.sl-temp {
   opacity: 0.025;
 }
 .sy .sl-edge.sl-lit {

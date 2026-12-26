@@ -1240,7 +1240,7 @@
 .sy .sl-edge.sl-wash {
   opacity: 0.12;
 }
-.sy .sl-belongs.sl-wash {
+.sy .sl-belongs.sl-wash.sl-temp {
   opacity: 0.025;
 }
 .sy .sl-edge.sl-lit {

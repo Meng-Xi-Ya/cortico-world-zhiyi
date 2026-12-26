@@ -86,6 +86,7 @@ export function mountMotion({
   place,
   paintLabels,
   scope,
+  persistentLinks,
   dragging,
   previous,
 }) {
@@ -111,6 +112,10 @@ export function mountMotion({
     presence = null,
     canPresent = true;
   const listeners = [];
+  // Hover-added membership lines are a temporary view. Density tiers compare
+  // the permanent membership lines plus event connections only, so hovering a
+  // star can never switch the motion mode or the repaint cadence.
+  const steadyEdges = () => (persistentLinks ?? links.length) + connections.length;
   const watch = (target, name, fn, options) => {
     if (!target?.addEventListener) return;
     target.addEventListener(name, fn, options);
@@ -253,7 +258,7 @@ export function mountMotion({
   }
 
   function configure() {
-    const next = modeFor(preference, reduced?.matches, nodes.length, links.length + connections.length, orbital);
+    const next = modeFor(preference, reduced?.matches, nodes.length, steadyEdges(), orbital);
     status.textContent =
       preference === 'static'
         ? ''
@@ -334,7 +339,7 @@ export function mountMotion({
       sync();
       return;
     }
-    const heavy = nodes.length > 180 || links.length + connections.length > 450;
+    const heavy = nodes.length > 180 || steadyEdges() > 450;
     const interval = effective === 'orbit' ? 1000 / (heavy ? 10 : 15) : 1000 / 30;
     if (last === null || now - last >= interval - 1) {
       if (canPresent) {

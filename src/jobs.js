@@ -82,10 +82,13 @@ export class Jobs {
     const saved = db.prepare('SELECT data FROM job_state WHERE id=1').get();
     this.state = saved ? JSON.parse(saved.data) : { cursor: null, nextAt: null };
   }
-  save(patch) {
+  persist(patch) {
     const state = { ...this.state, ...patch };
     this.db.prepare('INSERT OR REPLACE INTO job_state VALUES(1,?)').run(JSON.stringify(state));
-    this.state = state;
+    return state;
+  }
+  save(patch) {
+    this.state = this.persist(patch);
   }
   log(status, reason, job, trigger) {
     const at = this.now();
@@ -293,7 +296,7 @@ export class Jobs {
       throw Error('只能引用本次整理所提供的可信原文');
     return job;
   }
-  write(jobId, action, fn) {
+  write(jobId, action, fn, afterCommit = publish => publish()) {
     if (!jobId && !this.inJobScope()) return fn();
     const job = this.requireWritableJob(jobId);
     const c = this.getConfig(),
@@ -303,16 +306,19 @@ export class Jobs {
       throw Error('本次整理已达到写入上限');
     const result = fn();
     if (!result?.duplicate) {
-      job.creates += create;
-      job.updates += update;
       const { today, reminisced, reflection, creates, updates } = this.usage();
-      this.save({
+      const state = this.persist({
         day: dayOf(this.now()),
         today,
         reminisced,
         reflection,
         creates: creates + create,
         updates: updates + update,
+      });
+      afterCommit(() => {
+        this.state = state;
+        job.creates += create;
+        job.updates += update;
       });
     }
     return result;

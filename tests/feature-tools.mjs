@@ -48,6 +48,55 @@ function fixture(t, settings = {}) {
 const original = '我和主人在南山小屋一起做了一盏彩色玻璃台灯';
 const rewrite = '我在南山小屋和主人一起做了一盏彩色玻璃台灯';
 
+test('parallel creates and backfills share a queue without losing independent notes', async t => {
+  const { call, store, w } = fixture(t, { maxNewHour: 10, maxNewDay: 10 });
+  const add = content => call('write', 'create', { content });
+  const results = await Promise.all([add('晨间湖边观鸟'), add('下午制作木工模型'),
+    call('write', 'backfill', { content: '周末练习书法' })]);
+  assert.equal(new Set(results.map(x => x.id)).size, 3);
+  const same = await Promise.all([add(original), add(original), add(original)]);
+  assert.equal(same.filter(x => x.duplicate).length, 2);
+  assert.equal(store.all().length, 4);
+  const pending = [add('在港湾拍照'), add('阅读旧书')];
+  w.revoked = { memoryWrite: Symbol() };
+  await Promise.all(pending.map(p => assert.rejects(p, /撤销/)));
+  assert.equal(store.all().length, 4);
+});
+
+test('queued proof is captured at submission and a failed request cannot block the queue', async t => {
+  const { call, push, w, store } = fixture(t, { maxNewHour: 10 });
+  const cursor = push(original);
+  const first = call('write', 'create', { content: '读完散文集' });
+  const next = call('write', 'backfill', { content: original, cursor, evidence: original });
+  const last = call('write', 'create', { content: '参观农业展览' });
+  w.host.store.get(cursor).meta.body += '补充';
+  await Promise.all([first, assert.rejects(next, /核对期间已变化/), last]);
+  assert.equal(store.all().length, 2);
+});
+
+for (const memoryRead of [true, false]) test(`numeric facts survive exact matching, read=${memoryRead}`, async t => {
+  const { call, store } = fixture(t, { memoryRead, maxNewHour: 10, maxNewDay: 10 });
+  for (const [a, b] of [['散步1.5小时', '散步15小时'], ['气温-5度', '气温5度'], ['会议1:23', '会议12:3']]) {
+    store.run('create', { content: a }, true);
+    assert.ok((await call('write', 'create', { content: b })).id);
+    await call('write', 'create', { content: b + '。' });
+  }
+  assert.equal(store.all().length, 6);
+});
+
+test('failed accounting rolls back new rows and leaves confirmation usable', async t => {
+  const { call, store, w } = fixture(t);
+  store.run('create', { content: original }, true);
+  const { independent } = await call('write', 'create', { content: rewrite });
+  w.db.exec(`CREATE TRIGGER reject_write BEFORE INSERT ON writes BEGIN SELECT RAISE(ABORT,'quota error'); END`);
+  const retry = () => call('write', 'create', { content: rewrite, independent });
+  await assert.rejects(retry(), /quota error/);
+  await assert.rejects(call('write', 'backfill', { content: '旧船曾停靠小岛' }), /quota error/);
+  assert.equal(store.all().length, 1);
+  w.db.exec('DROP TRIGGER reject_write');
+  assert.ok((await retry()).id);
+});
+
 test('high similarity pauses before quota, returns at most three minimal candidates and never merges', async t => {
   const { call, store, w } = fixture(t, { maxNewHour: 1 });
   const network = t.mock.method(globalThis, 'fetch', () => { throw Error('unexpected network'); });

@@ -13,7 +13,10 @@ export function parseGraphLayout(raw) {
   let state;
   try {
     state = typeof raw === 'string' && raw.length <= 60000 ? JSON.parse(raw) : null;
-  } catch {}
+  } catch {
+    // A damaged local layout falls back to default positions without touching memories.
+    state = null;
+  }
   const viewport = state?.viewport;
   const pad = Number.isFinite(state?.pad) ? clamp(state.pad, 0, 1400) : 0;
   const points = new Map();

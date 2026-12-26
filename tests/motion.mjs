@@ -62,7 +62,7 @@ function preferences() {
   return {read:key => values.get(key), write:(key,value) => values.set(key,value)};
 }
 
-function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous,orbital=false} = {}) {
+function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous,orbital=false,persistentLinks} = {}) {
   const win = new Events(), doc = new Events(), media = new Events();
   const callbacks = new Map();
   let next = 0, timestamp = 0, observer, dragging = false, placeCalls = 0;
@@ -106,7 +106,7 @@ function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous,or
     }
   }
   place();
-  const dispose = mountMotion({graph,bar,plot,field,nodes,cores,links,connections,place,scope:prefs,dragging:() => dragging,previous});
+  const dispose = mountMotion({graph,bar,plot,field,nodes,cores,links,connections,place,scope:prefs,dragging:() => dragging,previous,persistentLinks});
   const select = note.querySelector('select');
   return {win,doc,media,observer,prefs,graph,plot,field,nodes,cores,links,connections,select,note,dispose,place,
     drag(value) { dragging = value; },
@@ -224,6 +224,51 @@ test('dense orbital views reduce frame rate but preserve orbital time, hover and
     assert.equal(f.scheduled, 0);
     f.dispose();
   }
+});
+
+test('temporary hover lines never shift the 240 and 450 tiers', () => {
+  const moves = (f, frames) => {
+    let count = 0;
+    for (let i = 0; i < frames; i++) {
+      const before = f.nodes[0].el.getAttribute('transform');
+      f.frames(1);
+      if (f.nodes[0].el.getAttribute('transform') !== before) count++;
+    }
+    return count;
+  };
+  const extra = (f, n) => {
+    for (let i = 0; i < n; i++)
+      f.links.push({a: f.cores[0], b: f.nodes[i % f.nodes.length], el: f.doc.createElement('line')});
+  };
+  // Exactly 240 steady edges: one hover line past the boundary must not demote
+  // immersive to orbit, which would clear the flow layer and change the hint.
+  const f = fixture({count: 100, relations: 140, orbital: true, motion: 'immersive', persistentLinks: 100});
+  assert.equal(f.graph.dataset.motionEffective, 'immersive');
+  f.visibility(1); f.frames(2);
+  assert.equal(f.field.querySelector('.sl-motion-layer').children.length, 8);
+  extra(f, 2); f.dispose.linksChanged();
+  assert.equal(f.graph.dataset.motionEffective, 'immersive', 'hover lines must not cross the 240 tier');
+  assert.equal(f.note.querySelector('.sl-sub').textContent, '');
+  assert.equal(f.field.querySelector('.sl-motion-layer').children.length, 8, 'flows survive hover');
+  f.links.pop(); f.links.pop(); f.dispose.linksChanged();
+  assert.equal(f.graph.dataset.motionEffective, 'immersive');
+  f.dispose();
+  // Same guard for the non-orbital 200-edge tier.
+  const g = fixture({count: 84, relations: 116, motion: 'immersive', persistentLinks: 84});
+  assert.equal(g.graph.dataset.motionEffective, 'immersive');
+  extra(g, 1); g.dispose.linksChanged();
+  assert.equal(g.graph.dataset.motionEffective, 'immersive', 'hover lines must not cross the 200 tier');
+  g.dispose();
+  // 450 only throttles the repaint cadence; hover lines must not slow it either.
+  const h = fixture({count: 180, relations: 260, orbital: true, motion: 'immersive', persistentLinks: 180});
+  assert.equal(h.graph.dataset.motionEffective, 'orbit');
+  h.visibility(1);
+  const cadence = moves(h, 8);
+  assert.equal(cadence, 4, '440 steady edges still repaint about every 66ms');
+  extra(h, 15); h.dispose.linksChanged();
+  assert.equal(h.graph.dataset.motionEffective, 'orbit', 'hover lines must not cross the 450 tier');
+  assert.equal(moves(h, 8), cadence, 'hover lines must not slow the repaint cadence');
+  h.dispose();
 });
 
 test('timeline transition uses anonymous dots only and drops all transient DOM', () => {

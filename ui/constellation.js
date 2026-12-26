@@ -210,8 +210,12 @@ export function constellation(
   const links = [], membership = svg('g', { 'aria-hidden': 'true', 'pointer-events': 'none' });
   field.append(membership);
   const permanent = b => b.m.tier === 'important' || b.m.tier === 'precious';
-  function addLink(a, b) {
-    const el = svg('line', { class: 'sl-belongs', 'stroke-dasharray': '5 5', stroke: 'currentColor' });
+  function addLink(a, b, temp) {
+    const el = svg('line', {
+      class: temp ? 'sl-belongs sl-temp' : 'sl-belongs',
+      'stroke-dasharray': '5 5',
+      stroke: 'currentColor',
+    });
     membership.append(el);
     links.push({ a, b, el });
   }
@@ -230,7 +234,7 @@ export function constellation(
         for (const b of nodes) {
           if (permanent(b) || (target.id && target.id !== b.m.id)) continue;
           if (b.key !== a.key && b.key !== 'shared') continue;
-          addLink(a, b);
+          addLink(a, b, true);
         }
       }
     }
@@ -671,6 +675,7 @@ export function constellation(
     place,
     paintLabels: captions.paint,
     scope: preferences,
+    persistentLinks: persistentCount,
     dragging: () => !!drag,
     previous,
   });

@@ -1,5 +1,5 @@
 import { kinds } from './config.js';
-import { active, ownerFields, subjects, tiers } from './store.js';
+import { active, ownerFields, subjects, tiers, transaction } from './store.js';
 import { beijingMidnight } from './time.js';
 import { duplicatePage } from './similarity.js';
 import { allowed, requirePermission } from './permissions.js';
@@ -302,8 +302,44 @@ function newMemoryQuota(w, now, exempt) {
   if (count(now - 3600000) >= w.cfg.maxNewHour || count(beijingMidnight(now)) >= w.cfg.maxNewDay)
     throw Error('已达自主记录额度，请稍后再记录');
 }
-function recordWrite(w, now, key, exempt) {
-  w.db.prepare('INSERT INTO writes VALUES(?,?,?)').run(now, key, exempt ? 1 : 0);
+// Capture proof immediately; only wait before taking the scan snapshot. Even a request
+// rejected before its scan must not allow the next request to overtake the running one.
+const queues = new WeakMap();
+function enqueue(w, a, run) {
+  if (!allowed(w.cfg, 'memoryRead')) return run();
+  const store = w.store;
+  const queue = queues.get(store) ?? { tokens: new Set() };
+  if (a.independent && queue.tokens.has(a.independent)) throw Error('确认正在处理中，请勿重复提交');
+  if (a.independent) queue.tokens.add(a.independent);
+  const previous = queue.tail;
+  const result = run(previous);
+  const tail = Promise.allSettled([previous, result]).then(() => {
+    queue.tokens.delete(a.independent);
+    if (queue.tail === tail) queues.delete(store);
+  });
+  queue.tail = tail;
+  queues.set(store, queue);
+  return result;
+}
+
+function commitWrite(w, a, act, data, gate, canRead, event) {
+  let publish;
+  const saved = transaction(w.db, () => w.jobs.write(a.jobId, act, () => {
+    gate?.verify();
+    const creates = act === 'create' || act === 'supersede';
+    const now = Date.now(), key = evidenceKey(event);
+    // Check one-time exemptions and quota under the same writer lock as the receipt.
+    const exempt = !!a.jobId || (a.requested === true && recentEvidenceEvent(event, now) &&
+      !w.db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(key));
+    if (creates) newMemoryQuota(w, now, exempt);
+    const row = mutate(canRead, () => w.store.modify(act, data, false));
+    if (!row.duplicate && creates)
+      w.db.prepare('INSERT INTO writes VALUES(?,?,?)').run(now, key, exempt ? 1 : 0);
+    return row;
+  }, fn => { publish = fn; }));
+  publish?.();
+  gate?.consume?.(saved);
+  return saved;
 }
 function eventTarget(w, id, eligible = applicable) {
   if (!id?.trim()) throw Error('缺少目标记忆编号');
@@ -311,7 +347,7 @@ function eventTarget(w, id, eligible = applicable) {
   if (!eligible(row) || !unrestricted(row)) throw Error(unreadableOperation);
   return row;
 }
-async function backfillMemory(w, a, mode, check) {
+async function backfillMemory(w, a, mode, check, previous, signal) {
   if (a.jobId) throw Error('整理任务不能补录旧事');
   if (!a.content?.trim()) throw Error('请填写记忆正文');
   if (a.relation !== undefined && !a.id) throw Error('请提供同事件主条编号');
@@ -348,7 +384,7 @@ async function backfillMemory(w, a, mode, check) {
       if (a.id !== undefined) requirePermission(w.cfg, 'memoryManage');
     };
     const stamp = proof && evidenceStamp(proof.event, proof.body);
-    const finish = await checkWrite(w, a, stamp, checkScan);
+    const finish = await checkWrite(w, a, stamp, checkScan, previous, signal);
     checkScan();
     if (stamp) {
       proof = evidenceFor(w.host, a, true);
@@ -365,15 +401,10 @@ async function backfillMemory(w, a, mode, check) {
     data.eventRoot = a.id;
     data.eventRelation = a.relation ?? 'supplement';
   }
-  const now = Date.now(),
-    key = evidenceKey(proof?.event),
-    exempt = a.requested === true && recentEvidenceEvent(proof?.event, now) &&
-      !w.db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(key);
-  newMemoryQuota(w, now, exempt);
   if (proof) {
     data.evidence = proof.excerpt;
     data.provider = proof.event.source;
-    data.source = '可信原话补记 · ' + key;
+    data.source = '可信原话补记 · ' + evidenceKey(proof.event);
     data.status = a.status;
     if (a.status) data.confidence = 0.35;
     if (a.requested && !data.tier) data.tier = 'important';
@@ -381,13 +412,11 @@ async function backfillMemory(w, a, mode, check) {
     data.backfill = true;
   }
   const canRead = allowed(w.cfg, 'memoryRead');
-  const saved = mutate(canRead, () => gate ? w.store.createChecked(data, gate.verify) : w.store.run('create', data));
-  gate?.consume?.(saved);
+  const saved = commitWrite(w, a, 'create', data, gate, canRead, proof?.event);
   if (saved.duplicate) {
     if (!canRead || !shareable(saved)) return { ok: true };
     return { ok: true, duplicate: true, id: saved.id, ...(a.id && { attached: false }) };
   }
-  recordWrite(w, now, key, exempt);
   if (saved.kind === 'commitment') w.reminders?.changed();
   return {
     ok: true,
@@ -432,8 +461,8 @@ function confirmBackfill(w, a, old) {
   if (saved.kind === 'commitment') w.reminders?.changed();
   return { ok: true, id: old.id, uncertain: false };
 }
-async function writeMemory(w, a, act, check) {
-  const { db, store, cfg, host, jobs } = w;
+async function writeMemory(w, a, act, check, previous, signal) {
+  const { store, cfg, host, jobs } = w;
   const canRead = allowed(cfg, 'memoryRead'),
     explicit = a.requested === true;
   if (a.jobId && a.requested) throw Error('整理任务不能使用用户要求额度');
@@ -472,7 +501,7 @@ async function writeMemory(w, a, act, check) {
   let gate;
   if (act === 'create' && canRead) {
     const stamp = proof && evidenceStamp(proof.event, proof.body);
-    const finish = await checkWrite(w, a, stamp, check);
+    const finish = await checkWrite(w, a, stamp, check, previous, signal);
     check();
     if (job && jobs.evidence(a.jobId, a.cursor, a.evidence) !== job) throw Error('整理任务已变更');
     if (stamp) {
@@ -484,19 +513,7 @@ async function writeMemory(w, a, act, check) {
   }
   // A dated occurrence on a different Beijing day stays distinct even without read permission.
   if (act === 'create' && data.occurredAt) data.historicalEntry = true;
-  const now = Date.now();
-  // Historical cursors remain valid evidence, but only a fresh request can
-  // bypass the new-memory quota, even after maintenance prunes the write log.
-  const exempt =
-    explicit &&
-    recentEvidenceEvent(ev, now) &&
-    !db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(eventKey);
-  if (!a.jobId && ['create', 'supersede'].includes(act)) newMemoryQuota(w, now, exempt);
-  const m = jobs.write(a.jobId, act, () => mutate(canRead, () =>
-    gate ? store.createChecked(data, gate.verify) : store.run(act, data)));
-  gate?.consume?.(m);
-  if (!m.duplicate && ['create', 'supersede'].includes(act))
-    recordWrite(w, now, eventKey, exempt || !!a.jobId);
+  const m = commitWrite(w, a, act, data, gate, canRead, ev);
   if (!m.duplicate && (m.kind === 'commitment' || old?.kind === 'commitment')) w.reminders?.changed();
   if (m.duplicate) return canRead && shareable(m) ? { ok: true, duplicate: true, id: m.id } : { ok: true };
   return ['create', 'supersede'].includes(act) ? { ok: true, id: m.id } : { ok: true };
@@ -642,16 +659,17 @@ async function execute(w, name, a, ctx, audit) {
             if (organizing()) throw Error('整理任务不能补录旧事');
           };
           check();
-          return await backfillMemory(w, a, mode, check);
+          return await enqueue(w, a, previous => backfillMemory(w, a, mode, check, previous, ctx.signal));
         }
         if (a.jobId) requirePermission(cfg, 'memoryRead');
         if (organizing() && !a.jobId) throw Error('请先读取整理任务并使用对应的 jobId');
-        return await writeMemory(w, a, act, () => {
+        const run = previous => writeMemory(w, a, act, () => {
           checkScan();
           checkRevocation('memoryWrite');
           requirePermission(w.cfg, 'memoryWrite');
           if (jobs.job !== startedJob || (organizing() && !a.jobId)) throw Error('整理任务已变更');
-        });
+        }, previous, ctx.signal);
+        return await (act === 'create' ? enqueue(w, a, run) : run());
       } catch (e) {
         if (e instanceof EvidenceError && ['create', 'backfill'].includes(act) && !a.requested && !a.jobId &&
           hasEvidenceInput(a)) {

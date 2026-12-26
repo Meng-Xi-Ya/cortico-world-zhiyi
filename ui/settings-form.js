@@ -305,7 +305,8 @@ export function systemSettings(page, editor) {
   const scheduleFields = grid(
     advanced(schedule, '高级设置 · 整理方式、时段和上限', '指定时刻和休眠区间按北京时间填写。')
   );
-  add(scheduleFields, 'jobMode', '整理方式', { choices: Object.entries(jobModes).slice(0, 4) });
+  const organizeModes = ['auto', 'cognition', 'main', 'manual'];
+  add(scheduleFields, 'jobMode', '整理方式', { choices: organizeModes.map(key => [key, jobModes[key]]) });
   add(scheduleFields, 'scheduleMode', '时间模式', {
     choices: [
       ['random', '随机间隔'],
