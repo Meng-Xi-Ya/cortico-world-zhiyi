@@ -25,6 +25,10 @@ const root = (m) => !m.eventRoot || m.eventRoot === m.id;
 const visible = (m) => root(m) && !m.sensitive && !m.localOnly && !m.suppressed;
 const discoverable = (m) => visible(m) && active(m);
 
+export function reviewableMemory(m) {
+  return discoverable(m) && !m.locked && m.tier !== 'precious';
+}
+
 function validateOptions(a) {
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw Error('关联查询参数无效');
   const { limit = 5, offset = 0, snapshot } = a;
@@ -151,6 +155,33 @@ function sharedSample(a, b) {
     if (shared.length === 3) break;
   }
   return shared.join('、');
+}
+
+// Reuse the recommendation's concrete text cues for a known batch, without scanning all pairs.
+export function reviewProfile(m) {
+  const a = profile(m);
+  a.keyWords = new Set([...a.bodyWords, ...words(m.title)].filter((word) => !routine.has(word)));
+  a.keyTags = new Set([...a.tags].filter((tag) => !routine.has(tag)));
+  return a;
+}
+
+export function reviewAffinity(a, b) {
+  const details = countShared(a.keyWords, b.keyWords);
+  const grams = countShared(a.body.grams, b.body.grams);
+  return evidence(a, b, details, grams, false, true);
+}
+
+export function reviewTopics(a, b, eventText) {
+  const details = countShared(a.keyWords, b.keyWords);
+  const grams = countShared(a.body.grams, b.body.grams);
+  const tags = [...a.keyTags].filter((tag) => b.keyWords.has(tag) || eventText.includes(tag));
+  const open = a.m.kind === 'commitment' && !a.m.done;
+  if (details < 2 && grams < 5 && !(details && (open || tags.length)) && !(open && tags.length)) return;
+  const words = sharedSample(a.keyWords, b.keyWords) || tags.slice(0, 3).join('、');
+  return {
+    score: (open ? 20 : 0) + details * 8 + Math.min(grams, 8) * 2 + tags.length * 6,
+    reason: `${open ? '未完成约定' : '本批话题'}：${words || '共有正文片段'}`,
+  };
 }
 
 // Read the existing Recall cache without running status/prune, indexing, or any remote call.
@@ -400,6 +431,122 @@ export async function relationCandidates(w, a = {}, check = () => {}) {
   check();
   const end = options.offset + items.length;
   return guard.finish({ items, total, next: end < total ? end : null, semanticCount: vectors.size });
+}
+
+export async function jobRelationCandidates(w, job, check = () => {}) {
+  check();
+  const { store } = w;
+  const db = store.db;
+  const version = () => JSON.stringify(db.prepare('SELECT total_changes(), (SELECT data_version FROM pragma_data_version)').get());
+  const stamp = version();
+  const resume = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    check();
+    if (stamp !== version()) throw Error('记忆已变化，请重新回顾');
+  };
+  const byId = new Map();
+  const page = db.prepare('SELECT rowid,data FROM memories WHERE rowid>? ORDER BY rowid LIMIT 128');
+  let cursor = 0;
+  for (;;) {
+    const rows = page.all(cursor);
+    for (const row of rows) {
+      const m = JSON.parse(row.data);
+      if (discoverable(m) && !m.locked) byId.set(m.id, m);
+      cursor = row.rowid;
+    }
+    if (rows.length < 128) break;
+    await resume();
+  }
+  const { edges, ignored, vectors } = relatedState(store, [...byId.values()], true);
+  const blocked = new Set([...edges, ...ignored].map(e => pairKey(e.from, e.to)));
+  const anchorIds = [...(job.touchedIds ?? [])].filter(id => byId.has(id));
+  const eventText = (job.events ?? []).map(e => e.text).join('\n');
+  const topic = reviewProfile({ title: '', content: eventText, tags: [] });
+  const prepareItem = m => ({ ...reviewProfile(m), vector: vectors.get(m.id) });
+  const batch = anchorIds.map(id => prepareItem(byId.get(id)));
+  const pairs = [], oldScores = new Map();
+  let deadline = performance.now() + 5;
+  for (const m of byId.values()) {
+    if (performance.now() >= deadline) {
+      await resume();
+      deadline = performance.now() + 5;
+    }
+    if (anchorIds.includes(m.id)) continue;
+    const available = batch.filter(a => !blocked.has(pairKey(a.m.id, m.id)));
+    if (batch.length && !available.length) continue;
+    const item = prepareItem(m);
+    const hit = reviewTopics(item, topic, eventText);
+    if (hit) oldScores.set(m.id, { score: hit.score, reasons: [hit.reason] });
+    for (const anchor of available) {
+      const pair = reviewAffinity(item, anchor);
+      if (!pair) continue;
+      pairs.push(pair);
+      oldScores.set(m.id, { score: 100 + (hit?.score ?? 0), reasons: pair.reasons });
+    }
+  }
+  check();
+  const MAX_OLD = 8;
+  const oldIds = [...oldScores.entries()]
+    .sort((a, b) => b[1].score - a[1].score || byText(a[0], b[0]))
+    .slice(0, MAX_OLD)
+    .map(([id]) => id);
+
+  const project = (m, reasons = []) => ({
+    id: m.id,
+    title: m.title,
+    summary: m.summary?.slice(0, 300),
+    content: m.content.slice(0, 1200),
+    subject: m.subject ?? 'self',
+    kind: m.kind,
+    tags: m.tags,
+    occurredAt: m.occurredAt || null,
+    done: !!m.done,
+    ...(reasons.length ? { reasons } : {}),
+  });
+
+  const anchors = anchorIds.map((id) => project(byId.get(id)));
+  const items = oldIds.map((id) => project(byId.get(id), oldScores.get(id)?.reasons ?? []));
+  const visibleIds = new Set([...anchorIds, ...oldIds]);
+  const filteredPairs = pairs.filter((p) => visibleIds.has(p.from) && visibleIds.has(p.to));
+  // Surface matching unlinked pairs between batch anchors and selected old memories if not already listed.
+  const seenPairs = new Set(filteredPairs.map((p) => pairKey(p.from, p.to)));
+  for (const oldId of oldIds) {
+    for (const anchorId of anchorIds) {
+      const key = pairKey(anchorId, oldId);
+      if (blocked.has(key) || seenPairs.has(key)) continue;
+      seenPairs.add(key);
+      filteredPairs.push({
+        from: oldId,
+        to: anchorId,
+        type: 'related',
+        reasons: oldScores.get(oldId)?.reasons ?? ['与本批经历话题相关'],
+        fromTitle: byId.get(oldId).title,
+        toTitle: byId.get(anchorId).title,
+      });
+    }
+  }
+  const stamps = new Map();
+  for (const id of visibleIds) stamps.set(id, endpointStamp(byId.get(id)));
+  return {
+    anchors,
+    items,
+    pairs: filteredPairs.slice(0, 20),
+    checked: items.length,
+    visibleIds,
+    stamps,
+    semanticCount: vectors.size,
+  };
+}
+
+export function endpointStamp(m) {
+  return createHash('sha256').update(JSON.stringify([
+    m.id, m.updatedAt, m.title, m.summary, m.content, m.status, m.kind, m.subject,
+    m.occurredAt, m.done, m.locked, m.sensitive, m.localOnly, m.suppressed, m.eventRoot ?? '',
+  ])).digest('hex');
+}
+
+export function discoverableMemory(m) {
+  return discoverable(m);
 }
 
 export function ignoreRelation(w, a = {}) {

@@ -557,6 +557,7 @@ function createLibraryDetail(ctx, {
           () => memoryDetail(other.id)
         )
       );
+      if (edge.jobId && edge.reason) row.append(el("span", "sl-sub", `整理连线 · ${edge.reason}`));
       if (edge.type !== "supersedes" && !m.locked && !other.locked)
         row.append(btn("解除", () => mutate("unlink", edge, () => memoryDetail(id), "已解除关联")));
       if (edge.type !== "supersedes" && !previewed.has(other.id)) {
@@ -2828,7 +2829,13 @@ function localSearch(field2, results, apply, invalidate = () => {
 // ui/organize.js
 var jobTrigger = { manual: "手动整理", scheduled: "定时整理" };
 var jobOutcome = (r) => [jobStates[r.status] ?? r.status, r.reason].filter(Boolean).join(" · ");
-var jobCounts = (r) => `来源 ${r.count ?? "—"} · 新增 ${r.creates ?? "—"} · 修订 ${r.updates ?? "—"}`;
+var jobCounts = (r) => [
+  `来源 ${r.count ?? "—"}`,
+  `新增 ${r.creates ?? "—"}`,
+  `修订 ${r.updates ?? "—"}`,
+  Number.isFinite(r.checked) && `回顾 ${r.checked}`,
+  Number.isFinite(r.links) && `连线 ${r.links}`
+].filter(Boolean).join(" · ");
 function organization(ctx, inactive) {
   const dialog = el("dialog", "sl-dialog");
   dialog.setAttribute("aria-label", "记忆整理");
@@ -2910,9 +2917,9 @@ function organization(ctx, inactive) {
     const job = s?.pending;
     if (confirmationId && confirmationId !== job?.id) showCancelQuestion();
     run.disabled = !s || !!job || !!s.busy || running || cancelling;
-    cancel.hidden = !job?.id;
+    cancel.hidden = !job?.id || !!job.reflection;
     cancel.disabled = cancelling;
-    state.textContent = message ?? (job ? ["进行中", jobTrigger[job.trigger], jobModes[job.mode], jobCounts(job), job.reflection && "含反思"].filter(Boolean).join(" · ") : s?.busy ? "主会话或整理任务忙碌中。" : "当前没有进行中的整理任务。");
+    state.textContent = message ?? (job ? ["进行中", job.reflection ? "每日反思" : jobTrigger[job.trigger], jobModes[job.mode], jobCounts(job)].filter(Boolean).join(" · ") : s?.busy ? "主会话或整理任务忙碌中。" : "当前没有进行中的整理任务。");
     const nextAt = s && (Object.hasOwn(s, "organizeNextAt") ? s.organizeNextAt : s.nextAt);
     next.textContent = s ? `下次定时整理：${formatBeijingTime(nextAt, "未安排")}${nextAt ? "（北京时间）" : ""}` : "";
     usage.textContent = s ? [
@@ -2927,7 +2934,7 @@ function organization(ctx, inactive) {
     const key = JSON.stringify(rows);
     if (key === logsKey) return;
     logsKey = key;
-    const result = rows.find((row) => row.status !== "pending");
+    const result = rows.find((row) => row.status !== "pending" && !row.action?.endsWith("Reflection"));
     latest.hidden = !result;
     latest.textContent = result ? `最近结果：${jobOutcome(result)}` : "";
   }
@@ -4160,6 +4167,8 @@ var logActions = {
   organize: "整理",
   manualOrganize: "手动整理",
   scheduledOrganize: "定时整理",
+  manualReflection: "手动反思",
+  scheduledReflection: "定时反思",
   runNow: "手动整理",
   cancelJob: "取消整理",
   reminisce: "自主回忆",
@@ -4350,7 +4359,9 @@ function operationRow(ctx, row, current) {
       Number.isFinite(data.count) ? `来源 ${data.count} 条` : "",
       Number.isFinite(data.creates) ? `新增 ${data.creates} 条` : "",
       Number.isFinite(data.updates) ? `修订 ${data.updates} 条` : "",
-      data.reflection && "含反思"
+      Number.isFinite(data.reviewed) ? `回顾 ${data.reviewed} 条` : "",
+      Number.isFinite(data.links) ? `连线 ${data.links} 条` : "",
+      data.reflection && !row.action?.endsWith("Reflection") && "含反思"
     ];
     if (fields.some(Boolean)) details.append(hint(fields.filter(Boolean).join(" · ")));
   }
@@ -4602,7 +4613,81 @@ function featureState(editor, parent, key, label2, requirements) {
   update(editor.saved);
   editor.after.push(update);
 }
-function systemSettings(page, editor) {
+function statusReader(ctx, page, method, show, fail) {
+  let version = 0;
+  return async () => {
+    if (page.dead) return false;
+    const request = ++version;
+    let timer;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error("读取超时")), 8e3);
+      });
+      const data = await Promise.race([ctx.call(method, {}), deadline]);
+      if (page.dead || request !== version) return false;
+      show(data);
+      return true;
+    } catch {
+      if (!page.dead && request === version) fail();
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+function reflectionCard(ctx, page, editor) {
+  const box2 = page.card("每日反思", "独立回顾当天经历，手动与定时每天共可成功一次。需读取记忆，保存还需写入权限。");
+  const fields = grid(box2);
+  fields.classList.add("sa-compact");
+  editor.add(fields, "dailyReflectionEnabled", "启用每日反思", {
+    confirm: "每日按北京时间独立调用模型回顾当天的对话和记忆，可能产生费用。"
+  });
+  const state = hint("正在读取反思状态…");
+  const today = hint("");
+  const summary = el("details");
+  const body = hint("");
+  summary.append(el("summary", "", "反思总结"), body);
+  summary.hidden = true;
+  state.setAttribute("role", "status");
+  const refresh = statusReader(ctx, page, "reflectionStatus", (s) => {
+    today.textContent = s.pending ? "反思中" : s.completedToday ? "今日已完成" : "今日未完成";
+    const next = formatBeijingTime(s.nextAt, "未安排", "minutes");
+    const date = formatBeijingTime(Date.now(), "", "minutes").slice(0, -5).trim();
+    state.textContent = `新增 ${s.createsToday}/${s.createLimit} · 下次反思 ${next.replace(date, "今日")}`;
+    const outcome = s.lastReason || jobStates[s.lastStatus] || s.lastStatus;
+    if (outcome) state.textContent += ` · 最近结果：${outcome}`;
+    if (body.textContent !== s.lastSummary) summary.open = false;
+    body.textContent = s.lastSummary || "";
+    summary.hidden = !s.lastSummary;
+  }, () => {
+    today.textContent = "";
+    summary.hidden = true;
+    state.textContent = "读取反思状态失败，请刷新重试。";
+  });
+  const run = page.action("立即反思", async () => {
+    await editor.settled();
+    if (page.dead) return;
+    try {
+      const result = await ctx.call("runReflection", {});
+      return [jobStates[result.status] ?? result.status, result.reason].filter(Boolean).join(" · ");
+    } finally {
+      await refresh();
+    }
+  }, { inlineLabel: "确认反思", message: "将调用模型，可能产生费用。" });
+  const actions = bar(run, today);
+  actions.classList.add("sa-reflection-actions");
+  fields.append(actions);
+  const options = grid(advanced(box2, "高级设置 · 反思时间和新增上限"));
+  editor.add(options, "reflectionTime", "反思时间（北京时间）", { placeholder: "22:00", maxLength: 5 });
+  number(editor.add, options, "reflectionCreates", "每日反思新增上限", 1, 2);
+  fields.after(state);
+  box2.append(summary);
+  editor.after.push((_, key) => {
+    if (key === "dailyReflectionEnabled" || key.startsWith("reflection") || key === "memoryRead" || key === "memoryWrite") void refresh();
+  });
+  return refresh;
+}
+function systemSettings(page, editor, ctx) {
   const { add } = editor;
   if (editor.saved.migrationWarning) page.card("升级设置提示", editor.saved.migrationWarning);
   const permissionCard = page.card(
@@ -4632,23 +4717,26 @@ function systemSettings(page, editor) {
   number(add, writing, "maxNewDay", "每日新增上限", 1, 1e4);
   const schedule = page.card(
     "定时整理",
-    "仅在有新内容时处理增量经历。定时整理需开启「读取记忆」，新增或修订还需开启「写入记忆」。关闭定时整理后，仍可在记忆库手动整理。"
+    "有新经历时整理。关闭定时后仍可在记忆库手动整理。两种方式均需读取权限，新增或修订需写入权限，连线需管理权限。"
   );
   const plan = grid(schedule);
   add(plan, "scheduleEnabled", "启用定时整理");
-  add(plan, "reflectionEnabled", "每日反思（最多一次）");
   const scheduleRequirements = [
     ["memoryRead", "读取记忆"],
     ["scheduleEnabled", "定时整理"]
   ];
-  featureState(editor, schedule, "schedule", "定时整理", scheduleRequirements);
-  featureState(editor, schedule, "scheduleWrite", "定时整理写入", [
+  const states2 = el("div", "sa-job-states");
+  plan.append(states2);
+  featureState(editor, states2, "schedule", "定时整理", scheduleRequirements);
+  featureState(editor, states2, "scheduleWrite", "定时整理写入", [
     ...scheduleRequirements,
     ["memoryWrite", "写入记忆"]
   ]);
+  featureState(editor, states2, "jobLinks", "整理连线", [["memoryRead", "读取记忆"], ["memoryManage", "管理记忆"]]);
   const scheduleFields = grid(
     advanced(schedule, "高级设置 · 整理方式、时段和上限", "指定时刻和休眠区间按北京时间填写。")
   );
+  scheduleFields.classList.add("sa-compact");
   const organizeModes = ["auto", "cognition", "main", "manual"];
   add(scheduleFields, "jobMode", "整理方式", { choices: organizeModes.map((key) => [key, jobModes[key]]) });
   add(scheduleFields, "scheduleMode", "时间模式", {
@@ -4665,6 +4753,8 @@ function systemSettings(page, editor) {
   number(add, scheduleFields, "dailyJobs", "每日整理上限", 1, 100);
   number(add, scheduleFields, "jobCreates", "单次新增上限", 1, 100);
   number(add, scheduleFields, "jobUpdates", "单次修订上限", 1, 100);
+  number(add, scheduleFields, "jobLinks", "单次连线上限", 1, 3);
+  const refreshReflection = reflectionCard(ctx, page, editor);
   const reminisce = page.card(
     "自主回忆",
     "读取记忆与自主回忆须同时开启。候选在本地筛选，结果留给后续会话参考，织忆不会主动向外部渠道发送。"
@@ -4699,7 +4789,7 @@ function systemSettings(page, editor) {
   number(add, revisitLimits, "reminisceRepeatDays", "同一条记忆去重（天）", 0, 3650);
   const recallCard = page.card(
     "记忆注入",
-    "环境提示词重建时加入置顶摘要，交接后最多提醒 3 条未完成约定。关闭不会撤回已进入上下文的内容。不按每轮对话自动搜索；模型主动查找往事需另开「读取记忆」。"
+    "重建提示词时加入置顶摘要，交接后最多提醒 3 条未完成约定。主动查找需开启「读取记忆」。"
   );
   const recall = grid(recallCard);
   add(recall, "autoRecall", "启用记忆注入");
@@ -4727,6 +4817,7 @@ function systemSettings(page, editor) {
     confirm: "开启后，超过保留天数且不受保护的归档记忆可能被永久删除。请先备份。"
   });
   number(add, clean, "cleanDays", "归档保留（天）", 1, 36500);
+  return refreshReflection;
 }
 
 // ui/key-card.js
@@ -4742,7 +4833,8 @@ function keyCard(ctx, page, editor, parent, {
   switched,
   success,
   spellcheck,
-  save
+  save,
+  extraActions = []
 }) {
   const input2 = el("input", "sy-input sa-grow");
   input2.type = "password";
@@ -4774,7 +4866,9 @@ function keyCard(ctx, page, editor, parent, {
       showKeyState(cfg[keySetField]);
     }
   });
-  parent.append(bar(input2, page.action("保存密钥", () => save(input2, storeKey), "", true)), info);
+  const saveButton = page.action("保存密钥", () => save(input2, storeKey), "", true);
+  const row = wrap("sa-key-bar", input2, saveButton, ...extraActions);
+  parent.append(row, info);
   return input2;
 }
 
@@ -4788,11 +4882,12 @@ async function modelSettings(ctx, page) {
   const editor = await settings(ctx, page), { add } = editor;
   const connection = page.card("向量检索");
   const vectorSwitch = add(connection, "embeddingEnabled", "启用向量检索", {
-    description: "也用于 AI 新增、补记和整理查重，可能发送待存标题和摘要（缺省时取正文开头）。更换协议、地址或模型后需重新开启并补齐索引。",
+    description: "也用于 AI 写入查重；更换协议、地址或模型后需重新开启并补齐索引。",
     enableScope: (c, d) => c.baseUrl && c.model && !["provider", "baseUrl", "model"].some((k) => d.has(k)) ? JSON.stringify([c.provider, c.baseUrl, c.model]) : "",
     confirm: "检索词、AI 写入查重的待存标题和摘要（缺省时取正文开头）会发往该接口，可能产生费用。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。"
   });
-  const fields = grid(connection);
+  const fields = el("div", "sa-grid sa-model-embed-grid");
+  connection.append(fields);
   add(fields, "provider", "协议", {
     choices: [
       ["openai", "OpenAI 兼容"],
@@ -4801,36 +4896,7 @@ async function modelSettings(ctx, page) {
   });
   add(fields, "model", "向量模型", { placeholder: "模型 ID", maxLength: 200 });
   const endpoint = add(fields, "baseUrl", "接口地址", {
-    wide: true,
     placeholder: "https://… 或 http://localhost:…"
-  });
-  keyCard(ctx, page, editor, connection, {
-    label: "接口密钥",
-    placeholder: "粘贴 API 密钥",
-    configured: "当前接口已配置密钥，不会回显。",
-    missing: "当前接口未配置密钥。仅未要求密钥的服务可留空。",
-    keySetField: "keySet",
-    resetOn: ["provider", "baseUrl"],
-    method: "storeKey",
-    failure: "保存密钥失败，请检查密钥格式或宿主权限",
-    switched: "接口已切换，请重新保存密钥",
-    success: "密钥已绑定当前接口",
-    async save(key, storeKey) {
-      const cfg = await editor.settled();
-      if (!cfg.baseUrl || !endpoint.value.trim()) throw Error("请先填写接口地址");
-      const value = key.value.trim();
-      if (!value) throw Error("请先输入密钥");
-      key.disabled = true;
-      try {
-        return await storeKey(
-          value,
-          { url: cfg.baseUrl, provider: cfg.provider },
-          () => editor.saved.baseUrl === cfg.baseUrl && editor.saved.provider === cfg.provider
-        );
-      } finally {
-        key.disabled = false;
-      }
-    }
   });
   const head = connection, overview = hint(""), details = hint(""), result = el("output", "sa-probe-result");
   const probe = page.action(
@@ -4863,27 +4929,58 @@ async function modelSettings(ctx, page) {
       return { message: rebuildQuestion(confirmation.eligible), confirmation };
     }
   );
-  head.append(bar(probe, result));
-  add(connection, "autoIndex", "自动补齐向量索引", {
-    description: "与向量检索同时开启时，自动发送符合条件的记忆标题和摘要，以补齐索引。"
+  keyCard(ctx, page, editor, connection, {
+    label: "接口密钥",
+    placeholder: "粘贴 API 密钥",
+    configured: "当前接口已配置密钥，不会回显。",
+    missing: "未配置密钥（仅免鉴权服务可留空）。",
+    keySetField: "keySet",
+    resetOn: ["provider", "baseUrl"],
+    method: "storeKey",
+    failure: "保存密钥失败，请检查密钥格式或宿主权限",
+    switched: "接口已切换，请重新保存密钥",
+    success: "密钥已绑定当前接口",
+    extraActions: [probe],
+    async save(key, storeKey) {
+      const cfg = await editor.settled();
+      if (!cfg.baseUrl || !endpoint.value.trim()) throw Error("请先填写接口地址");
+      const value = key.value.trim();
+      if (!value) throw Error("请先输入密钥");
+      key.disabled = true;
+      try {
+        return await storeKey(
+          value,
+          { url: cfg.baseUrl, provider: cfg.provider },
+          () => editor.saved.baseUrl === cfg.baseUrl && editor.saved.provider === cfg.provider
+        );
+      } finally {
+        key.disabled = false;
+      }
+    }
   });
-  featureState(editor, connection, "autoIndex", "自动索引", [
+  head.append(result);
+  add(connection, "autoIndex", "自动补齐向量索引", {
+    description: "与向量检索同时开启时，自动发送符合条件的标题和摘要补齐索引。"
+  });
+  const indexMeta = el("div", "sa-meta-line");
+  indexMeta.append(reindex, overview);
+  head.append(indexMeta);
+  featureState(editor, indexMeta, "autoIndex", "自动索引", [
     ["embeddingEnabled", "向量检索"],
     ["autoIndex", "自动补齐向量索引"]
   ]);
-  head.append(bar(reindex, overview), details);
-  const limits = grid(
-    advanced(
-      head,
-      "高级设置 · 请求预算与性能",
-      "向量与重排序共用每日请求上限和并发；每日额度按北京时间计算。"
-    )
+  head.append(details);
+  rerankSettings(ctx, page, editor);
+  const budget = page.card(
+    "请求预算",
+    "向量检索与重排序共用每日请求上限和并发额度；每日额度按北京时间计算。"
   );
+  const limits = el("div", "sa-grid sa-budget-grid");
+  budget.append(limits);
   number(add, limits, "dailyRequests", "每日请求上限", 1, 1e5);
   number(add, limits, "batchSize", "每批条数", 1, 128);
   number(add, limits, "concurrency", "并发请求数", 1, 8);
   number(add, limits, "timeoutMs", "请求超时（毫秒）", 100, 6e4);
-  rerankSettings(ctx, page, editor);
   page.setRefresh(async () => {
     const s = await ctx.call("vectorStatus", {});
     overview.textContent = "向量索引 " + s.indexed + " / " + s.eligible + " · 待处理 " + s.pending + " · " + (s.dimensions || "—") + " 维 · 今日请求 " + s.today + " / " + s.dailyRequests;
@@ -4905,51 +5002,17 @@ function rerankSettings(ctx, page, editor) {
   const body = page.card("重排序");
   const destination = (cfg) => cfg.rerankUrl && cfg.rerankModel ? JSON.stringify([cfg.rerankUrl, cfg.rerankModel]) : "";
   const rankSwitch = add(body, "rerankEnabled", "启用重排序", {
-    description: "同时开启向量检索后，AI 写入查重也可能发送待存和候选标题、摘要。更换地址或模型后需重新开启，向量检索不受影响。",
+    description: "配合向量检索用于 AI 写入查重；更换地址或模型后需重新开启。",
     confirm: "开启后，主动检索词、向量查重时的待存标题和摘要（缺省时取正文开头）及候选标题、摘要可能发往当前重排序接口。外部服务可能记录输入或产生费用。",
     enableScope: (cfg, dirty) => dirty.has("rerankUrl") || dirty.has("rerankModel") ? "" : destination(cfg)
   });
-  const fields = grid(body);
-  add(fields, "rerankModel", "重排序模型", { placeholder: "模型 ID", maxLength: 200, wide: true });
+  const fields = el("div", "sa-grid sa-model-rerank-grid");
+  body.append(fields);
+  add(fields, "rerankModel", "重排序模型", { placeholder: "模型 ID", maxLength: 200 });
   const url = add(fields, "rerankUrl", "重排序接口完整地址", {
-    placeholder: "填写完整接口地址（含路径）",
-    wide: true
+    placeholder: "填写完整接口地址（含路径）"
   });
   const feedback = el("output", "sa-probe-result");
-  const input2 = keyCard(ctx, page, editor, body, {
-    label: "重排序接口密钥",
-    placeholder: "粘贴重排序 API 密钥",
-    configured: "当前重排序接口已配置密钥，不会回显。",
-    missing: "当前重排序接口未配置密钥。非本机接口须配置密钥；无须鉴权的本机接口可留空。",
-    keySetField: "rerankKeySet",
-    resetOn: ["rerankUrl"],
-    method: "storeRerankKey",
-    failure: "保存重排序密钥失败，请检查密钥格式或宿主权限",
-    switched: "重排序密钥已保存至原地址，请为当前地址单独配置",
-    success: "重排序密钥已绑定当前接口",
-    spellcheck: false,
-    async save(input3, storeKey) {
-      const value = input3.value.trim();
-      if (!value) throw Error("请先输入重排序密钥");
-      const requested = url.value.trim();
-      input3.disabled = true;
-      try {
-        const cfg = await editor.settled();
-        if (page.dead) return;
-        if (!cfg.rerankUrl || requested !== cfg.rerankUrl) throw Error("请先保存重排序接口地址");
-        return await storeKey(value, { url: cfg.rerankUrl }, () => editor.saved.rerankUrl === cfg.rerankUrl);
-      } finally {
-        input3.disabled = false;
-      }
-    }
-  });
-  input2.oninput = () => feedback.textContent = "";
-  editor.after.push((cfg, name2) => {
-    if (["rerankUrl", "rerankModel", "rerankEnabled"].includes(name2)) {
-      rankSwitch.checked = cfg.rerankEnabled;
-      feedback.textContent = name2 !== "rerankEnabled" && destination(cfg) && !cfg.rerankEnabled ? "请确认配置后重新开启重排序。" : "";
-    }
-  });
   const probe = page.action(
     "测试排序",
     async ({ scope }) => {
@@ -4978,12 +5041,47 @@ function rerankSettings(ctx, page, editor) {
     false,
     feedback
   );
-  body.append(bar(probe, feedback));
+  const input2 = keyCard(ctx, page, editor, body, {
+    label: "重排序接口密钥",
+    placeholder: "粘贴重排序 API 密钥",
+    configured: "当前重排序接口已配置密钥，不会回显。",
+    missing: "未配置密钥（非本机接口须配置；免鉴权本机接口可留空）。",
+    keySetField: "rerankKeySet",
+    resetOn: ["rerankUrl"],
+    method: "storeRerankKey",
+    failure: "保存重排序密钥失败，请检查密钥格式或宿主权限",
+    switched: "重排序密钥已保存至原地址，请为当前地址单独配置",
+    success: "重排序密钥已绑定当前接口",
+    spellcheck: false,
+    extraActions: [probe],
+    async save(input3, storeKey) {
+      const value = input3.value.trim();
+      if (!value) throw Error("请先输入重排序密钥");
+      const requested = url.value.trim();
+      input3.disabled = true;
+      try {
+        const cfg = await editor.settled();
+        if (page.dead) return;
+        if (!cfg.rerankUrl || requested !== cfg.rerankUrl) throw Error("请先保存重排序接口地址");
+        return await storeKey(value, { url: cfg.rerankUrl }, () => editor.saved.rerankUrl === cfg.rerankUrl);
+      } finally {
+        input3.disabled = false;
+      }
+    }
+  });
+  input2.oninput = () => feedback.textContent = "";
+  editor.after.push((cfg, name2) => {
+    if (["rerankUrl", "rerankModel", "rerankEnabled"].includes(name2)) {
+      rankSwitch.checked = cfg.rerankEnabled;
+      feedback.textContent = name2 !== "rerankEnabled" && destination(cfg) && !cfg.rerankEnabled ? "请确认配置后重新开启重排序。" : "";
+    }
+  });
+  body.append(feedback);
   const tuning = grid(
     advanced(
       body,
       "高级设置 · 重排序范围与超时",
-      "与向量服务共用每日请求和并发额度；可在上方「向量检索」调整。"
+      "与向量服务共用每日请求和并发额度；可在下方「请求预算」调整。"
     )
   );
   number(add, tuning, "rerankCandidates", "最多送入重排序（条）", 2, 100);
@@ -5135,9 +5233,7 @@ function dataManagement(ctx, page, editor) {
   const selector = el("select", "sy-input sa-grow");
   selector.setAttribute("aria-label", "选择备份");
   selector.add(new Option("正在读取备份…", ""));
-  const refresh = async () => {
-    const rows = await ctx.call("backups", {});
-    if (page.dead) return;
+  const refresh = statusReader(ctx, page, "backups", (rows) => {
     const selected = selector.value;
     selector.replaceChildren(new Option(rows.length ? "请选择备份" : "暂无备份", ""));
     for (const name2 of rows) {
@@ -5151,10 +5247,10 @@ function dataManagement(ctx, page, editor) {
       );
     }
     selector.value = rows.includes(selected) ? selected : "";
-  };
+  }, () => selector.replaceChildren(new Option("读取备份失败，请刷新重试", "")));
   async function refreshed(message, select = "") {
     try {
-      await refresh();
+      if (!await refresh()) return message + "（备份列表未刷新，可手动刷新。）";
       if (select) selector.value = select;
       return message;
     } catch {
@@ -5283,7 +5379,7 @@ function dataManagement(ctx, page, editor) {
     "导出文件为明文，含完整记忆正文及修订、主人档案和档案建议。请妥善保管。"
   );
   transfer.append(bar(download, file), preview);
-  page.setRefresh(refresh);
+  return refresh;
 }
 
 // ui/admin.js
@@ -5344,8 +5440,10 @@ function view(ctx, title, subtitle) {
           return;
         }
         const toggled = activeConfirmation?.button === btn2 && activeConfirmation.node.isConnected;
+        const confirmed = toggled && activeConfirmation.inline;
         activeConfirmation?.close();
         const serial2 = ++confirmationSerial;
+        if (confirmed) return run(confirmed);
         if (toggled) return;
         let details;
         try {
@@ -5357,6 +5455,34 @@ function view(ctx, title, subtitle) {
         }
         if (!details || dead || !btn2.isConnected || serial2 !== confirmationSerial) return;
         if (typeof details === "string") details = { message: details };
+        if (details.inlineLabel && !details.phrase) {
+          const note = hint(details.message);
+          const close2 = () => {
+            cancel2.remove();
+            note.remove();
+            btn2.textContent = label2;
+            btn2.setAttribute("aria-expanded", "false");
+            btn2.removeEventListener("keydown", escape);
+            activeConfirmation = void 0;
+          };
+          const cancel2 = button("取消", () => {
+            close2();
+            btn2.focus();
+          });
+          const escape = (e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              cancel2.click();
+            }
+          };
+          btn2.textContent = details.inlineLabel;
+          btn2.setAttribute("aria-expanded", "true");
+          btn2.after(cancel2, note);
+          btn2.addEventListener("keydown", escape);
+          cancel2.addEventListener("keydown", escape);
+          activeConfirmation = { button: btn2, node: cancel2, close: close2, inline: details };
+          return;
+        }
         const confirm2 = el("div", "sa-confirm");
         confirm2.setAttribute("role", "group");
         confirm2.setAttribute("aria-label", label2 + "确认");
@@ -5551,8 +5677,11 @@ function mountSettings(ctx) {
     "修改后自动保存。新装启用后，模型可以读取、写入和管理记忆，三项权限可分别关闭。",
     async (page) => {
       const editor = await settings(ctx, page);
-      systemSettings(page, editor);
-      dataManagement(ctx, page, editor);
+      const reflection = systemSettings(page, editor, ctx);
+      const backups = dataManagement(ctx, page, editor);
+      page.setRefresh(async () => {
+        await Promise.all([reflection(), backups()]);
+      });
     }
   );
 }

@@ -198,10 +198,11 @@ function logItem(row) {
   if (category === 'job' && stream === 3) {
     const r = legacyRecord(row.data);
     const mode = selected(r.mode, ['manual', 'main', 'auto', 'cognition', 'reminisce']);
-    const action = selected(r.action, ['organize', 'manualOrganize', 'scheduledOrganize', 'reminisce']) ??
+    const action = selected(r.action, ['organize', 'manualOrganize', 'scheduledOrganize', 'manualReflection', 'scheduledReflection', 'reminisce']) ??
       (mode === 'reminisce' ? 'reminisce' : 'organize');
     const status = selected(r.status, ['completed', 'cancelled', 'deferred', 'failed', 'pending', 'reminded', 'skipped']);
     return entry(action, cleanId(r.id), status, compact({ mode, trigger: selected(r.trigger, ['manual', 'scheduled']),
+      reviewed: count(r.checked ?? r.reviewed), links: count(r.links), reviewDone: flag(r.reviewDone),
       count: count(r.count), creates: count(r.creates), updates: count(r.updates), reflection: flag(r.reflection) }));
   }
   return entry(row.action, row.id, row.status);

@@ -218,13 +218,29 @@ function deployment(t, worlds, { prefill = hostDefaults(), delay } = {}) {
   return { context, dir, read, write, writes, deliveries, start, cleanup };
 }
 
+test('legacy reflection choices never authorize a separate background call across restarts', async t => {
+  for (const reflectionEnabled of [undefined, false, true]) {
+    const f = deployment(t, { zhiyi: { enabled: true, memoryRead: true, scheduleEnabled: false, reflectionEnabled } });
+    for (let i = 0; i < 3; i++) {
+      const w = await f.start();
+      assert.equal(w.cfg.reflectionEnabled, reflectionEnabled ?? false);
+      assert.equal(w.cfg.dailyReflectionEnabled, false);
+      assert.equal(w.cfg.scheduleEnabled, false);
+      await w.stop();
+    }
+    assert.equal(f.deliveries.length, 0);
+  }
+});
+
 test('confirmed activation persists the new defaults once and permits immediate write, search and correction', async (t) => {
   const f = deployment(t, { zhiyi: { enabled: true } });
   const world = await f.start();
   assert.deepEqual(permissions(world.cfg), [true, true, true, true]);
   assert.deepEqual(world.cfg.halfLives, { profile: 180, preference: 60, experience: 30, relationship: 120,
     emotion: 21, commitment: 90, self: 60 });
-  for (const flag of ['ownerRead', 'ownerSuggest', 'autoRecall', 'scheduleEnabled', 'reflectionEnabled',
+  assert.deepEqual(['scheduleMode', 'intervalMinutes', 'dailyJobs', 'jobCreates', 'jobUpdates', 'sleep',
+    'reminisceDaily', 'reminisceCooldownMinutes'].map(k => world.cfg[k]), ['random', 180, 8, 8, 8, '', 1, 180]);
+  for (const flag of ['ownerRead', 'ownerSuggest', 'autoRecall', 'scheduleEnabled', 'reflectionEnabled', 'dailyReflectionEnabled',
     'reminisceEnabled', 'embeddingEnabled', 'rerankEnabled', 'decayEnabled', 'autoClean']) assert.equal(world.cfg[flag], false);
   assert.equal(world.cfg.graceDays, 14);
   assert.equal(f.writes.length, 1);

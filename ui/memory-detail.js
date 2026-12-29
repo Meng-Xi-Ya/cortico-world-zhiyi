@@ -267,6 +267,7 @@ export function createLibraryDetail(ctx, {
           memoryDetail(other.id)
         )
       );
+      if (edge.jobId && edge.reason) row.append(el('span', 'sl-sub', `整理连线 · ${edge.reason}`));
       if (edge.type !== 'supersedes' && !m.locked && !other.locked)
         row.append(btn('解除', () => mutate('unlink', edge, () => memoryDetail(id), '已解除关联')));
       if (edge.type !== 'supersedes' && !previewed.has(other.id)) {

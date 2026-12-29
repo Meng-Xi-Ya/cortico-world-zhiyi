@@ -4,7 +4,7 @@ import { beijingMidnight } from './time.js';
 import { duplicatePage } from './similarity.js';
 import { allowed, requirePermission } from './permissions.js';
 import { eventAction } from './events.js';
-import { findExisting, ignoreRelation, relationCandidates } from './relations.js';
+import { discoverableMemory, endpointStamp, findExisting, ignoreRelation, jobRelationCandidates, relationCandidates } from './relations.js';
 import { recordOperation } from './logs.js';
 import { checkWrite, shareable } from './write-check.js';
 import {
@@ -155,13 +155,17 @@ export const declarations = [
   declare(
     'public_memory_manage',
     'archive restore link unlink complete cancel suppress merge_event unmerge_event ignore_relation set_reminder snooze_reminder cancel_reminder reminder_status',
-    '归档/恢复/完成或取消约定/禁止自动召回传 id。link/unlink 传 from、to、type，撤销需 version。merge_event/unmerge_event 传 id（主条）、to（子条），不改原文；ignore_relation 传 from、to。正式待办用 set_reminder 设置、snooze_reminder 延期、reminder_status 查询、cancel_reminder 取消提醒，不取消约定。整理任务不能调用。归档非永久删除。已有任一方向关联仅主人可在详情补不同类型。撤销不用新版本重试。按北京时间回显日期和时刻；完成或取消约定会停提醒，入队不代表送达，不承诺系统闹钟。',
+    '归档/恢复/完成或取消约定/禁止自动召回传 id。link/unlink 传 from、to、type，撤销需 version。merge_event/unmerge_event 传 id（主条）、to（子条），不改原文；ignore_relation 传 from、to。正式待办用 set_reminder 设置、snooze_reminder 延期、reminder_status 查询、cancel_reminder 取消提醒，不取消约定。整理任务仅在获整理连线授权时可调用 link（须附 jobId、cursor、evidence、reason，且仅限 related/cause/next/supports），其他管理动作均不可调用。归档非永久删除。已有任一方向关联仅主人可在详情补不同类型。撤销不用新版本重试。按北京时间回显日期和时刻；完成或取消约定会停提醒，入队不代表送达，不承诺系统闹钟。',
     {
       id,
       from: { ...text, description: '关联起点记忆编号。' },
       to: { ...text, description: '关联终点或同事件子条编号。' },
       relation,
       version,
+      jobId,
+      cursor,
+      evidence,
+      reason: { ...text, maxLength: 200, description: '整理任务新增连线时必填的简短依据。' },
       remindAt: { ...number, description: '设置或推迟提醒时必填。提醒时刻是未来的 Unix 毫秒。' },
       dueAt: {
         anyOf: [number, { type: 'null' }],
@@ -324,14 +328,17 @@ function enqueue(w, a, run) {
 
 function creationQuota(w, a, event, now = Date.now()) {
   const key = evidenceKey(event);
-  const exempt = !!a.jobId || (a.requested === true && recentEvidenceEvent(event, now) &&
+  const isReflection = !!a.jobId && w.jobs?.job?.id === a.jobId && w.jobs?.job?.kind === 'reflection';
+  const exempt = (!!a.jobId && !isReflection) || (a.requested === true && recentEvidenceEvent(event, now) &&
     !w.db.prepare('SELECT 1 FROM writes WHERE evidence=?').get(key));
   newMemoryQuota(w, now, exempt);
   return { now, key, exempt };
 }
 function preflight(w, a, event) {
-  if (a.jobId) w.jobs.checkWriteQuota(a.jobId, 'create');
-  else creationQuota(w, a, event);
+  if (a.jobId) {
+    w.jobs.checkWriteQuota(a.jobId, 'create');
+    if (w.jobs?.job?.kind === 'reflection') creationQuota(w, a, event);
+  } else creationQuota(w, a, event);
 }
 
 function commitWrite(w, a, act, data, gate, canRead, event) {
@@ -512,7 +519,9 @@ async function writeMemory(w, a, act, check, previous, signal) {
   if (explicit && !a.tier && act === 'create') data.tier = 'important';
   const eventKey = evidenceKey(ev);
   data.source = job
-    ? (job.trigger === 'manual' ? '手动整理 ' : '定时整理 ') + job.id
+    ? (job.kind === 'reflection'
+      ? (job.trigger === 'manual' ? '手动反思 ' : '每日反思 ')
+      : (job.trigger === 'manual' ? '手动整理 ' : '定时整理 ')) + job.id
     : explicit ? '用户要求（模型标注）' : '模型主动';
   if (ev) {
     data.source += ' · ' + eventKey;
@@ -702,7 +711,55 @@ async function execute(w, name, a, ctx, audit) {
     }
     case 'public_memory_manage': {
       requirePermission(cfg, 'memoryManage');
-      if (organizing()) throw Error('整理期间不能执行记忆管理');
+      if (organizing()) {
+        if (act !== 'link' || !a.jobId) throw Error('整理期间仅允许携 jobId 执行受限新增连线');
+        requirePermission(cfg, 'jobLink');
+        checkRevocation('memoryRead');
+        checkRevocation('memoryManage');
+        if (!['related', 'cause', 'next', 'supports'].includes(a.type))
+          throw Error('整理任务仅支持 related、cause、next、supports 连线');
+        const reason = typeof a.reason === 'string' ? a.reason.trim() : '';
+        if (!reason) throw Error('整理任务连线请填写简短原因');
+        noSecrets([reason, a.evidence]);
+        let publish;
+        const linked = transaction(w.db, () =>
+          jobs.recordLink(a.jobId, a.from, a.to, a.cursor, a.evidence, ({ job, checkQuota }) => {
+            checkRevocation('memoryRead');
+            checkRevocation('memoryManage');
+            requirePermission(w.cfg, 'jobLink');
+            const fromRow = store.view(store.raw(a.from));
+            const toRow = store.view(store.raw(a.to));
+            if (!discoverableMemory(fromRow) || fromRow.locked || !discoverableMemory(toRow) || toRow.locked)
+              throw Error('两端记忆当前不可连线');
+            if (endpointStamp(fromRow) !== job.visibleStamps?.get(a.from) ||
+                endpointStamp(toRow) !== job.visibleStamps?.get(a.to))
+              throw Error('候选记忆已变更，请重新调用 relation_candidates');
+            const [pA, pB] = a.from < a.to ? [a.from, a.to] : [a.to, a.from];
+            if (w.db.prepare('SELECT 1 FROM relation_ignored WHERE src=? AND dst=?').get(pA, pB))
+              throw Error('该配对已被忽略，不能自动连线');
+            const existing = w.db.prepare(
+              'SELECT jobId FROM edge_meta WHERE src=? AND dst=? AND type=?'
+            ).get(a.from, a.to, a.type);
+            if (!existing || existing.jobId !== job.id) checkQuota();
+            return store.modify('link', {
+              from: a.from,
+              to: a.to,
+              type: a.type,
+              requireNew: true,
+              meta: {
+                reason,
+                source: job.trigger === 'manual' ? 'manualOrganize' : 'scheduledOrganize',
+                jobId: job.id,
+                createdAt: Date.now(),
+              },
+            }, false);
+          }, (fn) => { publish = fn; })
+        );
+        publish?.();
+        return { ok: true, ...linked };
+      }
+      if (a.jobId !== undefined || a.cursor !== undefined || a.evidence !== undefined || a.reason !== undefined)
+        throw Error('仅整理任务连线可附带任务与依据参数');
       if (Object.hasOwn(reminderActions, act)) {
         requirePermission(cfg, 'memoryRead');
         const row = eventTarget(w, a.id);
@@ -760,6 +817,23 @@ async function execute(w, name, a, ctx, audit) {
       requirePermission(cfg, 'memoryRead');
       checkReadScope();
       if (act === 'relation_candidates') {
+        if (organizing() || a.jobId !== undefined) {
+          if (!a.jobId) throw Error('整理任务请带上 jobId');
+          const job = jobs.requireActiveJob(a.jobId);
+          if (job.kind === 'reflection') throw Error('每日反思任务不能调用整理关联候选');
+          const review = await jobRelationCandidates(w, job, checkScan);
+          checkScan();
+          jobs.recordReview(a.jobId, review);
+          return {
+            anchors: review.anchors,
+            items: review.items,
+            pairs: review.pairs,
+            checked: review.checked,
+            canLink: !!job.canLink,
+            remainingLinks: job.canLink ? Math.max(0, w.cfg.jobLinks - job.links) : 0,
+            semanticCount: review.semanticCount,
+          };
+        }
         const result = await relationCandidates(w, a, checkScan);
         checkScan();
         return result;

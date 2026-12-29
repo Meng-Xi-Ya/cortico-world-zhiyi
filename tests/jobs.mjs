@@ -107,10 +107,15 @@ test('only supported trusted events are exposed and writes require the current b
   f.pushed.at(-1).render(); f.j.turnEnded();
   assert.equal(f.status().cursor,before);
   f.start(); assert.equal(f.status().today,2);
-  const retry=await f.run(); f.j.run('pending',retry); f.j.run('finish',retry);
+  const retry=await f.run(); f.j.run('pending',retry);
+  assert.throws(()=>f.j.run('finish',retry),/relation_candidates/);
+  assert.equal(f.status().cursor,before);
+  f.j.recordReview(retry.jobId,{checked:0,visibleIds:[],stamps:[]});
+  f.j.run('finish',retry);
   assert.equal(f.status().cursor,long);
   for(let k=0;k<19;k++)f.add();
   const batch=await f.run(); assert.equal(f.j.run('pending',batch).events.length,16);
+  f.j.recordReview(batch.jobId,{checked:0,visibleIds:[],stamps:[]});
   f.j.run('finish',batch); assert.equal(f.status().cursor,long+16);
   f.set({dailyJobs:f.status().today}); assert.equal((await f.run()).status,'skipped');
   f.day(); assert.equal(f.status().today,0);
@@ -186,6 +191,9 @@ test('batch edits invalidate the lookup, independent retry consumes one slot and
   assert.equal(f.status().pending.creates, 1);
   assert.equal(f.status().cursor, 0);
   assert.equal(store.all().length, 2);
+  const review = await api.find(x => x.name === 'public_memory_reflect').handler({ action: 'relation_candidates', jobId });
+  assert.equal(review.failed, undefined, review.text);
+  assert.equal(f.status().cursor, 0);
   f.j.run('finish', { jobId });
   assert.equal(f.status().cursor, cursor);
   assert.equal(f.status().creates, 1);
@@ -261,13 +269,15 @@ test('panel runs one manual batch with the schedule off and model tools retain t
   await assert.rejects(call('owner', { action: 'suggest' }), /整理期间/);
   const pending = await call('reflect', { action: 'pending', jobId });
   assert.deepEqual(pending.events.map((event) => event.cursor), [cursor]);
-  assert.equal(pending.reflection, true);
+  assert.equal(pending.reflection, false);
   const input = { action: 'create', jobId, cursor, evidence, content: '一次雨天散步' };
   await assert.rejects(call('write', { ...input, jobId: '假的任务' }), /jobId/);
   await assert.rejects(call('write', { ...input, evidence: '错误摘录' }), /可信原文/);
   const { id } = await call('write', input);
   assert.equal(store.raw(id).source, `手动整理 ${jobId} · console:${cursor}`);
   await assert.rejects(call('write', { ...input, content: '第二条' }), /写入上限/);
+  assert.equal(pending.canLink, true);
+  await call('reflect', { action: 'relation_candidates', jobId });
   assert.equal((await call('reflect', { action: 'finish', jobId })).status, 'completed');
   assert.equal(f.status().cursor, cursor);
   const logs = f.j.run('jobLogs').filter((record) => record.id === jobId);
@@ -349,6 +359,7 @@ test('manual cancellation and write revocation do not commit the pending batch',
   assert.equal(f.status().cursor,0);
   assert.throws(()=>f.j.evidence(task.jobId,1,'控制台样本'),/jobId/);
   const readOnly=await f.run(); f.j.run('pending',readOnly);
+  f.j.recordReview(readOnly.jobId,{checked:0,visibleIds:[],stamps:[]});
   f.set({memoryWrite:true});
   assert.throws(()=>f.j.write(readOnly.jobId,'create',()=>{}),/未获写入授权/);
   assert.equal(f.j.run('finish',readOnly).status,'completed');
@@ -356,7 +367,7 @@ test('manual cancellation and write revocation do not commit the pending batch',
 });
 
 test('cognition tools are least-privilege and authorization revocation cancels access immediately',async t=>{
-  const f=fixture(t,{...enabled,scheduleEnabled:false,jobMode:'cognition'}); f.start(); f.add();
+  const f=fixture(t,{...enabled,scheduleEnabled:false,memoryManage:false,jobMode:'cognition'}); f.start(); f.add();
   assert.equal((await f.run()).status,'failed');
   assert.equal(f.status().cursor,0);
   let started,finish,aborted;
@@ -365,20 +376,19 @@ test('cognition tools are least-privilege and authorization revocation cancels a
   f.host.cognition={request:async request=>{
     assert.deepEqual(request.tools,['public_memory_search','public_memory_reflect','public_memory_write']);
     const task=f.j.run('pending',{jobId:f.status().pending.id});
-    assert.equal(task.reflection,true);
+    assert.equal(task.reflection,false);
     request.signal.addEventListener('abort',()=>{aborted=true;},{once:true});
     started(task);
     return inflight;
   }};
   const running=f.run(); const task=await requested;
-  f.set({reflectionEnabled:false});
+  f.set({memoryWrite:false});
   assert.equal((await running).status,'failed'); assert.equal(aborted,true);
   assert.equal(f.status().pending,null); assert.equal(f.status().cursor,0);
   assert.throws(()=>f.j.write(task.jobId,'create',()=>{}),/jobId/);
   assert.throws(()=>f.j.write(undefined,'create',()=>{}),/jobId/);
   assert.equal((await f.run()).status,'deferred');
   finish({text:'late'}); await f.j.cognitionInFlight;
-  f.set({memoryWrite:false});
   f.host.cognition={request:async({tools})=>{
     assert.deepEqual(tools,['public_memory_search','public_memory_reflect']);
     const task=f.j.run('pending',{jobId:f.status().pending.id});

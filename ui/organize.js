@@ -4,7 +4,10 @@ import { jobModes, jobStates } from './labels.js';
 
 const jobTrigger = { manual: '手动整理', scheduled: '定时整理' };
 const jobOutcome = (r) => [jobStates[r.status] ?? r.status, r.reason].filter(Boolean).join(' · ');
-const jobCounts = (r) => `来源 ${r.count ?? '—'} · 新增 ${r.creates ?? '—'} · 修订 ${r.updates ?? '—'}`;
+const jobCounts = (r) => [
+  `来源 ${r.count ?? '—'}`, `新增 ${r.creates ?? '—'}`, `修订 ${r.updates ?? '—'}`,
+  Number.isFinite(r.checked) && `回顾 ${r.checked}`, Number.isFinite(r.links) && `连线 ${r.links}`,
+].filter(Boolean).join(' · ');
 
 export function organization(ctx, inactive) {
   const dialog = el('dialog', 'sl-dialog');
@@ -74,10 +77,10 @@ export function organization(ctx, inactive) {
     const job = s?.pending;
     if (confirmationId && confirmationId !== job?.id) showCancelQuestion();
     run.disabled = !s || !!job || !!s.busy || running || cancelling;
-    cancel.hidden = !job?.id;
+    cancel.hidden = !job?.id || !!job.reflection;
     cancel.disabled = cancelling;
     state.textContent = message ?? (job
-      ? ['进行中', jobTrigger[job.trigger], jobModes[job.mode], jobCounts(job), job.reflection && '含反思']
+      ? ['进行中', job.reflection ? '每日反思' : jobTrigger[job.trigger], jobModes[job.mode], jobCounts(job)]
         .filter(Boolean).join(' · ')
       : s?.busy ? '主会话或整理任务忙碌中。' : '当前没有进行中的整理任务。');
     const nextAt = s && (Object.hasOwn(s, 'organizeNextAt') ? s.organizeNextAt : s.nextAt);
@@ -91,7 +94,7 @@ export function organization(ctx, inactive) {
     const key = JSON.stringify(rows);
     if (key === logsKey) return;
     logsKey = key;
-    const result = rows.find((row) => row.status !== 'pending');
+    const result = rows.find((row) => row.status !== 'pending' && !row.action?.endsWith('Reflection'));
     latest.hidden = !result;
     latest.textContent = result ? `最近结果：${jobOutcome(result)}` : '';
   }

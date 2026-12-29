@@ -1,5 +1,7 @@
 # 模块地图
 
+`src/jobs.js` 协调整理和反思互斥执行。反思单独保存进度和每日用量，`src/reflection.js` 按北京时间筛选材料。`src/relations.js` 分批比较整理话题与旧记忆，`src/tools.js` 复核任务、原话与两端版本。`src/store.js` 记录连线来源和原因，手动解除整理连线时忽略该配对。
+
 | 入口 | 责任与检查点 |
 | --- | --- |
 | src/index.js、config.js、permissions.js | World 生命周期、面板调用、配置校验与授权 |

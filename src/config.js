@@ -20,8 +20,12 @@ export function legacyDefaults() {
     dailyJobs: 8,
     jobCreates: 8,
     jobUpdates: 8,
+    jobLinks: 3,
     jobMode: 'auto',
     reflectionEnabled: false,
+    dailyReflectionEnabled: false,
+    reflectionTime: '22:00',
+    reflectionCreates: 2,
     reminisceEnabled: false,
     reminisceDaily: 1,
     reminisceContext: false,
@@ -102,6 +106,8 @@ export const bounds = {
   dailyJobs: [1, 100],
   jobCreates: [1, 100],
   jobUpdates: [1, 100],
+  jobLinks: [1, 3],
+  reflectionCreates: [1, 2],
   reminisceDaily: [1, 24],
   reminisceCooldownMinutes: [0, 10080],
   reminisceRepeatDays: [0, 3650],
@@ -137,9 +143,10 @@ export const guardedLimits = [
     ['scheduleEnabled', 'reflectionEnabled', 'reminisceEnabled'],
   ],
   [
-    ['dailyJobs', 'jobCreates', 'jobUpdates', 'jobMode'],
+    ['dailyJobs', 'jobCreates', 'jobUpdates', 'jobLinks', 'jobMode'],
     ['scheduleEnabled', 'reflectionEnabled'],
   ],
+  [['reflectionTime', 'reflectionCreates', 'sleep'], ['dailyReflectionEnabled']],
   [['reminisceDaily', 'reminisceCooldownMinutes', 'reminisceRepeatDays'], ['reminisceEnabled']],
   [
     ['sleep', 'reminisceCooldownMinutes', 'reminisceRepeatDays', 'recallLimit', 'recallChars', 'summaryChars',
@@ -206,6 +213,7 @@ export function validate(current, patch) {
   if (/\s/.test(next.model) || next.model.length > 200) throw Error('模型名不能包含空白，最长 200 个字符');
   if (next.embeddingEnabled && (!next.baseUrl || !next.model))
     throw Error('请先填写接口地址和模型名，再开启语义检索');
+  if (!time.test(next.reflectionTime)) throw Error('每日反思时刻格式示例：22:00');
   const times = next.clockTimes.split(/[,，]/).map((s) => s.trim());
   if (
     (next.scheduleMode === 'clock' || next.clockTimes) &&

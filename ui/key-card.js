@@ -1,8 +1,8 @@
-import { el as dom, hint, bar } from './dom.js';
+import { el as dom, hint, wrap } from './dom.js';
 
 export function keyCard(ctx, page, editor, parent, {
   label, placeholder, configured, missing, keySetField, resetOn, method, failure, switched, success,
-  spellcheck, save,
+  spellcheck, save, extraActions = [],
 }) {
   const input = dom('input', 'sy-input sa-grow');
   input.type = 'password';
@@ -38,6 +38,8 @@ export function keyCard(ctx, page, editor, parent, {
       showKeyState(cfg[keySetField]);
     }
   });
-  parent.append(bar(input, page.action('保存密钥', () => save(input, storeKey), '', true)), info);
+  const saveButton = page.action('保存密钥', () => save(input, storeKey), '', true);
+  const row = wrap('sa-key-bar', input, saveButton, ...extraActions);
+  parent.append(row, info);
   return input;
 }

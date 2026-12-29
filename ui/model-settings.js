@@ -16,7 +16,7 @@ export async function modelSettings(ctx, page) {
     { add } = editor;
   const connection = page.card('向量检索');
   const vectorSwitch = add(connection, 'embeddingEnabled', '启用向量检索', {
-    description: '也用于 AI 新增、补记和整理查重，可能发送待存标题和摘要（缺省时取正文开头）。更换协议、地址或模型后需重新开启并补齐索引。',
+    description: '也用于 AI 写入查重；更换协议、地址或模型后需重新开启并补齐索引。',
     enableScope: (c, d) =>
       c.baseUrl && c.model && !['provider', 'baseUrl', 'model'].some((k) => d.has(k))
         ? JSON.stringify([c.provider, c.baseUrl, c.model])
@@ -24,7 +24,8 @@ export async function modelSettings(ctx, page) {
     confirm:
       '检索词、AI 写入查重的待存标题和摘要（缺省时取正文开头）会发往该接口，可能产生费用。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。',
   });
-  const fields = grid(connection);
+  const fields = dom('div', 'sa-grid sa-model-embed-grid');
+  connection.append(fields);
   add(fields, 'provider', '协议', {
     choices: [
       ['openai', 'OpenAI 兼容'],
@@ -33,36 +34,7 @@ export async function modelSettings(ctx, page) {
   });
   add(fields, 'model', '向量模型', { placeholder: '模型 ID', maxLength: 200 });
   const endpoint = add(fields, 'baseUrl', '接口地址', {
-    wide: true,
     placeholder: 'https://… 或 http://localhost:…',
-  });
-  keyCard(ctx, page, editor, connection, {
-    label: '接口密钥',
-    placeholder: '粘贴 API 密钥',
-    configured: '当前接口已配置密钥，不会回显。',
-    missing: '当前接口未配置密钥。仅未要求密钥的服务可留空。',
-    keySetField: 'keySet',
-    resetOn: ['provider', 'baseUrl'],
-    method: 'storeKey',
-    failure: '保存密钥失败，请检查密钥格式或宿主权限',
-    switched: '接口已切换，请重新保存密钥',
-    success: '密钥已绑定当前接口',
-    async save(key, storeKey) {
-      const cfg = await editor.settled();
-      if (!cfg.baseUrl || !endpoint.value.trim()) throw Error('请先填写接口地址');
-      const value = key.value.trim();
-      if (!value) throw Error('请先输入密钥');
-      key.disabled = true;
-      try {
-        return await storeKey(
-          value,
-          { url: cfg.baseUrl, provider: cfg.provider },
-          () => editor.saved.baseUrl === cfg.baseUrl && editor.saved.provider === cfg.provider
-        );
-      } finally {
-        key.disabled = false;
-      }
-    },
   });
   const head = connection,
     overview = hint(''),
@@ -98,27 +70,58 @@ export async function modelSettings(ctx, page) {
       return { message: rebuildQuestion(confirmation.eligible), confirmation };
     }
   );
-  head.append(bar(probe, result));
-  add(connection, 'autoIndex', '自动补齐向量索引', {
-    description: '与向量检索同时开启时，自动发送符合条件的记忆标题和摘要，以补齐索引。',
+  keyCard(ctx, page, editor, connection, {
+    label: '接口密钥',
+    placeholder: '粘贴 API 密钥',
+    configured: '当前接口已配置密钥，不会回显。',
+    missing: '未配置密钥（仅免鉴权服务可留空）。',
+    keySetField: 'keySet',
+    resetOn: ['provider', 'baseUrl'],
+    method: 'storeKey',
+    failure: '保存密钥失败，请检查密钥格式或宿主权限',
+    switched: '接口已切换，请重新保存密钥',
+    success: '密钥已绑定当前接口',
+    extraActions: [probe],
+    async save(key, storeKey) {
+      const cfg = await editor.settled();
+      if (!cfg.baseUrl || !endpoint.value.trim()) throw Error('请先填写接口地址');
+      const value = key.value.trim();
+      if (!value) throw Error('请先输入密钥');
+      key.disabled = true;
+      try {
+        return await storeKey(
+          value,
+          { url: cfg.baseUrl, provider: cfg.provider },
+          () => editor.saved.baseUrl === cfg.baseUrl && editor.saved.provider === cfg.provider
+        );
+      } finally {
+        key.disabled = false;
+      }
+    },
   });
-  featureState(editor, connection, 'autoIndex', '自动索引', [
+  head.append(result);
+  add(connection, 'autoIndex', '自动补齐向量索引', {
+    description: '与向量检索同时开启时，自动发送符合条件的标题和摘要补齐索引。',
+  });
+  const indexMeta = dom('div', 'sa-meta-line');
+  indexMeta.append(reindex, overview);
+  head.append(indexMeta);
+  featureState(editor, indexMeta, 'autoIndex', '自动索引', [
     ['embeddingEnabled', '向量检索'],
     ['autoIndex', '自动补齐向量索引'],
   ]);
-  head.append(bar(reindex, overview), details);
-  const limits = grid(
-    advanced(
-      head,
-      '高级设置 · 请求预算与性能',
-      '向量与重排序共用每日请求上限和并发；每日额度按北京时间计算。'
-    )
+  head.append(details);
+  rerankSettings(ctx, page, editor);
+  const budget = page.card(
+    '请求预算',
+    '向量检索与重排序共用每日请求上限和并发额度；每日额度按北京时间计算。'
   );
+  const limits = dom('div', 'sa-grid sa-budget-grid');
+  budget.append(limits);
   number(add, limits, 'dailyRequests', '每日请求上限', 1, 100000);
   number(add, limits, 'batchSize', '每批条数', 1, 128);
   number(add, limits, 'concurrency', '并发请求数', 1, 8);
   number(add, limits, 'timeoutMs', '请求超时（毫秒）', 100, 60000);
-  rerankSettings(ctx, page, editor);
   page.setRefresh(async () => {
     const s = await ctx.call('vectorStatus', {});
     overview.textContent =
@@ -157,55 +160,18 @@ function rerankSettings(ctx, page, editor) {
   const destination = (cfg) =>
     cfg.rerankUrl && cfg.rerankModel ? JSON.stringify([cfg.rerankUrl, cfg.rerankModel]) : '';
   const rankSwitch = add(body, 'rerankEnabled', '启用重排序', {
-    description: '同时开启向量检索后，AI 写入查重也可能发送待存和候选标题、摘要。更换地址或模型后需重新开启，向量检索不受影响。',
+    description: '配合向量检索用于 AI 写入查重；更换地址或模型后需重新开启。',
     confirm:
       '开启后，主动检索词、向量查重时的待存标题和摘要（缺省时取正文开头）及候选标题、摘要可能发往当前重排序接口。外部服务可能记录输入或产生费用。',
     enableScope: (cfg, dirty) => (dirty.has('rerankUrl') || dirty.has('rerankModel') ? '' : destination(cfg)),
   });
-  const fields = grid(body);
-  add(fields, 'rerankModel', '重排序模型', { placeholder: '模型 ID', maxLength: 200, wide: true });
+  const fields = dom('div', 'sa-grid sa-model-rerank-grid');
+  body.append(fields);
+  add(fields, 'rerankModel', '重排序模型', { placeholder: '模型 ID', maxLength: 200 });
   const url = add(fields, 'rerankUrl', '重排序接口完整地址', {
     placeholder: '填写完整接口地址（含路径）',
-    wide: true,
   });
   const feedback = dom('output', 'sa-probe-result');
-  const input = keyCard(ctx, page, editor, body, {
-    label: '重排序接口密钥',
-    placeholder: '粘贴重排序 API 密钥',
-    configured: '当前重排序接口已配置密钥，不会回显。',
-    missing: '当前重排序接口未配置密钥。非本机接口须配置密钥；无须鉴权的本机接口可留空。',
-    keySetField: 'rerankKeySet',
-    resetOn: ['rerankUrl'],
-    method: 'storeRerankKey',
-    failure: '保存重排序密钥失败，请检查密钥格式或宿主权限',
-    switched: '重排序密钥已保存至原地址，请为当前地址单独配置',
-    success: '重排序密钥已绑定当前接口',
-    spellcheck: false,
-    async save(input, storeKey) {
-      const value = input.value.trim();
-      if (!value) throw Error('请先输入重排序密钥');
-      const requested = url.value.trim();
-      input.disabled = true;
-      try {
-        const cfg = await editor.settled();
-        if (page.dead) return;
-        if (!cfg.rerankUrl || requested !== cfg.rerankUrl) throw Error('请先保存重排序接口地址');
-        return await storeKey(value, { url: cfg.rerankUrl }, () => editor.saved.rerankUrl === cfg.rerankUrl);
-      } finally {
-        input.disabled = false;
-      }
-    },
-  });
-  input.oninput = () => (feedback.textContent = '');
-  editor.after.push((cfg, name) => {
-    if (['rerankUrl', 'rerankModel', 'rerankEnabled'].includes(name)) {
-      rankSwitch.checked = cfg.rerankEnabled;
-      feedback.textContent =
-        name !== 'rerankEnabled' && destination(cfg) && !cfg.rerankEnabled
-          ? '请确认配置后重新开启重排序。'
-          : '';
-    }
-  });
   const probe = page.action(
     '测试排序',
     async ({ scope }) => {
@@ -233,12 +199,50 @@ function rerankSettings(ctx, page, editor) {
     false,
     feedback
   );
-  body.append(bar(probe, feedback));
+  const input = keyCard(ctx, page, editor, body, {
+    label: '重排序接口密钥',
+    placeholder: '粘贴重排序 API 密钥',
+    configured: '当前重排序接口已配置密钥，不会回显。',
+    missing: '未配置密钥（非本机接口须配置；免鉴权本机接口可留空）。',
+    keySetField: 'rerankKeySet',
+    resetOn: ['rerankUrl'],
+    method: 'storeRerankKey',
+    failure: '保存重排序密钥失败，请检查密钥格式或宿主权限',
+    switched: '重排序密钥已保存至原地址，请为当前地址单独配置',
+    success: '重排序密钥已绑定当前接口',
+    spellcheck: false,
+    extraActions: [probe],
+    async save(input, storeKey) {
+      const value = input.value.trim();
+      if (!value) throw Error('请先输入重排序密钥');
+      const requested = url.value.trim();
+      input.disabled = true;
+      try {
+        const cfg = await editor.settled();
+        if (page.dead) return;
+        if (!cfg.rerankUrl || requested !== cfg.rerankUrl) throw Error('请先保存重排序接口地址');
+        return await storeKey(value, { url: cfg.rerankUrl }, () => editor.saved.rerankUrl === cfg.rerankUrl);
+      } finally {
+        input.disabled = false;
+      }
+    },
+  });
+  input.oninput = () => (feedback.textContent = '');
+  editor.after.push((cfg, name) => {
+    if (['rerankUrl', 'rerankModel', 'rerankEnabled'].includes(name)) {
+      rankSwitch.checked = cfg.rerankEnabled;
+      feedback.textContent =
+        name !== 'rerankEnabled' && destination(cfg) && !cfg.rerankEnabled
+          ? '请确认配置后重新开启重排序。'
+          : '';
+    }
+  });
+  body.append(feedback);
   const tuning = grid(
     advanced(
       body,
       '高级设置 · 重排序范围与超时',
-      '与向量服务共用每日请求和并发额度；可在上方「向量检索」调整。'
+      '与向量服务共用每日请求和并发额度；可在下方「请求预算」调整。'
     )
   );
   number(add, tuning, 'rerankCandidates', '最多送入重排序（条）', 2, 100);

@@ -132,6 +132,7 @@ class Zhiyi {
               'DELETE FROM memories;DELETE FROM owner;DELETE FROM owner_suggestions;DELETE FROM writes;DELETE FROM recall_logs;DELETE FROM job_logs'
             );
             this.jobs.resetProactive();
+            this.jobs.resetReflection();
             this.reminders.reset();
             clearOperationLogs(this.db);
           });
@@ -479,6 +480,8 @@ class Zhiyi {
       case 'jobLogs':
       case 'runNow':
       case 'cancelJob':
+      case 'reflectionStatus':
+      case 'runReflection':
         return this.jobs.run(action, a);
       case 'backup':
         return this.backup('manual');
@@ -560,8 +563,11 @@ class Zhiyi {
     signal.throwIfAborted();
     this.cfg = next;
     // Re-enabling a permission must not revive work started before its revocation.
-    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage']) {
-      if (patch[key] === false) this.revoked = { ...this.revoked, [key]: Symbol(key) };
+    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage', 'dailyReflectionEnabled']) {
+      if (patch[key] === false) {
+        const name = key === 'dailyReflectionEnabled' ? 'reflection' : key;
+        this.revoked = { ...this.revoked, [name]: Symbol(name) };
+      }
     }
     if (vectorEndpoint) this.db.prepare("DELETE FROM meta WHERE k='endpoint'").run();
     if (rankEndpoint) this.db.prepare("DELETE FROM meta WHERE k='rerankEndpoint'").run();

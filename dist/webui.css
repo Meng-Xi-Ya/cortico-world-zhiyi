@@ -162,6 +162,57 @@
   gap: 14px;
   min-width: 0;
 }
+.sy .sa-job-states {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+@container sy-panel (min-width: 641px) {
+  .sy .sa-reflection-controls {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    align-items: end;
+  }
+}
+.sy .sa-key-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.sy .sa-key-bar > .sy-btn {
+  flex: none;
+}
+.sy .sa-meta-line {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.sy .sa-probe-result:empty {
+  display: none;
+}
+.sy .sa-probe-result {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+@container sy-panel (min-width: 861px) {
+  .sy .sa-model-embed-grid {
+    grid-template-columns: minmax(130px, 0.7fr) minmax(180px, 1fr) minmax(280px, 1.9fr);
+  }
+  .sy .sa-model-rerank-grid {
+    grid-template-columns: minmax(180px, 1fr) minmax(280px, 2fr);
+  }
+  .sy .sa-budget-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container sy-panel (min-width: 641px) and (max-width: 860px) {
+  .sy .sa-model-embed-grid > .sa-field:last-child {
+    grid-column: 1 / -1;
+  }
+}
 .sy .sa-wide {
   grid-column: 1/-1;
 }
@@ -480,6 +531,11 @@
   width: 5em;
   text-align: center;
 }
+@container sy-panel (max-width: 480px) {
+  .sy .sa-key-bar > .sa-grow {
+    flex-basis: 100%;
+  }
+}
 @container sy-panel (max-width:640px) {
   .sy .sa-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -513,11 +569,28 @@
     transition: none !important;
   }
 }
+@container sy-panel (width <= 640px) {
+  .sy .sa-grid:has(> .sa-reflection-actions) {
+    row-gap: 9px;
+  }
+}
 @container sy-panel (width > 640px) {
+  .sy .sa-reflection-actions {
+    align-self: center;
+    min-width: 0;
+  }
+  .sy .sa-reflection-actions > :last-child {
+    flex: 1 1 150px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .sy .sa-grid > .sa-switch:nth-child(odd):has(+ .sa-field),
   .sy .sa-grid > .sa-field:nth-child(odd) + .sa-switch {
     align-self: end;
   }
+}
+.sy .sa-reflection-actions:has([aria-expanded=true]) > :last-child {
+  display: none;
 }
 
 /* ui/library.css */

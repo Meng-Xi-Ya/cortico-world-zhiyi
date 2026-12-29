@@ -310,7 +310,7 @@ try{
     const field = p.getByLabel(label, { exact: true });
     assert.equal(await field.getAttribute('name'), `halfLives.${kind}`);
   }
-  for(const key of [...permissions,'autoRecall','scheduleEnabled','reflectionEnabled','reminisceEnabled','decayEnabled','autoClean','backupEnabled'])assert.equal(await name(key).isChecked(),newDefaults.includes(key),key);
+  for(const key of [...permissions,'autoRecall','scheduleEnabled','dailyReflectionEnabled','reminisceEnabled','decayEnabled','autoClean','backupEnabled'])assert.equal(await name(key).isChecked(),newDefaults.includes(key),key);
   await plain('高级设置 · 遗忘速度').click();
   assert(!await halfLife.isVisible());
   assert(await name('decayEnabled').isVisible());

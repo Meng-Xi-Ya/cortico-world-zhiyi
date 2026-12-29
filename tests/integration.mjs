@@ -103,6 +103,8 @@ try{
   const {jobId}=await ui.invoke('library','runNow',[{}]);assert(jobId);assert.equal((await tool('public_memory_reflect',{action:'pending',jobId})).events.length,1);
  await assert.rejects(tool('public_memory_write',{action:'create',jobId,content:'无依据'}));
  await tool('public_memory_write',{action:'create',jobId,cursor:1,evidence:source.text,content:'晴朗的一天',status:'candidate'});
+ await assert.rejects(tool('public_memory_reflect',{action:'finish',jobId}),/relation_candidates/);
+ await tool('public_memory_reflect',{action:'relation_candidates',jobId});
   assert.equal((await tool('public_memory_reflect',{action:'finish',jobId})).status,'completed');assert.equal((await call('reviewQueue'))[0].count,1);
   assert.equal((await ui.invoke('quality','reviewQueue',[{}]))[0].count,1);
   await assert.rejects(tool('public_memory_write',{action:'create',subject:'owner',content:'未结束整理'}),/整理任务/);

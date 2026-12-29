@@ -1,6 +1,6 @@
 import { el as dom, hint, bar, formatBeijingTime as time } from './dom.js';
 import { textError } from './log-view.js';
-import { grid, advanced, number } from './settings-form.js';
+import { grid, advanced, number, statusReader } from './settings-form.js';
 import { rebuildQuestion, rebuildOutcome } from './model-settings.js';
 
 export function dataManagement(ctx, page, editor) {
@@ -72,9 +72,7 @@ export function dataManagement(ctx, page, editor) {
   const selector = dom('select', 'sy-input sa-grow');
   selector.setAttribute('aria-label', '选择备份');
   selector.add(new Option('正在读取备份…', ''));
-  const refresh = async () => {
-    const rows = await ctx.call('backups', {});
-    if (page.dead) return;
+  const refresh = statusReader(ctx, page, 'backups', (rows) => {
     const selected = selector.value;
     selector.replaceChildren(new Option(rows.length ? '请选择备份' : '暂无备份', ''));
     for (const name of rows) {
@@ -88,10 +86,10 @@ export function dataManagement(ctx, page, editor) {
       );
     }
     selector.value = rows.includes(selected) ? selected : '';
-  };
+  }, () => selector.replaceChildren(new Option('读取备份失败，请刷新重试', '')));
   async function refreshed(message, select = '') {
     try {
-      await refresh();
+      if (!await refresh()) return message + '（备份列表未刷新，可手动刷新。）';
       if (select) selector.value = select;
       return message;
     } catch {
@@ -225,5 +223,5 @@ export function dataManagement(ctx, page, editor) {
     '导出文件为明文，含完整记忆正文及修订、主人档案和档案建议。请妥善保管。'
   );
   transfer.append(bar(download, file), preview);
-  page.setRefresh(refresh);
+  return refresh;
 }

@@ -72,8 +72,10 @@ function view(ctx, title, subtitle) {
           return;
         }
         const toggled = activeConfirmation?.button === btn && activeConfirmation.node.isConnected;
+        const confirmed = toggled && activeConfirmation.inline;
         activeConfirmation?.close();
         const serial = ++confirmationSerial;
+        if (confirmed) return run(confirmed);
         if (toggled) return;
         let details;
         try {
@@ -85,6 +87,28 @@ function view(ctx, title, subtitle) {
         }
         if (!details || dead || !btn.isConnected || serial !== confirmationSerial) return;
         if (typeof details === 'string') details = { message: details };
+        if (details.inlineLabel && !details.phrase) {
+          const note = hint(details.message);
+          const close = () => {
+            cancel.remove();
+            note.remove();
+            btn.textContent = label;
+            btn.setAttribute('aria-expanded', 'false');
+            btn.removeEventListener('keydown', escape);
+            activeConfirmation = undefined;
+          };
+          const cancel = button('取消', () => { close(); btn.focus(); });
+          const escape = e => {
+            if (e.key === 'Escape') { e.stopPropagation(); cancel.click(); }
+          };
+          btn.textContent = details.inlineLabel;
+          btn.setAttribute('aria-expanded', 'true');
+          btn.after(cancel, note);
+          btn.addEventListener('keydown', escape);
+          cancel.addEventListener('keydown', escape);
+          activeConfirmation = { button: btn, node: cancel, close, inline: details };
+          return;
+        }
         const confirm = dom('div', 'sa-confirm');
         confirm.setAttribute('role', 'group');
         confirm.setAttribute('aria-label', label + '确认');
@@ -284,8 +308,11 @@ export function mountSettings(ctx) {
     '修改后自动保存。新装启用后，模型可以读取、写入和管理记忆，三项权限可分别关闭。',
     async (page) => {
       const editor = await settings(ctx, page);
-      systemSettings(page, editor);
-      dataManagement(ctx, page, editor);
+      const reflection = systemSettings(page, editor, ctx);
+      const backups = dataManagement(ctx, page, editor);
+      page.setRefresh(async () => {
+        await Promise.all([reflection(), backups()]);
+      });
     }
   );
 }

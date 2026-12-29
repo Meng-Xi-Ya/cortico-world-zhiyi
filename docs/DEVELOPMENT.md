@@ -16,6 +16,9 @@ node --import $loader --test --test-isolation=none tests/upgrade.mjs
 $env:ZHIYI_TEST_HOST = '1'
 node --import $loader --test --test-isolation=none tests/reminders.mjs
 node tests/features-browser.mjs
+node tests/settings-browser.mjs
+node tests/model-layout-browser.mjs
+node scripts/bench-review.mjs
 node tests/browser.mjs
 node tests/graph.mjs --browser
 node tests/quality.mjs --browser

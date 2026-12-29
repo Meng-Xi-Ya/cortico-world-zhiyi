@@ -27,6 +27,7 @@ const logActions = {
   recall: '召回', search: '查询记忆', read: '读取记忆', history: '读取修订历史',
   recent: '列出近期记忆', range: '按时段查找', stats: '读取统计', related: '查找关联',
   organize: '整理', manualOrganize: '手动整理', scheduledOrganize: '定时整理',
+  manualReflection: '手动反思', scheduledReflection: '定时反思',
   runNow: '手动整理', cancelJob: '取消整理', reminisce: '自主回忆',
   create: '新增记忆', update: '修订记忆', backfill: '补记', verify_backfill: '核实补记',
   archive: '归档记忆', restore: '恢复记忆',
@@ -172,7 +173,9 @@ function operationRow(ctx, row, current) {
       Number.isFinite(data.count) ? `来源 ${data.count} 条` : '',
       Number.isFinite(data.creates) ? `新增 ${data.creates} 条` : '',
       Number.isFinite(data.updates) ? `修订 ${data.updates} 条` : '',
-      data.reflection && '含反思',
+      Number.isFinite(data.reviewed) ? `回顾 ${data.reviewed} 条` : '',
+      Number.isFinite(data.links) ? `连线 ${data.links} 条` : '',
+      data.reflection && !row.action?.endsWith('Reflection') && '含反思',
     ];
     if (fields.some(Boolean)) details.append(hint(fields.filter(Boolean).join(' · ')));
   }

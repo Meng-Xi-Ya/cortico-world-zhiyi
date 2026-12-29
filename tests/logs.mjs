@@ -51,6 +51,18 @@ test('opens an old logs schema without rewriting history and can be initialized 
   assert(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reminder_log_at'").get());
 });
 
+test('review counters and reflection actions survive without exposing private source text', (t) => {
+  const db = tempDb(t);
+  initLogs(db);
+  insertAsJson(db, 'job_logs', 1, { action: 'manualOrganize', reviewed: 8, reviewDone: true, links: 0 });
+  for (const [i, action] of ['manualReflection', 'scheduledReflection'].entries())
+    insertAsJson(db, 'job_logs', 2 + i, { action, reflection: true, summary: 'private-text', evidence: 'private-text' });
+  const { items } = operationLogs(db);
+  assert.deepEqual(items.map(r => r.action), ['scheduledReflection', 'manualReflection', 'manualOrganize']);
+  assert.deepEqual(items[2].detail, { reviewed: 8, reviewDone: true, links: 0 });
+  assert(!JSON.stringify(items).includes('private-text'));
+});
+
 test('keyset pagination is stable across streams, ties, inserts above the cursor, and deleted anchors', (t) => {
   const db = tempDb(t);
   initLogs(db);

@@ -158,7 +158,14 @@ function clean(input) {
 }
 function checkEdge(e, ids) {
   if (!ids.has(e.from) || !ids.has(e.to) || e.from === e.to) throw Error('无效的关联端点');
-  return { from: e.from, to: e.to, type: pick(e.type, edgeTypes) };
+  const out = { from: e.from, to: e.to, type: pick(e.type, edgeTypes) };
+  if (e.reason !== undefined || e.source !== undefined || e.jobId !== undefined || e.createdAt !== undefined) {
+    out.reason = str(e.reason ?? '', 300);
+    out.source = str(e.source ?? '', 128);
+    out.jobId = str(e.jobId ?? '', 64);
+    out.createdAt = stamp(e.createdAt ?? 0);
+  }
+  return out;
 }
 const edgeKey = (e) => `${e.from}:${e.to}:${e.type}`;
 function nextGraph(edges) {
@@ -248,6 +255,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS edge_versions(
         src TEXT,dst TEXT,type TEXT,version TEXT NOT NULL,PRIMARY KEY(src,dst,type),
         FOREIGN KEY(src,dst,type) REFERENCES edges ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS edge_meta(
+        src TEXT,dst TEXT,type TEXT,reason TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT '',
+        jobId TEXT NOT NULL DEFAULT '',createdAt INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(src,dst,type),
+        FOREIGN KEY(src,dst,type) REFERENCES edges ON DELETE CASCADE);
       CREATE TRIGGER IF NOT EXISTS edge_version_insert AFTER INSERT ON edges BEGIN
         INSERT INTO edge_versions VALUES(new.src,new.dst,new.type,lower(hex(randomblob(16)))); END;
       INSERT OR IGNORE INTO edge_versions SELECT src,dst,type,lower(hex(randomblob(16))) FROM edges;
@@ -300,7 +311,18 @@ export class Store {
     return readRows(this.db, 'SELECT data FROM owner_suggestions ORDER BY rowid DESC');
   }
   edges() {
-    return this.db.prepare('SELECT src AS "from",dst AS "to",type,version FROM edge_versions').all();
+    return this.db.prepare(
+      `SELECT v.src AS "from",v.dst AS "to",v.type,v.version,
+        m.reason,m.source,m.jobId,m.createdAt
+       FROM edge_versions v
+       LEFT JOIN edge_meta m ON m.src=v.src AND m.dst=v.dst AND m.type=v.type`
+    ).all().map(({ reason, source, jobId, createdAt, ...edge }) => ({
+      ...edge,
+      ...(reason ? { reason } : {}),
+      ...(source ? { source } : {}),
+      ...(jobId ? { jobId } : {}),
+      ...(createdAt ? { createdAt } : {}),
+    }));
   }
   ignoredRelations() {
     return this.db.prepare('SELECT src AS "from",dst AS "to" FROM relation_ignored ORDER BY src,dst').all();
@@ -404,7 +426,13 @@ export class Store {
         owner: this.owner(),
         ownerSuggestions: this.ownerSuggestions().reverse(),
         rows: readRows(this.db, 'SELECT data FROM memories'),
-        edges: this.edges().map(({ from, to, type }) => ({ from, to, type })),
+        edges: this.edges().map(({ from, to, type, reason, source, jobId, createdAt }) => ({
+          from, to, type,
+          ...(reason ? { reason } : {}),
+          ...(source ? { source } : {}),
+          ...(jobId ? { jobId } : {}),
+          ...(createdAt ? { createdAt } : {}),
+        })),
         versions: readRows(this.db, 'SELECT data FROM revisions ORDER BY rowid'),
         ...(ignored.length ? { ignoredRelations: ignored } : {}),
       };
@@ -437,10 +465,23 @@ export class Store {
       if (e.type === 'supersedes') throw Error('请用替代操作建立新旧关系');
       const get = db.prepare('SELECT version FROM edge_versions WHERE src=? AND dst=? AND type=?');
       const key = [e.from, e.to, e.type], version = get.get(...key)?.version;
+      const meta = db.prepare('SELECT reason,source,jobId,createdAt FROM edge_meta WHERE src=? AND dst=? AND type=?');
       if (action === 'unlink') {
         if (a.version !== undefined && (!version || a.version !== version)) throw Error('关联已变更，请刷新后撤销');
+        const info = meta.get(...key);
         db.prepare('DELETE FROM edges WHERE src=? AND dst=? AND type=?').run(...key);
-        return { ...e, ...(version ? { version } : {}) };
+        if (admin && info?.jobId) {
+          const pair = relationPair(e.from, e.to);
+          db.prepare('INSERT OR IGNORE INTO relation_ignored VALUES(?,?)').run(pair.from, pair.to);
+        }
+        return { ...e, ...(version ? { version } : {}), ...(admin && info?.jobId ? { ignored: true } : {}) };
+      }
+      // Idempotent retry for the same organize job link must not duplicate or consume quota.
+      if (a.meta?.jobId && version) {
+        const info = meta.get(...key);
+        if (info?.jobId === a.meta.jobId) {
+          return { ...e, version, alreadyLinked: true, ...(info.reason ? { reason: info.reason } : {}) };
+        }
       }
       // A recommendation was generated only for an unlinked pair. Do not
       // hand out an undo for a relationship someone else made after that scan.
@@ -454,7 +495,19 @@ export class Store {
       }
       if (e.type === 'next' && nextGraph(this.edges()).loops(e)) throw Error('后续关联不能形成循环');
       db.prepare('INSERT INTO edges VALUES(?,?,?)').run(...key);
-      return { ...e, version: get.get(...key).version };
+      if (a.meta) {
+        const reason = str(a.meta.reason ?? '', 300),
+          source = str(a.meta.source ?? '', 128),
+          jobId = str(a.meta.jobId ?? '', 64),
+          createdAt = stamp(a.meta.createdAt ?? now);
+        db.prepare('INSERT OR REPLACE INTO edge_meta VALUES(?,?,?,?,?,?,?)')
+          .run(...key, reason, source, jobId, createdAt);
+      }
+      return {
+        ...e,
+        version: get.get(...key).version,
+        ...(a.meta?.reason ? { reason: str(a.meta.reason, 300) } : {}),
+      };
     }
     if (action === 'mergeEvent' || action === 'unmergeEvent') {
       const root = this.raw(a.id), child = this.raw(a.to);
@@ -802,8 +855,13 @@ export class Store {
       for (const v of versions)
         if (!existing.has(v.id))
           this.db.prepare('INSERT INTO revisions VALUES(?,?)').run(v.id, JSON.stringify(v));
-      for (const e of insertEdges)
+      for (const e of insertEdges) {
         this.db.prepare('INSERT INTO edges VALUES(?,?,?)').run(e.from, e.to, e.type);
+        if (e.reason || e.source || e.jobId || e.createdAt) {
+          this.db.prepare('INSERT OR REPLACE INTO edge_meta VALUES(?,?,?,?,?,?,?)')
+            .run(e.from, e.to, e.type, e.reason ?? '', e.source ?? '', e.jobId ?? '', e.createdAt ?? 0);
+        }
+      }
       for (const e of insertIgnored) this.ignoreRelation(e.from, e.to);
     }
     return {

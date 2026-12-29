@@ -1,4 +1,5 @@
-import { el as dom, button, hint } from './dom.js';
+import { el as dom, button, hint, bar, formatBeijingTime } from './dom.js';
+import { jobStates } from './labels.js';
 import { textError, jobModes } from './log-view.js';
 import { kinds as memoryKinds } from './labels.js';
 
@@ -256,7 +257,83 @@ export function featureState(editor, parent, key, label, requirements) {
   editor.after.push(update);
 }
 
-export function systemSettings(page, editor) {
+export function statusReader(ctx, page, method, show, fail) {
+  let version = 0;
+  return async () => {
+    if (page.dead) return false;
+    const request = ++version;
+    let timer;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error('读取超时')), 8000);
+      });
+      const data = await Promise.race([ctx.call(method, {}), deadline]);
+      if (page.dead || request !== version) return false;
+      show(data);
+      return true;
+    } catch {
+      if (!page.dead && request === version) fail();
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function reflectionCard(ctx, page, editor) {
+  const box = page.card('每日反思', '独立回顾当天经历，手动与定时每天共可成功一次。需读取记忆，保存还需写入权限。');
+  const fields = grid(box);
+  fields.classList.add('sa-compact');
+  editor.add(fields, 'dailyReflectionEnabled', '启用每日反思', {
+    confirm: '每日按北京时间独立调用模型回顾当天的对话和记忆，可能产生费用。',
+  });
+  const state = hint('正在读取反思状态…');
+  const today = hint('');
+  const summary = dom('details');
+  const body = hint('');
+  summary.append(dom('summary', '', '反思总结'), body);
+  summary.hidden = true;
+  state.setAttribute('role', 'status');
+  const refresh = statusReader(ctx, page, 'reflectionStatus', (s) => {
+    today.textContent = s.pending ? '反思中' : s.completedToday ? '今日已完成' : '今日未完成';
+    const next = formatBeijingTime(s.nextAt, '未安排', 'minutes');
+    const date = formatBeijingTime(Date.now(), '', 'minutes').slice(0, -5).trim();
+    state.textContent = `新增 ${s.createsToday}/${s.createLimit} · 下次反思 ${next.replace(date, '今日')}`;
+    const outcome = s.lastReason || jobStates[s.lastStatus] || s.lastStatus;
+    if (outcome) state.textContent += ` · 最近结果：${outcome}`;
+    if (body.textContent !== s.lastSummary) summary.open = false;
+    body.textContent = s.lastSummary || '';
+    summary.hidden = !s.lastSummary;
+  }, () => {
+    today.textContent = '';
+    summary.hidden = true;
+    state.textContent = '读取反思状态失败，请刷新重试。';
+  });
+  const run = page.action('立即反思', async () => {
+    await editor.settled();
+    if (page.dead) return;
+    try {
+      const result = await ctx.call('runReflection', {});
+      return [jobStates[result.status] ?? result.status, result.reason].filter(Boolean).join(' · ');
+    } finally {
+      await refresh();
+    }
+  }, { inlineLabel: '确认反思', message: '将调用模型，可能产生费用。' });
+  const actions = bar(run, today);
+  actions.classList.add('sa-reflection-actions');
+  fields.append(actions);
+  const options = grid(advanced(box, '高级设置 · 反思时间和新增上限'));
+  editor.add(options, 'reflectionTime', '反思时间（北京时间）', { placeholder: '22:00', maxLength: 5 });
+  number(editor.add, options, 'reflectionCreates', '每日反思新增上限', 1, 2);
+  fields.after(state);
+  box.append(summary);
+  editor.after.push((_, key) => {
+    if (key === 'dailyReflectionEnabled' || key.startsWith('reflection') || key === 'memoryRead' || key === 'memoryWrite') void refresh();
+  });
+  return refresh;
+}
+
+export function systemSettings(page, editor, ctx) {
   const { add } = editor;
   if (editor.saved.migrationWarning) page.card('升级设置提示', editor.saved.migrationWarning);
   const permissionCard = page.card(
@@ -287,24 +364,26 @@ export function systemSettings(page, editor) {
 
   const schedule = page.card(
     '定时整理',
-    '仅在有新内容时处理增量经历。定时整理需开启「读取记忆」，新增或修订还需开启「写入记忆」。' +
-      '关闭定时整理后，仍可在记忆库手动整理。'
+    '有新经历时整理。关闭定时后仍可在记忆库手动整理。两种方式均需读取权限，新增或修订需写入权限，连线需管理权限。'
   );
   const plan = grid(schedule);
   add(plan, 'scheduleEnabled', '启用定时整理');
-  add(plan, 'reflectionEnabled', '每日反思（最多一次）');
   const scheduleRequirements = [
     ['memoryRead', '读取记忆'],
     ['scheduleEnabled', '定时整理'],
   ];
-  featureState(editor, schedule, 'schedule', '定时整理', scheduleRequirements);
-  featureState(editor, schedule, 'scheduleWrite', '定时整理写入', [
+  const states = dom('div', 'sa-job-states');
+  plan.append(states);
+  featureState(editor, states, 'schedule', '定时整理', scheduleRequirements);
+  featureState(editor, states, 'scheduleWrite', '定时整理写入', [
     ...scheduleRequirements,
     ['memoryWrite', '写入记忆'],
   ]);
+  featureState(editor, states, 'jobLinks', '整理连线', [['memoryRead', '读取记忆'], ['memoryManage', '管理记忆']]);
   const scheduleFields = grid(
     advanced(schedule, '高级设置 · 整理方式、时段和上限', '指定时刻和休眠区间按北京时间填写。')
   );
+  scheduleFields.classList.add('sa-compact');
   const organizeModes = ['auto', 'cognition', 'main', 'manual'];
   add(scheduleFields, 'jobMode', '整理方式', { choices: organizeModes.map(key => [key, jobModes[key]]) });
   add(scheduleFields, 'scheduleMode', '时间模式', {
@@ -321,6 +400,8 @@ export function systemSettings(page, editor) {
   number(add, scheduleFields, 'dailyJobs', '每日整理上限', 1, 100);
   number(add, scheduleFields, 'jobCreates', '单次新增上限', 1, 100);
   number(add, scheduleFields, 'jobUpdates', '单次修订上限', 1, 100);
+  number(add, scheduleFields, 'jobLinks', '单次连线上限', 1, 3);
+  const refreshReflection = reflectionCard(ctx, page, editor);
 
   const reminisce = page.card(
     '自主回忆',
@@ -357,7 +438,7 @@ export function systemSettings(page, editor) {
 
   const recallCard = page.card(
     '记忆注入',
-    '环境提示词重建时加入置顶摘要，交接后最多提醒 3 条未完成约定。关闭不会撤回已进入上下文的内容。不按每轮对话自动搜索；模型主动查找往事需另开「读取记忆」。'
+    '重建提示词时加入置顶摘要，交接后最多提醒 3 条未完成约定。主动查找需开启「读取记忆」。'
   );
   const recall = grid(recallCard);
   add(recall, 'autoRecall', '启用记忆注入');
@@ -382,4 +463,5 @@ export function systemSettings(page, editor) {
     confirm: '开启后，超过保留天数且不受保护的归档记忆可能被永久删除。请先备份。',
   });
   number(add, clean, 'cleanDays', '归档保留（天）', 1, 36500);
+  return refreshReflection;
 }
