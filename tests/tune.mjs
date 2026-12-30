@@ -195,6 +195,7 @@ if (process.argv.includes('--browser')) {
     };
     await moving();
     await p.locator('.sl-core-self').hover();
+    await p.locator('.sl-core-self.sl-emphasis, .sl-tooltip:visible').first().waitFor({ timeout: 1000 });
     assert.equal(await lines(), persistent + rows.filter(r => r.tier === 'normal' && r.subject !== 'owner').length);
     await moving();
     await p.mouse.move(0, 0);
@@ -206,6 +207,7 @@ if (process.argv.includes('--browser')) {
     const caption = target.locator('.sl-caption');
     const font = await caption.evaluate(n => getComputedStyle(n).fontSize);
     await p.mouse.move(x0, y0);
+    await p.waitForFunction(n => n.classList.contains('sl-near'), await target.elementHandle(), { timeout: 1000 });
     assert(await p.locator('.sl-near .sl-caption[visibility=visible]').count() > 1);
     await checkLabels();
     assert.equal(await caption.getAttribute('visibility'), 'visible');
@@ -214,7 +216,10 @@ if (process.argv.includes('--browser')) {
     assert.equal(await caption.evaluate(n => getComputedStyle(n).fontSize), font);
     assert.equal(await caption.getAttribute('transform'), null);
     await moving();
-    await p.mouse.click(x0, y0);
+    await p.mouse.move(0, 0);
+    assert.equal(await p.locator('.sl-near').count(), 0);
+    const current = await target.locator('circle').last().boundingBox();
+    await p.mouse.click(current.x + current.width / 2, current.y + current.height / 2);
     await p.locator('.sl-dialog[open]').waitFor({ timeout: 2000 });
     assert.equal(await p.locator('.sl-graph').getAttribute('data-motion-paused'), 'true');
     const frozen = await target.getAttribute('transform');

@@ -446,6 +446,7 @@ export function mountMotion({
     return snapshot;
   }
   return Object.assign(dispose, {
+    animating: () => frame !== null,
     position,
     selectStar(value) {
       if (selected && !value) restoredFocus = plot.getRootNode()?.activeElement;

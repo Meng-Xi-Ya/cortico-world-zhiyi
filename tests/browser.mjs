@@ -165,6 +165,7 @@ try{
     for (const core of await p.locator('.sl-core').all()) {
       const self = await core.evaluate(el => el.classList.contains('sl-core-self'));
       await core.hover();
+      await p.locator('.sl-tooltip:visible').waitFor({ timeout: 1000 });
       assert.equal(await membership.count(), self ? 7 : 4);
       assert.equal(await p.locator('.sl-edge').count(), 1);
       await core.click();

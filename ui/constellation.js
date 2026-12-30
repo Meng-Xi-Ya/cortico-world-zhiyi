@@ -18,14 +18,20 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }) {
     );
     n.captionBox = { left: -width / 2 - 3, right: width / 2 + 3, top: -size - 1, bottom: 5 };
   }
-  function measure(changed) {
+  function measure(changed, reset) {
     for (const n of changed) {
+      if (reset) n.shortBox = n.fullBox = null;
+      const key = n.near ? 'fullBox' : 'shortBox';
+      if (n[key]) {
+        n.captionBox = n[key];
+        continue;
+      }
       const { caption } = n;
       const box = caption.getBBox();
       if (!(box.width > 0 && box.height > 0)) continue;
       const x = Number(caption.getAttribute('x')),
         y = Number(caption.getAttribute('y'));
-      n.captionBox = {
+      n.captionBox = n[key] = {
         left: box.x - x - 3,
         right: box.x + box.width - x + 3,
         top: box.y - y - 3,
@@ -41,12 +47,15 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }) {
   });
   const intersects = (a, b, gap) =>
     a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
+  const occupied = all.map(n => ({ n, x: 0, y: 0, r: 0 }));
   function paint(position, ordered, settle, remaining) {
     const reserved = cores.map((c) => rectangle(c.captionBox, c.x, c.y + 51));
-    const occupied = all.map((n) => {
-      const { x, y } = position(n);
-      return { n, x, y, r: (n.emphasis ? n.radius + 9 : n.radius + (n.m?.tier === 'precious' ? 4 : 0)) + 3 };
-    });
+    for (const point of occupied) {
+      const n = point.n, pos = position(n);
+      point.x = pos.x;
+      point.y = pos.y;
+      point.r = n.radius + (n.emphasis ? 9 : n.m?.tier === 'precious' ? 4 : 0) + 3;
+    }
     for (const n of ordered) {
       if (!n.near && remaining <= 0) {
         if (n.labelVisible !== false) n.caption.setAttribute('visibility', 'hidden');
@@ -91,12 +100,14 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }) {
           rect.right > graphWidth + padX - 4 || rect.bottom > graphHeight + padY - 4)
           return false;
         if (reserved.some((other) => intersects(rect, other, gap))) return false;
-        return !occupied.some((p) => {
-          if (p.n === n) return false; // Candidate offsets already clear their own star.
-          const dx = Math.max(rect.left - p.x, 0, p.x - rect.right),
-            dy = Math.max(rect.top - p.y, 0, p.y - rect.bottom);
-          return dx * dx + dy * dy < (p.r + gap) ** 2;
-        });
+        for (const p of occupied) {
+          const radius = p.r + gap;
+          if (p.y <= rect.top - radius || p.y >= rect.bottom + radius || p.n === n) continue;
+          const dx = Math.max(rect.left - p.x, 0, p.x - rect.right);
+          const dy = Math.max(rect.top - p.y, 0, p.y - rect.bottom);
+          if (dx * dx + dy * dy < radius * radius) return false;
+        }
+        return true;
       }
       if (fits(previous)) next = previous;
       else
@@ -325,9 +336,13 @@ export function constellation(
     tooltip.hidden = !tip;
   }
   const lensRadius = 80;
-  let cursor, dirty = true;
+  let cursor, dirty = true, pointerChanged = false;
+  const nearby = new Map(), near = [], changed = [];
   function preview(position, settle = true) {
-    const nearby = new Map();
+    settle ||= pointerChanged;
+    pointerChanged = false;
+    nearby.clear();
+    near.length = changed.length = 0;
     const matrix = cursor || focused ? field.getScreenCTM() : null;
     const scale = matrix ? Math.hypot(matrix.a, matrix.b) : 1;
     let nearest = null, best = Infinity;
@@ -349,7 +364,6 @@ export function constellation(
       highlight();
     }
     const active = hovered || focused;
-    const near = [], changed = [];
     for (const n of ranked) {
       const close = nearby.has(n) || active?.star === n;
       if (close) near.push(n);
@@ -362,7 +376,7 @@ export function constellation(
     }
     near.sort((a, b) => (nearby.get(a) ?? -1) - (nearby.get(b) ?? -1));
     if (plot.isConnected && (dirty || changed.length)) {
-      labels.measure(dirty ? targets : changed);
+      labels.measure(dirty ? targets : changed, dirty);
       dirty = false;
     }
     labels.paint(position, near.length ? near.concat(ranked.filter(n => !n.near)) : ranked, settle, budget);
@@ -535,7 +549,8 @@ export function constellation(
   plot.onpointermove = (e) => {
     if (e.pointerType !== 'touch') {
       cursor = { x: e.clientX, y: e.clientY };
-      preview(motion.position);
+      pointerChanged = true;
+      if (!motion.animating()) preview(motion.position);
     }
     if (!drag || drag.pointer !== e.pointerId) return;
     const p = at(e),
