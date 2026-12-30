@@ -281,18 +281,15 @@ export function statusReader(ctx, page, method, show, fail) {
 }
 
 function reflectionCard(ctx, page, editor) {
-  const box = page.card('每日反思', '独立回顾当天经历，手动与定时每天共可成功一次。需读取记忆，保存还需写入权限。');
+  const box = page.card('每日反思');
   const fields = grid(box);
   fields.classList.add('sa-compact');
   editor.add(fields, 'dailyReflectionEnabled', '启用每日反思', {
+    description: '定时回顾当天经历，手动和定时合计每天可完成一次。',
     confirm: '每日按北京时间独立调用模型回顾当天的对话和记忆，可能产生费用。',
   });
   const state = hint('正在读取反思状态…');
   const today = hint('');
-  const summary = dom('details');
-  const body = hint('');
-  summary.append(dom('summary', '', '反思总结'), body);
-  summary.hidden = true;
   state.setAttribute('role', 'status');
   const refresh = statusReader(ctx, page, 'reflectionStatus', (s) => {
     today.textContent = s.pending ? '反思中' : s.completedToday ? '今日已完成' : '今日未完成';
@@ -301,12 +298,8 @@ function reflectionCard(ctx, page, editor) {
     state.textContent = `新增 ${s.createsToday}/${s.createLimit} · 下次反思 ${next.replace(date, '今日')}`;
     const outcome = s.lastReason || jobStates[s.lastStatus] || s.lastStatus;
     if (outcome) state.textContent += ` · 最近结果：${outcome}`;
-    if (body.textContent !== s.lastSummary) summary.open = false;
-    body.textContent = s.lastSummary || '';
-    summary.hidden = !s.lastSummary;
   }, () => {
     today.textContent = '';
-    summary.hidden = true;
     state.textContent = '读取反思状态失败，请刷新重试。';
   });
   const run = page.action('立即反思', async () => {
@@ -326,7 +319,6 @@ function reflectionCard(ctx, page, editor) {
   editor.add(options, 'reflectionTime', '反思时间（北京时间）', { placeholder: '22:00', maxLength: 5 });
   number(editor.add, options, 'reflectionCreates', '每日反思新增上限', 1, 2);
   fields.after(state);
-  box.append(summary);
   editor.after.push((_, key) => {
     if (key === 'dailyReflectionEnabled' || key.startsWith('reflection') || key === 'memoryRead' || key === 'memoryWrite') void refresh();
   });
@@ -336,10 +328,7 @@ function reflectionCard(ctx, page, editor) {
 export function systemSettings(page, editor, ctx) {
   const { add } = editor;
   if (editor.saved.migrationWarning) page.card('升级设置提示', editor.saved.migrationWarning);
-  const permissionCard = page.card(
-    '模型权限',
-    '各权限独立，关闭不影响你在面板手动查看和编辑。开启相关功能后，提供给主模型或整理模型的内容受其服务商的数据政策约束。'
-  );
+  const permissionCard = page.card('模型权限');
   const permissions = grid(permissionCard);
   add(permissions, 'memoryRead', '读取记忆', {
     description: '允许模型查询和读取已存记忆，不等于开启记忆注入。',
@@ -362,12 +351,11 @@ export function systemSettings(page, editor, ctx) {
   number(add, writing, 'maxNewHour', '每小时新增上限', 1, 1000);
   number(add, writing, 'maxNewDay', '每日新增上限', 1, 10000);
 
-  const schedule = page.card(
-    '定时整理',
-    '有新经历时整理。关闭定时后仍可在记忆库手动整理。两种方式均需读取权限，新增或修订需写入权限，连线需管理权限。'
-  );
+  const schedule = page.card('定时整理');
   const plan = grid(schedule);
-  add(plan, 'scheduleEnabled', '启用定时整理');
+  add(plan, 'scheduleEnabled', '启用定时整理', {
+    description: '有新经历时自动整理，关闭后仍可手动整理。',
+  });
   const scheduleRequirements = [
     ['memoryRead', '读取记忆'],
     ['scheduleEnabled', '定时整理'],
@@ -403,12 +391,10 @@ export function systemSettings(page, editor, ctx) {
   number(add, scheduleFields, 'jobLinks', '单次连线上限', 1, 3);
   const refreshReflection = reflectionCard(ctx, page, editor);
 
-  const reminisce = page.card(
-    '自主回忆',
-    '读取记忆与自主回忆须同时开启。候选在本地筛选，结果留给后续会话参考，织忆不会主动向外部渠道发送。'
-  );
+  const reminisce = page.card('自主回忆');
   const revisit = grid(reminisce);
   add(revisit, 'reminisceEnabled', '允许随会话静默回忆', {
+    description: '在本地筛选记忆，供后续会话参考。',
     confirm: '允许织忆在启用的场景中回顾记忆，结果可供模型参考。它不会由织忆主动向外部渠道发送。',
   });
   number(add, revisit, 'reminisceDaily', '每日自主回忆上限', 1, 24);
@@ -436,23 +422,21 @@ export function systemSettings(page, editor, ctx) {
   number(add, revisitLimits, 'reminisceCooldownMinutes', '两次回忆最短间隔（分钟）', 0, 10080);
   number(add, revisitLimits, 'reminisceRepeatDays', '同一条记忆去重（天）', 0, 3650);
 
-  const recallCard = page.card(
-    '记忆注入',
-    '重建提示词时加入置顶摘要，交接后最多提醒 3 条未完成约定。主动查找需开启「读取记忆」。'
-  );
+  const recallCard = page.card('记忆注入');
   const recall = grid(recallCard);
-  add(recall, 'autoRecall', '启用记忆注入');
+  add(recall, 'autoRecall', '启用记忆注入', {
+    description: '重建提示词时加入置顶摘要，交接后提醒未完成的约定。',
+  });
   number(add, recall, 'recallLimit', '召回条数上限（交接最多 3 条）', 1, 50);
   const recallLimits = grid(advanced(recallCard, '高级设置 · 注入预算'));
   number(add, recallLimits, 'recallChars', '总字符预算', 100, 16000);
   number(add, recallLimits, 'summaryChars', '单条摘要上限', 20, 2000);
   number(add, recallLimits, 'coreChars', '置顶记忆预算', 0, 8000);
   number(add, recallLimits, 'repeatMinutes', '重复抑制（分钟）', 0, 1440);
-  const decayCard = page.card(
-    '自然遗忘',
-    '开启后，普通记忆会随时间逐渐模糊，淡忘并经过缓冲期后归档。归档不等于删除。'
-  );
-  add(grid(decayCard), 'decayEnabled', '启用自然遗忘');
+  const decayCard = page.card('自然遗忘');
+  add(grid(decayCard), 'decayEnabled', '启用自然遗忘', {
+    description: '普通记忆逐渐淡忘，缓冲期后归档，不会删除。',
+  });
   const decay = grid(advanced(decayCard, '高级设置 · 遗忘速度',
     '各类记忆的基础半衰期以天为单位，数值越大，遗忘越慢。珍贵、锁定的记忆和未完成的约定不会自然衰减。'));
   number(add, decay, 'graceDays', '淡出后缓冲天数', 0, 3650);

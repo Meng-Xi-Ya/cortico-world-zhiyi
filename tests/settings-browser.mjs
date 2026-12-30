@@ -81,6 +81,32 @@ try {
   await confirm.click();
   await page.getByText(/合成结果4/).waitFor();
   assert.equal(await page.evaluate(() => runs), 1);
+  assert.equal(await page.getByText(/反思总结/).count(), 0);
+  await page.evaluate(async cfg => {
+    const { mountLogs } = await import('/admin.js');
+    const root = document.createElement('main');
+    root.className = 'sy';
+    document.body.replaceChildren(root);
+    window.summaryReads = [];
+    mountLogs({ root, call: async (method, args) => {
+      if (method === 'readSettings') return cfg;
+      if (method === 'operationLogs') return { items: ['manualReflection', 'scheduledReflection'].map((action, i) =>
+        ({ category: 'job', status: 'completed', id: String(i), action, at: Date.now() })) };
+      if (method === 'reflectionSummary') {
+        window.summaryReads.push(args.id);
+        return '历史总结' + args.id;
+      }
+      throw Error(method);
+    } });
+  }, defaults());
+  await page.locator('.sa-log-entry').first().waitFor();
+  assert.deepEqual(await page.evaluate(() => summaryReads), []);
+  for (const i of [0, 1]) {
+    const entry = page.locator('.sa-log-entry').nth(i);
+    await entry.locator('summary').click();
+    await entry.getByText('历史总结' + i).waitFor();
+  }
+  assert.deepEqual(await page.evaluate(() => summaryReads), ['0', '1']);
   assert.deepEqual(unexpected, []);
   console.log('PASS independent timeouts, one refresh, retry and late replies');
 } finally { await browser.close(); }

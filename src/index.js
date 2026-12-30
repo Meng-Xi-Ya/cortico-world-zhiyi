@@ -77,13 +77,18 @@ class Zhiyi {
       invoke: async (panel, method, args = []) => {
         if (!panels.some((p) => p.id === panel)) throw Error('未知织忆面板');
         if (!this.running) throw Error('织忆尚未启用，请先在 World 扩展中启用');
-        if (method === 'operationLogs' || method === 'clearOperationLogs') {
+        if (method === 'operationLogs' || method === 'clearOperationLogs' || method === 'reflectionSummary') {
           if (panel !== 'logs') throw Error('请在操作日志页管理记录');
           if (method === 'clearOperationLogs') {
             if (args[0]?.confirm !== true) throw Error('请确认清空操作日志');
             return clearOperationLogs(this.db);
           }
           pruneOperationLogs(this.db, this.cfg.logDays);
+          if (method === 'reflectionSummary') {
+            const id = args[0]?.id;
+            if (typeof id !== 'string') throw Error('反思编号无效');
+            return this.db.prepare('SELECT summary FROM reflection_summaries WHERE id=?').get(id)?.summary ?? '';
+          }
           return operationLogs(this.db, args[0] ?? {});
         }
         const input = args[0] ?? {};

@@ -249,7 +249,7 @@ export function mountLogs(ctx) {
         }
         return '操作日志已清空';
       },
-      '此操作将清空全部分类和来源的操作日志，不能撤销。不会删除记忆及其修订历史。'
+      '此操作将清空全部操作日志和反思总结，不能撤销。不会删除记忆及其修订历史。'
     );
     controls.append(bar(clear));
 

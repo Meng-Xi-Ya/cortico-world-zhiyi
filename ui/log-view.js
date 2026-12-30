@@ -178,6 +178,24 @@ function operationRow(ctx, row, current) {
       data.reflection && !row.action?.endsWith('Reflection') && '含反思',
     ];
     if (fields.some(Boolean)) details.append(hint(fields.filter(Boolean).join(' · ')));
+    if (row.id && row.status === 'completed' && ['manualReflection', 'scheduledReflection'].includes(row.action)) {
+      const summary = dom('div', 'sa-body');
+      details.append(dom('strong', '', '反思总结'), summary);
+      let generation = 0;
+      entry.ontoggle = async () => {
+        const request = ++generation;
+        summary.textContent = '';
+        if (!entry.open || !current(entry)) return;
+        summary.textContent = '正在读取…';
+        const active = () => request === generation && entry.open && current(entry);
+        try {
+          const value = await ctx.call('reflectionSummary', { id: row.id });
+          if (active()) summary.textContent = value || '本次没有保存总结。';
+        } catch {
+          if (active()) summary.textContent = '读取失败，请收起后重新展开。';
+        }
+      };
+    }
   }
   if (row.category === 'reminder') {
     if (data.reason) details.append(hint(reminderReason(data.reason)));

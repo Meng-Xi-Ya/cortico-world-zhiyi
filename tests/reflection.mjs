@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { defaults, legacyDefaults, normalizeConfig, validate } from '../src/config.js';
 import { Jobs, nextReflectionCheck } from '../src/jobs.js';
 import { Recall } from '../src/recall.js';
+import { clearOperationLogs, operationLogs, pruneOperationLogs } from '../src/logs.js';
 import { Store } from '../src/store.js';
 import { tools } from '../src/tools.js';
 
@@ -90,6 +91,86 @@ function fixture(t, overrides = {}) {
     runAuto: () => j.checkReflection(false),
     runOrganize: () => j.run('runNow'),
   };
+}
+
+test('legacy summary attaches to its matching completion only once', async t => {
+  const f = fixture(t, { jobMode: 'main' });
+  f.add('收拾书桌');
+  const { jobId } = await f.runManual();
+  await f.call('reflect', { action: 'pending', jobId });
+  await f.call('reflect', { action: 'finish', jobId, summary: '旧版总结' });
+  f.db.exec('DELETE FROM reflection_summaries');
+  f.j.saveReflection({ lastSummary: '旧版总结', summaryId: undefined });
+  f.start();
+  f.start();
+  assert.equal(f.db.prepare('SELECT summary FROM reflection_summaries WHERE id=?').get(jobId).summary, '旧版总结');
+  clearOperationLogs(f.db);
+  f.start();
+  assert.equal(f.status().lastSummary, '');
+});
+
+test('reflection summaries follow individual completed logs across restart, retention and clear', async t => {
+  const f = fixture(t, { jobMode: 'main' });
+  const ids = [];
+  for (const summary of ['首日总结', '次日总结']) {
+    f.add('整理书架');
+    const { jobId } = await (ids.length ? f.runAuto() : f.runManual());
+    await f.call('reflect', { action: 'pending', jobId });
+    await f.call('reflect', { action: 'finish', jobId, summary });
+    ids.push(jobId);
+    f.start();
+    f.nextDay();
+  }
+  const rows = operationLogs(f.db, { category: 'job' }).items.filter(r => r.status === 'completed');
+  assert.deepEqual(rows.map(r => r.id), [ids[1], ids[0]]);
+  const read = id => f.db.prepare('SELECT summary FROM reflection_summaries WHERE id=?').get(id)?.summary;
+  assert.deepEqual(ids.map(read), ['首日总结', '次日总结']);
+  pruneOperationLogs(f.db, 1, f.now);
+  assert.deepEqual(ids.map(read), [undefined, '次日总结']);
+  clearOperationLogs(f.db);
+  f.start();
+  assert.equal(read(ids[1]), undefined);
+  assert.equal(f.status().lastSummary, '');
+});
+
+test('midnight timer releases an unclaimed reflection without a receipt or poll', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t, { jobMode: 'main', dailyReflectionEnabled: false });
+  f.setNow(Date.parse('2026-10-15T23:59:55+08:00'));
+  f.add('昨天整理书架');
+  const { jobId } = await f.runManual();
+  assert.equal(f.j.job.id, jobId);
+  f.setNow(f.now + 5000);
+  t.mock.timers.tick(5000);
+  assert.equal(f.j.job, null);
+  assert.equal(f.pushed.at(-1).render(), null);
+  assert.match(f.status().lastReason, /跨日/);
+  await assert.rejects(f.call('reflect', { action: 'pending', jobId }), /跨日/);
+});
+
+for (const receiptFirst of [true, false]) {
+  test(`Beijing midnight releases reflection with receiptFirst=${receiptFirst}`, async t => {
+    const f = fixture(t, { jobMode: 'main' });
+    f.setNow(Date.parse('2026-10-15T23:59:55+08:00'));
+    f.add('昨天整理书架');
+    const { jobId } = await f.runManual();
+    assert.ok(f.pushed.at(-1).render());
+    await f.call('reflect', { action: 'pending', jobId });
+    f.setNow(f.now + 10000);
+    f.add('今天整理书桌');
+    const late = () => f.call('reflect', { action: 'finish', jobId, summary: '昨日总结' });
+    if (receiptFirst) await assert.rejects(late(), /跨日/);
+    const fresh = await f.runManual();
+    assert.equal(fresh.status, 'pending');
+    await assert.rejects(late());
+    assert.equal(f.status().pending.id, fresh.jobId);
+    assert.equal(f.status().createsToday, 0);
+    assert.equal(f.status().attemptsToday, 0);
+    assert.equal(f.status().completedToday, false);
+    await f.call('reflect', { action: 'pending', jobId: fresh.jobId });
+    await f.call('reflect', { action: 'finish', jobId: fresh.jobId, summary: '今日总结' });
+    assert.equal(f.status().completedToday, true);
+  });
 }
 
 test('timeout rejects a late write and releases the scheduler after the old request settles', async t => {
