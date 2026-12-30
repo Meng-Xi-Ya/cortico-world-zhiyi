@@ -48,7 +48,7 @@ export function orbitPoint({ track, phase, spin }, elapsed = 0) {
 
 function modeFor(preference, reduced, nodes, edges, orbital) {
   if (reduced || preference === 'static') return 'static';
-  // Dense galaxies keep their orbit. Drop decorations and reduce repaint frequency, not speed.
+  // Dense galaxies keep the same cadence with fewer decorations.
   if (orbital) return nodes > 100 || edges > 240 ? 'orbit' : preference;
   if (nodes > 160 || edges > 380) return 'static';
   if (nodes > 84 || edges > 200) return 'light';
@@ -97,11 +97,12 @@ export function mountMotion({
   let preference = Object.hasOwn(modes, stored) ? stored : 'gentle';
   let effective,
     disposed = false,
-    hovered = false,
+    selected = false,
     pointer = null;
   let inView = !win.IntersectionObserver,
     frame = null,
     last = null,
+    nextPaint = 0,
     elapsed = 0,
     placed = false;
   let observer,
@@ -227,11 +228,12 @@ export function mountMotion({
   }
 
   const hasGeometry = () => effective === 'gentle' || effective === 'immersive' || effective === 'orbit';
+  let restoredFocus;
   function blocksMotion() {
-    if (disposed || doc.hidden || !inView || !plot.isConnected || hovered || pointer !== null || dragging?.())
+    if (disposed || doc.hidden || !inView || !plot.isConnected || selected || pointer !== null || dragging?.())
       return true;
     const focus = plot.getRootNode()?.activeElement;
-    return plot.contains(focus) && focus?.matches(':focus-visible');
+    return focus !== restoredFocus && plot.contains(focus) && focus?.matches(':focus-visible');
   }
 
   function sync() {
@@ -267,7 +269,7 @@ export function mountMotion({
           : next === 'static'
             ? '节点或连线较多，已停用动效'
             : next === 'orbit'
-              ? '星图较密，已降低刷新频率，保留旋转'
+              ? '星图较密，已简化装饰，保留旋转'
               : next === 'light' ? '节点或连线较多，仅保留呼吸效果' : '';
     if (effective !== next) {
       stopFrame();
@@ -339,9 +341,11 @@ export function mountMotion({
       sync();
       return;
     }
-    const heavy = nodes.length > 180 || steadyEdges() > 450;
-    const interval = effective === 'orbit' ? 1000 / (heavy ? 10 : 15) : 1000 / 30;
-    if (last === null || now - last >= interval - 1) {
+    const interval = 1000 / 30;
+    if (last === null || now >= nextPaint - 0.5) {
+      // Carry fractional refresh periods across frames, discarding missed frames after a stall.
+      if (last === null || now - nextPaint >= interval) nextPaint = now;
+      nextPaint += interval;
       if (canPresent) {
         addPresence();
         canPresent = false;
@@ -355,19 +359,9 @@ export function mountMotion({
     sync();
   }
 
-  const isStar = (target) => !!target?.closest?.('.sl-node') && plot.contains(target);
-  function setHover(target, event) {
-    if (event.pointerType === 'touch') return;
-    const next = isStar(target);
-    if (hovered !== next) {
-      hovered = next;
-      sync();
-    }
-  }
   function release(event) {
     if (pointer === event.pointerId) {
       pointer = null;
-      if (event.type === 'pointercancel') hovered = false;
       sync();
     }
   }
@@ -379,8 +373,6 @@ export function mountMotion({
     canPresent = false;
     configure();
   });
-  watch(plot, 'pointerover', (event) => setHover(event.target, event));
-  watch(plot, 'pointerout', (event) => setHover(event.relatedTarget, event));
   watch(
     plot,
     'pointerdown',
@@ -397,12 +389,14 @@ export function mountMotion({
   watch(win, 'pointercancel', release);
   watch(win, 'blur', () => {
     pointer = null;
-    hovered = false;
     sync();
   });
   watch(plot, 'focusin', sync);
   // The next active element is stable after blur/focus events finish.
-  watch(plot, 'focusout', () => queueMicrotask(sync));
+  watch(plot, 'focusout', () => {
+    restoredFocus = null;
+    queueMicrotask(sync);
+  });
   watch(reduced, 'change', () => {
     canPresent = false;
     configure();
@@ -412,7 +406,6 @@ export function mountMotion({
     observer = new win.IntersectionObserver(
       ([item]) => {
         inView = item.isIntersecting && item.intersectionRatio >= 0.01;
-        if (!inView) hovered = false;
         sync();
       },
       { threshold: 0.01 }
@@ -454,6 +447,11 @@ export function mountMotion({
   }
   return Object.assign(dispose, {
     position,
+    selectStar(value) {
+      if (selected && !value) restoredFocus = plot.getRootNode()?.activeElement;
+      selected = value;
+      sync();
+    },
     linksChanged() {
       configure();
       placeEdges(links, position);

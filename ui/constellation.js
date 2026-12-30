@@ -3,31 +3,23 @@ import { el, wrap as block } from './dom.js';
 import {
   boundNode, clamp, graphHeight, graphHighlight, graphLayout, graphTimeMarks, graphWidth,
 } from './graph-layout.js';
-import { kinds, relations, subjects } from './labels.js';
+import { relations } from './labels.js';
 import { btn, check, input } from './library-controls.js';
 import { cut, fmt, listed, memoTitle } from './memory-detail.js';
 import { mountMotion, placeEdges } from './motion.js';
 
-// Labels are anchored independently of the orbit angles. Collision checks are
-// in world coordinates, so a zoom or pan does not reshuffle the captions.
-function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
-  const ordered = [...nodes].sort(
-    (a, b) =>
-      Number(b.emphasis) - Number(a.emphasis) ||
-      Number(b.m.pinned ?? false) - Number(a.m.pinned ?? false) ||
-      b.radius - a.radius || (b.m.strength ?? 1) - (a.m.strength ?? 1)
-  );
+function graphLabels(nodes, cores, { dx: padX, dy: padY }) {
   const all = [...nodes, ...cores];
   for (const n of all) {
     const size = n.m ? 14 : 17;
-    const width = Array.from(n.caption.textContent).reduce(
+    const width = Array.from(n.m ? memoTitle(n.m) : n.key).reduce(
       (sum, ch) => sum + (/^[\u0020-\u007e]$/.test(ch) ? 0.58 : 1) * size,
       0
     );
     n.captionBox = { left: -width / 2 - 3, right: width / 2 + 3, top: -size - 1, bottom: 5 };
   }
-  function measure() {
-    for (const n of all) {
+  function measure(changed) {
+    for (const n of changed) {
       const { caption } = n;
       const box = caption.getBBox();
       if (!(box.width > 0 && box.height > 0)) continue;
@@ -49,21 +41,14 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
   });
   const intersects = (a, b, gap) =>
     a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
-  let budget = Infinity;
-  function setScale(scale) {
-    budget = Math.max(8, Math.round(20 * scale ** 1.5));
-    const size = 13 * expansion / Math.sqrt(Math.max(1, scale));
-    for (const n of nodes) n.caption.style.fontSize = size + 'px';
-  }
-  function paint(position = (n) => n, settle = false) {
-    let remaining = budget;
+  function paint(position, ordered, settle, remaining) {
     const reserved = cores.map((c) => rectangle(c.captionBox, c.x, c.y + 51));
     const occupied = all.map((n) => {
       const { x, y } = position(n);
       return { n, x, y, r: (n.emphasis ? n.radius + 9 : n.radius + (n.m?.tier === 'precious' ? 4 : 0)) + 3 };
     });
     for (const n of ordered) {
-      if (remaining <= 0) {
+      if (!n.near && remaining <= 0) {
         if (n.labelVisible !== false) n.caption.setAttribute('visibility', 'hidden');
         n.labelVisible = false;
         continue;
@@ -86,12 +71,20 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
         [right[0] * 0.7, up[1]],
         [left[0] * 0.7, up[1]],
       ];
+      const primary = n.near && n === ordered[0];
+      if (primary) {
+        const step = (b.bottom - b.top) * 0.65;
+        for (const d of [step, -step, 2 * step, -2 * step]) {
+          options.push([right[0], midY + d], [left[0], midY + d]);
+          options.push([d, down[1]], [d, up[1]]);
+        }
+      }
       const previous = n.labelSlot,
         gap = n.labelVisible ? 1 : 5;
       let next = -1,
         rect;
       function fits(slot) {
-        if (slot === undefined || slot < 0) return false;
+        if (!options[slot]) return false;
         const [dx, dy] = options[slot];
         rect = rectangle(b, x + dx, y + dy);
         if (rect.left < 4 - padX || rect.top < 4 - padY ||
@@ -112,15 +105,25 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
             next = i;
             break;
           }
+      // Keep the closest title readable even if a nearby dot occupies every slot.
+      if (primary && next < 0) {
+        next = options.findIndex(([dx, dy]) => {
+          rect = rectangle(b, x + dx, y + dy);
+          return rect.left >= 4 - padX && rect.right <= graphWidth + padX - 4 &&
+            rect.top >= 4 - padY && rect.bottom <= graphHeight + padY - 4 &&
+            !reserved.some(other => intersects(rect, other, gap));
+        });
+      }
       // A hidden caption only returns after a viable position stays open.
       // Brief openings during pass-bys don't make the name flicker on and off.
       if (next < 0) n.labelReady = 0;
       else if (next === n.labelCandidate) n.labelReady = (n.labelReady ?? 0) + 1;
       else n.labelReady = 1;
       n.labelCandidate = next;
-      const visible = next >= 0 && (settle || n.labelVisible || n.labelReady >= 12);
+      const visible = next >= 0 && (n.near || settle || n.labelVisible || n.labelReady >= 12);
       if (visible) {
-        remaining--;
+
+        if (!n.near) remaining--;
         reserved.push(rect);
         if (
           previous !== next ||
@@ -136,7 +139,7 @@ function graphLabels(nodes, cores, { dx: padX, dy: padY }, expansion) {
       n.labelVisible = visible;
     }
   }
-  return { paint, measure, setScale };
+  return { paint, measure };
 }
 
 export function constellation(
@@ -188,7 +191,6 @@ export function constellation(
     return n;
   };
   const { dx, dy } = bounds;
-  const expansion = Math.max(1 + 2 * dx / width, 1 + 2 * dy / height);
   const viewBox = [-dx, -dy, width + 2 * dx, height + 2 * dy].join(' ');
   const plot = svg('svg', { viewBox, role: 'group', 'aria-label': '记忆星图' }),
     field = svg('g');
@@ -254,15 +256,27 @@ export function constellation(
   const camera = { scale: view.scale, x: view.x, y: view.y },
     focal = index.get(focus);
   if (focal) Object.assign(camera, { scale: 1, x: width / 2 - focal.x, y: height / 2 - focal.y });
-  let projectedScale;
-  const dense = nodes.length > 32 || expansion > 1;
+  const ranked = [...nodes].sort((a, b) =>
+    Number(b === focal) - Number(a === focal) || Number(!!b.m.pinned) - Number(!!a.m.pinned) ||
+    b.radius - a.radius || (b.m.strength ?? 1) - (a.m.strength ?? 1));
+  const expansion = Math.max(1 + 2 * dx / width, 1 + 2 * dy / height);
+  let labelScale;
+  let ready = false, budget;
+  const labels = graphLabels(nodes, cores, bounds);
   function project() {
-    if (dense && projectedScale !== camera.scale) {
-      captions.setScale(camera.scale);
-      if (projectedScale !== undefined) measureCaptions();
-      projectedScale = camera.scale;
+    if (labelScale !== camera.scale) {
+      labelScale = camera.scale;
+      const base = nodes.length <= 32 ? nodes.length : 20;
+      budget = labelScale < 1 ? Math.max(8, Math.round(base * labelScale ** 1.5))
+        : Math.round(base + (nodes.length - base) * Math.min(1, labelScale - 1));
+      const size = 12 * expansion / Math.sqrt(Math.max(1, labelScale));
+      ranked.forEach(n => {
+        n.caption.style.fontSize = size + 'px';
+        dirty = true;
+      });
     }
     field.setAttribute('transform', `translate(${camera.x} ${camera.y}) scale(${camera.scale})`);
+    if (ready) preview(motion.position, true);
   }
   function place() {
     for (const n of nodes) n.el.setAttribute('transform', `translate(${n.x} ${n.y})`);
@@ -289,7 +303,7 @@ export function constellation(
   let drag, click, hovered, focused;
   function highlight() {
     showLinks(hovered || focused || null);
-    const active = hovered || focused || (focal ? { id: focus } : null);
+    const active = focal ? { id: focus } : focused;
     const { ids, cores: lit } = graphHighlight(nodes, connections, active);
     function tint(node, on, primary = false) {
       node.classList.toggle('sl-wash', !!active && !on);
@@ -304,33 +318,84 @@ export function constellation(
         e.el,
         active?.core ? ids.has(e.from) && ids.has(e.to) : e.from === active?.id || e.to === active?.id
       );
-    const tip = hovered?.tip || focused?.tip;
+    const target = hovered || focused;
+
+    const tip = target?.core && target.tip;
     tooltip.textContent = tip || '';
     tooltip.hidden = !tip;
   }
-  function interaction(node, target) {
-    node.onpointerenter = (e) => {
-      if (e.pointerType !== 'touch') {
-        hovered = target;
-        highlight();
+  const lensRadius = 80;
+  let cursor, dirty = true;
+  function preview(position, settle = true) {
+    const nearby = new Map();
+    const matrix = cursor || focused ? field.getScreenCTM() : null;
+    const scale = matrix ? Math.hypot(matrix.a, matrix.b) : 1;
+    let nearest = null, best = Infinity;
+    if (matrix && cursor && !drag && !click && !time.dialog?.open) {
+      for (const n of targets) {
+        const { x, y } = position(n);
+        const distance = Math.hypot(matrix.a * x + matrix.e - cursor.x, matrix.d * y + matrix.f - cursor.y);
+        const reach = n.m ? lensRadius : 0;
+        if (n.m && distance <= n.radius * scale + reach) nearby.set(n, distance);
+        if (distance <= n.radius * scale + reach && distance < best) {
+          nearest = n.target;
+          best = distance;
+        }
       }
-    };
-    node.onpointerleave = () => {
-      if (hovered === target) {
-        hovered = null;
-        highlight();
+
+    }
+    if (hovered !== nearest) {
+      hovered = nearest;
+      highlight();
+    }
+    const active = hovered || focused;
+    const near = [], changed = [];
+    for (const n of ranked) {
+      const close = nearby.has(n) || active?.star === n;
+      if (close) near.push(n);
+      if (close !== n.near) {
+        n.near = close;
+        n.el.classList.toggle('sl-near', close);
+        n.caption.textContent = close ? n.target.tip : n.shortTitle;
+        changed.push(n);
       }
-    };
+    }
+    near.sort((a, b) => (nearby.get(a) ?? -1) - (nearby.get(b) ?? -1));
+    if (plot.isConnected && (dirty || changed.length)) {
+      labels.measure(dirty ? targets : changed);
+      dirty = false;
+    }
+    labels.paint(position, near.length ? near.concat(ranked.filter(n => !n.near)) : ranked, settle, budget);
+    if (!active?.core) return;
+    const { x, y } = position(active.star);
+    const rect = stage.getBoundingClientRect();
+    const left = matrix.a * x + matrix.e - rect.left - tooltip.offsetWidth / 2;
+    const top = matrix.d * y + matrix.f - rect.top;
+    const gap = active.star.radius * scale + 10;
+    tooltip.style.left = clamp(left, 4, rect.width - tooltip.offsetWidth - 6) + 'px';
+    tooltip.style.top = clamp(top > tooltip.offsetHeight + gap ? top - tooltip.offsetHeight - gap : top + gap,
+      4, rect.height - tooltip.offsetHeight - 6) + 'px';
+  }
+  const targets = [...nodes, ...cores];
+  plot.onpointerleave = () => {
+    cursor = null;
+    preview(motion.position);
+  };
+  function interaction(node, target, star) {
+    star.target = target;
+    target.star = star;
     node.onfocus = () => {
       if (node.matches(':focus-visible')) {
         focused = target;
         highlight();
+        preview(motion.position);
       }
     };
     node.onblur = () => {
       if (focused === target) {
         focused = null;
         highlight();
+        preview(motion.position, true);
       }
     };
   }
@@ -354,20 +419,20 @@ export function constellation(
     if (!listed(m)) shape.setAttribute('stroke-dasharray', '3 3');
     if (m.status === 'fuzzy' || m.status === 'faded') shape.setAttribute('opacity', '.55');
     node.append(shape);
-    const caption = (n.caption = svg('text', { class: 'sl-caption' }));
-    caption.textContent = (m.pinned ? '★ ' : '') + cut(memoTitle(m), nodes.length > 24 ? 6 : 11);
-    node.append(caption);
-    interaction(node, {
-      id: m.id,
-      tip: (
-        `${subjects[n.key]} · ${kinds[m.kind] || '记忆'} · ${memoTitle(m)}\n` +
-        cut(m.sensitive ? '敏感内容 · 点击查看' : m.summary, 96)
-      ).trim(),
-    });
+    n.caption = svg('text', { class: 'sl-caption', 'aria-hidden': 'true' });
+    n.shortTitle = cut(memoTitle(m), nodes.length > 24 ? 6 : 11);
+    n.caption.textContent = n.shortTitle;
+    node.append(n.caption);
+    if (m.pinned) {
+      const pin = svg('text', { y: -radius - 6, 'text-anchor': 'middle', 'pointer-events': 'none' });
+      pin.textContent = '★';
+      node.append(pin);
+    }
+    interaction(node, { id: m.id, tip: memoTitle(m) }, n);
     node.onkeydown = (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        e.shiftKey ? refocus(m.id, 'node') : open(m);
+        e.shiftKey ? refocus(m.id, 'node') : inspect(m);
       }
     };
     node.onpointerdown = (e) => begin(e, n);
@@ -411,7 +476,7 @@ export function constellation(
       );
     }
     g.append(text);
-    interaction(g, { core: c.key, tip: desc });
+    interaction(g, { core: c.key, tip: desc }, c);
     g.onpointerdown = (e) => e.stopPropagation();
     const inspectCore = () => showCore(c.key, rows);
     g.onclick = inspectCore;
@@ -423,7 +488,20 @@ export function constellation(
     };
     field.append(g);
   }
-  const captions = graphLabels(nodes, cores, bounds, expansion);
+  function inspect(m) {
+    motion.selectStar(true);
+    cursor = null;
+    preview(motion.position);
+    try { open(m); }
+    finally { if (!time.dialog?.open) motion.selectStar(false); }
+  }
+  function resume() {
+    if (time.dialog.open) return;
+    focused = hovered = cursor = null;
+    highlight();
+    preview(motion.position, true);
+    motion.selectStar(false);
+  }
   function begin(e, node) {
     if (e.button !== 0 || drag) return;
     e.stopPropagation();
@@ -432,6 +510,8 @@ export function constellation(
       node,
       pointer: e.pointerId,
       from: at(e),
+      clientX: e.clientX,
+      clientY: e.clientY,
       x,
       y,
       base: node && [node.x, node.y, node.fixed],
@@ -439,13 +519,30 @@ export function constellation(
     };
     plot.setPointerCapture(e.pointerId);
   }
-  plot.onpointerdown = (e) => begin(e, null);
+  plot.onpointerdown = (e) => {
+    const matrix = field.getScreenCTM();
+    let nearest = null, best = e.pointerType === 'touch' ? 14 : 8;
+    if (matrix) for (const n of nodes) {
+      const { x, y } = motion.position(n);
+      const distance = Math.hypot(matrix.a * x + matrix.e - e.clientX, matrix.d * y + matrix.f - e.clientY);
+      if (distance < best) {
+        nearest = n;
+        best = distance;
+      }
+    }
+    begin(e, nearest);
+  };
   plot.onpointermove = (e) => {
+    if (e.pointerType !== 'touch') {
+      cursor = { x: e.clientX, y: e.clientY };
+      preview(motion.position);
+    }
     if (!drag || drag.pointer !== e.pointerId) return;
     const p = at(e),
       dx = p.x - drag.from.x,
       dy = p.y - drag.from.y;
-    if (Math.hypot(dx, dy) > 4) drag.moved = true;
+    const threshold = e.pointerType === 'touch' ? 9 : 5;
+    if (Math.hypot(e.clientX - drag.clientX, e.clientY - drag.clientY) > threshold) drag.moved = true;
     if (!drag.moved) return;
     if (drag.node) {
       const node = drag.node;
@@ -484,6 +581,7 @@ export function constellation(
       if (view.points.size > 1200) view.points.delete(view.points.keys().next().value);
       layoutStatus.textContent = saveLayout() ? '节点位置已保存在此设备。' : '节点位置仅在当前面板保留。';
     } else if (node) {
+      motion.selectStar(true);
       if (click?.node === node) {
         clearTimeout(click.timeout);
         click = null;
@@ -494,13 +592,14 @@ export function constellation(
           node,
           timeout: setTimeout(() => {
             click = null;
-            open(node.m);
+            inspect(node.m);
           }, 280),
         };
       }
     } else if (!moved) {
       clearTimeout(click?.timeout);
       click = null;
+      motion.selectStar(false);
     }
   };
   plot.onpointercancel = plot.onlostpointercapture = (e) => {
@@ -654,15 +753,15 @@ export function constellation(
       el(
         'div',
         'sl-sub',
-        '有关联的记忆优先结成小星座，拖动固定的星点不自动归组。悬停暂停并查看标题；滚轮放大查看更多标题，拖动平移或固定星点。单击打开详情，双击或 Shift+Enter 聚焦关联。最多显示 200 个节点。'
+      '靠近星点直接显示完整标题，空间不足时优先显示最近的标题。单击暂停并查看详情，双击或 Shift+Enter 聚焦关联。滚轮放大查看更多标题。最多显示 200 个节点。'
       ),
       layoutStatus
     )
   );
   place();
   project();
-  captions.paint(undefined, true);
   highlight();
+  preview(n => n, true);
   const motion = mountMotion({
     graph,
     bar,
@@ -673,20 +772,21 @@ export function constellation(
     links,
     connections,
     place,
-    paintLabels: captions.paint,
+    paintLabels: preview,
     scope: preferences,
     persistentLinks: persistentCount,
     dragging: () => !!drag,
     previous,
   });
-  const measureCaptions = () => {
-    if (plot.isConnected) {
-      captions.measure();
-      captions.paint(motion.position, true);
-    }
+  ready = true;
+  const measureTitles = () => {
+    if (!ready || !plot.isConnected) return;
+    dirty = true;
+    preview(motion.position, true);
   };
-  queueMicrotask(measureCaptions);
-  document.fonts?.ready.then(measureCaptions);
+  queueMicrotask(measureTitles);
+  document.fonts?.ready.then(measureTitles);
+  time.dialog?.addEventListener('close', resume);
   const control = (key) =>
     key === 'reset' ? clear : key === 'play'
       ? play
@@ -703,9 +803,11 @@ export function constellation(
     full,
     control,
     dispose: (transition = false) => {
+      ready = false;
       clearTimeout(playback);
       document.removeEventListener('visibilitychange', pause);
       clearTimeout(click?.timeout);
+      time.dialog?.removeEventListener('close', resume);
       return motion(transition);
     },
   };

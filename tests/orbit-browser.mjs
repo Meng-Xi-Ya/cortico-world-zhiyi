@@ -40,7 +40,9 @@ const b=await chromium.launch({channel:'msedge',headless:true});try{
    const start=pos();let min=100,overlaps=0,spread=0;
    for(let i=0;i<(mode==='static'?1:40);i++){
     window.framesForTest(40);
-    const labels=nodes.map(n=>n.querySelector('.sl-caption')).filter(x=>x&&getComputedStyle(x).visibility==='visible'&&+getComputedStyle(x).opacity>.1&&x.getBoundingClientRect().width).map(x=>x.getBoundingClientRect());
+    const captions=nodes.map(n=>n.querySelector('.sl-caption')).filter(x=>x&&getComputedStyle(x).visibility==='visible'&&+getComputedStyle(x).opacity>.1&&x.getBoundingClientRect().width);
+    if(captions.length<14) throw Error('Missing orbit captions');
+    const labels=captions.map(x=>x.getBoundingClientRect());
     min=Math.min(min,labels.length);
     for(let j=0;j<labels.length;j++)for(const y of labels.slice(j+1)){
      const x=labels[j];if(Math.min(x.right,y.right)-Math.max(x.left,y.left)>1&&Math.min(x.bottom,y.bottom)-Math.max(x.top,y.top)>1)overlaps++;

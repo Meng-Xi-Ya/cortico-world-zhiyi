@@ -1310,6 +1310,9 @@
 .sy .sl-node.sl-wash {
   opacity: 0.2;
 }
+.sy .sl-node:not(.sl-core) .sl-caption {
+  stroke-width: 0.18em;
+}
 .sy .sl-edge.sl-wash {
   opacity: 0.12;
 }
@@ -1326,12 +1329,13 @@
 }
 .sy .sl-tooltip {
   position: absolute;
-  inset: auto 10px 10px 10px;
+  width: max-content;
+  max-width: min(320px, 94%);
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
   padding: 9px 13px;
   white-space: pre-wrap;
   pointer-events: none;
-  max-height: 42%;
-  overflow: hidden;
   background: var(--sy-card);
   border: 1px solid var(--sy-line);
   border-radius: 10px;

@@ -413,6 +413,7 @@ export function mountLibrary(ctx) {
         showCore,
         saveLayout,
         {
+          dialog,
           allRows: list,
           emptyLibrary: !data.rows.length,
           create,

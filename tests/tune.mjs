@@ -88,8 +88,20 @@ if (process.argv.includes('--browser')) {
     await p.locator('.sl-stage svg').waitFor({timeout: 5000});
     const captions = () => p.locator('.sl-node:not(.sl-core) .sl-caption[visibility=visible]').count();
     const lines = () => p.locator('.sl-belongs').evaluateAll(items => items.filter(x => +getComputedStyle(x).opacity > 0).length);
-    const initial = await captions();
-    assert(initial >= 15 && initial <= 20);
+    const checkLabels = async () => p.evaluate(() => {
+      const labels = [...document.querySelectorAll('.sl-caption')].filter(n => getComputedStyle(n).visibility === 'visible');
+      const boxes = labels.map(n => n.getBoundingClientRect());
+      for (const [i, a] of boxes.entries()) for (const b of boxes.slice(i + 1)) {
+        if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) throw Error('overlap');
+      }
+      for (const n of labels.filter(n => n.closest('.sl-near'))) {
+        if (n.textContent !== n.parentNode.getAttribute('aria-label') || getComputedStyle(n).opacity !== '1')
+          throw Error('Incomplete preview');
+      }
+      return labels.length - 2;
+    });
+    const initial = await checkLabels();
+    assert.equal(initial, 20);
     const persistent = rows.reduce((n, r) => n + (r.tier === 'normal' ? 0 : r.subject === 'shared' ? 2 : 1), 0);
     const steady = async () => {
       const opacity = await p.locator('.sl-belongs:not(.sl-temp)').evaluateAll(items =>
@@ -134,7 +146,12 @@ if (process.argv.includes('--browser')) {
     assert.equal(await lines(), persistent);
     assert.equal(await p.locator('.sl-edge').count(), 32);
     await p.getByRole('button', { name: '＋', exact: true }).click();
-    assert(await captions() > initial);
+    const zoomed = await checkLabels();
+    assert(zoomed > initial && zoomed <= Math.round(20 + (size - 20) / 4));
+    for (let i = 0; i < 3; i++) await p.getByRole('button', { name: '＋', exact: true }).click();
+    const max = await checkLabels();
+    assert(max > zoomed && max <= size);
+    console.log({initial,zoomed,max});
     await p.getByRole('button', { name: '居中', exact: true }).click();
     assert.equal(await captions(), initial);
     const outer = p.locator('.sl-node:not(.sl-core) circle:last-of-type');
@@ -147,6 +164,24 @@ if (process.argv.includes('--browser')) {
     assert(await p.locator('.sl-layout-status').textContent());
     await p.setViewportSize({ width: 360, height: 850 });
     assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    const tapStar = async () => {
+      const button = p.locator('.sl-node:not(.sl-core)').first();
+      await button.locator('circle').last().scrollIntoViewIfNeeded();
+      const box = await button.locator('circle').last().boundingBox();
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      await p.mouse.move(x, y);
+      await p.mouse.down();
+      await p.mouse.move(x + 3, y);
+      await p.mouse.up();
+      await p.locator('.sl-dialog[open]').waitFor({ timeout: 1500 });
+      assert((await p.getByRole('dialog', { name: '记忆详情' }).textContent()).includes(await button.getAttribute('aria-label')));
+      await p.keyboard.press('Escape');
+      await p.locator('.sl-dialog[open]').waitFor({ state: 'detached' });
+    };
+    await tapStar();
+    await p.getByRole('button', { name: '全屏', exact: true }).click();
+    await tapStar();
+    await p.getByRole('button', { name: '退出全屏', exact: true }).click();
     await p.setViewportSize({ width: 1094, height: 1150 });
     await p.mouse.move(0, 0);
     await p.emulateMedia({ reducedMotion: 'no-preference' });
@@ -161,10 +196,32 @@ if (process.argv.includes('--browser')) {
     await moving();
     await p.locator('.sl-core-self').hover();
     assert.equal(await lines(), persistent + rows.filter(r => r.tier === 'normal' && r.subject !== 'owner').length);
-    assert.equal(await p.locator('.sl-graph').getAttribute('data-motion-paused'), 'true');
+    await moving();
     await p.mouse.move(0, 0);
     await moving();
     assert.equal(await lines(), persistent);
+    const target = p.locator('.sl-node:not(.sl-core)').first();
+    const center = await target.locator('circle').last().boundingBox();
+    const x0 = center.x + center.width / 2, y0 = center.y + center.height / 2;
+    const caption = target.locator('.sl-caption');
+    const font = await caption.evaluate(n => getComputedStyle(n).fontSize);
+    await p.mouse.move(x0, y0);
+    assert(await p.locator('.sl-near .sl-caption[visibility=visible]').count() > 1);
+    await checkLabels();
+    assert.equal(await caption.getAttribute('visibility'), 'visible');
+    assert.equal(await p.locator('.sl-tooltip:visible, .sl-node.sl-wash').count(), 0);
+    assert.equal(await caption.textContent(), await target.getAttribute('aria-label'));
+    assert.equal(await caption.evaluate(n => getComputedStyle(n).fontSize), font);
+    assert.equal(await caption.getAttribute('transform'), null);
+    await moving();
+    await p.mouse.click(x0, y0);
+    await p.locator('.sl-dialog[open]').waitFor({ timeout: 2000 });
+    assert.equal(await p.locator('.sl-graph').getAttribute('data-motion-paused'), 'true');
+    const frozen = await target.getAttribute('transform');
+    await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+    assert.equal(await target.getAttribute('transform'), frozen);
+    await p.keyboard.press('Escape');
+    await moving();
     await timeline.press('Home');
     await timeline.press('End');
     await moving();

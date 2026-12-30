@@ -113,9 +113,9 @@ function fixture({count=3,relations=2,motion,prefs=preferences(),ids,previous,or
     get placeCalls() { return placeCalls; },
     get scheduled() { return callbacks.size; },
     visibility(intersectionRatio) { observer.emit([{intersectionRatio,isIntersecting:intersectionRatio > 0}]); },
-    frames(count = 1) {
+    frames(count = 1, ms = 34) {
       for (let i = 0; i < count; i++) {
-        timestamp += 34;
+        timestamp += ms;
         for (const [id, tick] of [...callbacks]) { callbacks.delete(id); tick(timestamp); }
       }
     },
@@ -139,12 +139,12 @@ test('gentle projects floated stars and both line types without changing data', 
   f.dispose();
 });
 
-test('hover, keyboard focus, drag, visibility and viewport pause the frame loop', async () => {
+test('hover continues while keyboard, drag, visibility and viewport pause motion', async () => {
   const f = fixture(), [n] = f.nodes;
   f.visibility(1); f.frames(4);
   const initial = n.el.getAttribute('transform');
   f.plot.fire('pointerover',{target:n.el,pointerType:'mouse'});
-  assert.equal(f.scheduled, 0); f.frames(3); assert.equal(n.el.getAttribute('transform'),initial);
+  assert.equal(f.scheduled, 1); f.frames(3); assert.notEqual(n.el.getAttribute('transform'),initial);
   f.plot.fire('pointerout',{target:n.el,relatedTarget:f.plot,pointerType:'mouse'});
   assert.equal(f.scheduled, 1);
   n.el.focusVisible = true; f.doc.activeElement = n.el; f.plot.fire('focusin');
@@ -199,20 +199,20 @@ test('mode persists per scope; reduced motion and dense graphs limit effects', (
   }
 });
 
-test('dense orbital views reduce frame rate but preserve orbital time, hover and static choices', () => {
+test('all orbital densities use 30 FPS and preserve hover and static choices', () => {
   for (const [count, relations, step] of [[100, 140, 1], [101, 2, 2], [70, 171, 2], [200, 400, 3]]) {
     const f = fixture({ count, relations, orbital: true, motion: 'immersive' });
     assert.equal(f.graph.dataset.motionEffective, step === 1 ? 'immersive' : 'orbit');
     f.visibility(1);
     f.frames();
     const n = f.nodes[0], start = n.el.getAttribute('transform');
-    f.frames(step - 1);
+    f.frames(3, 8);
     assert.equal(n.el.getAttribute('transform'), start);
-    f.frames();
-    const [x, y] = orbitPoint(n.orbit, 34 * step);
+    f.frames(1, 10);
+    const [x, y] = orbitPoint(n.orbit, 34);
     assert.equal(n.el.getAttribute('transform'), `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
     f.plot.fire('pointerover', { target: n.el, pointerType: 'mouse' });
-    assert.equal(f.scheduled, 0);
+    assert.equal(f.scheduled, 1);
     f.plot.fire('pointerout', { target: n.el, relatedTarget: f.plot, pointerType: 'mouse' });
     assert.equal(f.scheduled, 1);
     f.choose('static');
@@ -259,16 +259,37 @@ test('temporary hover lines never shift the 240 and 450 tiers', () => {
   extra(g, 1); g.dispose.linksChanged();
   assert.equal(g.graph.dataset.motionEffective, 'immersive', 'hover lines must not cross the 200 tier');
   g.dispose();
-  // 450 only throttles the repaint cadence; hover lines must not slow it either.
+  // Temporary lines must not change cadence.
   const h = fixture({count: 180, relations: 260, orbital: true, motion: 'immersive', persistentLinks: 180});
   assert.equal(h.graph.dataset.motionEffective, 'orbit');
   h.visibility(1);
   const cadence = moves(h, 8);
-  assert.equal(cadence, 4, '440 steady edges still repaint about every 66ms');
+  assert.equal(cadence, 8, '440 steady edges repaint every 34ms');
   extra(h, 15); h.dispose.linksChanged();
   assert.equal(h.graph.dataset.motionEffective, 'orbit', 'hover lines must not cross the 450 tier');
   assert.equal(moves(h, 8), cadence, 'hover lines must not slow the repaint cadence');
   h.dispose();
+});
+
+test('144 Hz refresh keeps 30 orbital updates per second and resumes without a jump', () => {
+  const f = fixture({ orbital: true, count: 200 });
+  f.visibility(1);
+  const read = () => f.nodes[0].el.getAttribute('transform');
+  f.frames(1, 1000 / 144);
+  let changes = 0;
+  for (let i = 0; i < 144; i++) {
+    const before = read();
+    f.frames(1, 1000 / 144);
+    if (read() !== before) changes++;
+  }
+  assert.equal(changes, 30);
+  const frozen = read();
+  f.dispose.selectStar(true);
+  f.frames(10, 1000);
+  f.dispose.selectStar(false);
+  f.frames();
+  assert.equal(read(), frozen);
+  f.dispose();
 });
 
 test('timeline transition uses anonymous dots only and drops all transient DOM', () => {

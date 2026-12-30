@@ -104,7 +104,9 @@ if(process.argv.includes('--browser')){
     const node=i=>button(`记忆 ${i}`);
     const transform=locator=>locator.getAttribute('transform');
     await mount('graph');assert.equal(await p.locator('.sl-core').count(),2);
-    await node(3).hover();assert(await node(1).evaluate(n=>n.classList.contains('sl-lit')));assert(await node(5).evaluate(n=>n.classList.contains('sl-wash')));
+    await node(3).hover();
+    assert.equal(await p.locator('.sl-node.sl-wash, .sl-node.sl-lit').count(), 0);
+    assert.equal(await node(5).evaluate(n=>getComputedStyle(n).opacity), '1');
     assert.equal(await p.locator('.sl-belongs').count(), 2);
     await node(1).locator('circle').last().hover();
     assert.equal(await p.locator('.sl-belongs').count(), 3);
