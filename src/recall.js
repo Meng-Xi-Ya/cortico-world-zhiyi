@@ -16,6 +16,10 @@ export {
 } from './ranking.js';
 
 const abort = (signal) => signal?.throwIfAborted();
+const linkSettings = new Set([
+  'memoryRead', 'memoryManage', 'jobLinkRemote', 'embeddingEnabled', 'provider', 'baseUrl', 'model',
+  'rerankEnabled', 'rerankUrl', 'rerankModel', 'dailyRequests', 'concurrency', 'timeoutMs', 'rerankTimeoutMs',
+]);
 const rebuildChanged = () => fault('向量设置或待索引数量已变化，或重建内容已变化；请重新核对后再重建。');
 const explain = (e) => (e?.safe === true ? e.message : '语义服务异常，请检查配置、网络和返回格式');
 const rankReason = (e) => (e instanceof RerankFault ? e.reason : 'request');
@@ -41,6 +45,7 @@ export class Recall {
     this.lastError = '';
     this.generation = 0;
     this.configRevision = 0;
+    this.linkRevision = 0;
     this.inFlight = new Set();
     db.exec(`${recallLogSchema}
       CREATE TABLE IF NOT EXISTS recall_quota(day TEXT PRIMARY KEY, used INTEGER NOT NULL);`);
@@ -112,8 +117,10 @@ export class Recall {
       throw fault('语义配置已变化，请重试');
     return latest;
   }
-  configChanged() {
+  configChanged(patch) {
     this.configRevision++;
+    // Key rotation, restore and reset have no settings patch. Invalidate those unconditionally.
+    if (!patch || Object.keys(patch).some(key => linkSettings.has(key))) this.linkRevision++;
     if (!allowed(this.getConfig(), 'memoryRead')) {
       for (const controller of this.#toolSearches) controller.abort(new RerankFault('permission'));
     }

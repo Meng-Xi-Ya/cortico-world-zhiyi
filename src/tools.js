@@ -743,7 +743,7 @@ async function execute(w, name, a, ctx, audit) {
         let publish;
         const linked = transaction(w.db, () =>
           jobs.recordLink(a.jobId, a.from, a.to, a.cursor, a.evidence, ({ job }) => {
-            verify();
+            verify(job);
             return store.modify('link', {
               from: a.from,
               to: a.to,

@@ -1,4 +1,4 @@
-import { allowed, requirePermission } from './permissions.js';
+import { allowed } from './permissions.js';
 import { cancellable } from './async.js';
 import { changedEvidence, evidenceFor, linkEventStamp } from './evidence.js';
 import { discoverableMemory, endpointStamp, linkEvidenceState } from './relations.js';
@@ -51,11 +51,11 @@ function similar(query, vector, norm, min) {
 }
 
 // Check the same permission, pair and quota before sending, between requests and under the writer lock.
-function endpoints(w, a, job, review, check) {
+function endpoints(w, a, job, review, check, checkedJob) {
   check();
-  requirePermission(w.cfg, 'jobLink');
   const { jobs, store, db } = w;
-  if (jobs.checkLink(a.jobId, a.from, a.to, a.cursor, a.evidence) !== job || job.review !== review) throw stale();
+  const active = checkedJob ?? jobs.checkLink(a.jobId, a.from, a.to, a.cursor, a.evidence);
+  if (active !== job || active.review !== review) throw stale();
   const proof = evidenceFor(w.host, a, true);
   if (job.linkEvents.get(a.cursor) !== linkEventStamp(proof.event, proof.body)) throw changedEvidence();
   const rows = [a.from, a.to].map(id => {
@@ -81,11 +81,11 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
   const { jobs, recall, db } = w;
   const job = jobs.checkLink(a.jobId, a.from, a.to, a.cursor, a.evidence);
   const review = job.review;
-  const inspect = () => endpoints(w, a, job, review, check);
-  const { rows, retry, proof } = inspect();
+  const inspect = checkedJob => endpoints(w, a, job, review, check, checkedJob);
+  const { rows, retry, proof } = inspect(job);
   const state = linkEvidenceState(proof.excerpt, ...rows, a.type, proof.body);
-  if (retry || state === 'local') return () => {
-    if (!inspect().retry && retry) throw stale();
+  if (retry || state === 'local') return checkedJob => {
+    if (!inspect(checkedJob).retry && retry) throw stale();
   };
   const c = { ...w.cfg };
   const embed = allowed(c, 'semantic'), rank = allowed(c, 'rerank');
@@ -97,13 +97,13 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
   const query = proof.excerpt, documents = rows.map(vectorInput);
   noSecrets(documents);
   const taskSignal = AbortSignal.any([w.cancel?.signal, job.token.signal].filter(Boolean));
-  const { generation, configRevision } = recall;
+  const { generation, linkRevision } = recall;
   const provider = embed && vectorFingerprint(c);
   const cached = embed && rows.map((row, i) => cachedVector(db, provider, row.id, documents[i]));
   const current = () => {
     taskSignal.throwIfAborted();
     if (!allowed(w.cfg, 'jobLinkRemote') || consent !== w.revoked?.jobLinkRemote) throw stale();
-    if (w.recall !== recall || w.db !== db || recall.configRevision !== configRevision ||
+    if (w.recall !== recall || w.db !== db || recall.linkRevision !== linkRevision ||
         recall.generation !== generation || allowed(w.cfg, 'semantic') !== embed || allowed(w.cfg, 'rerank') !== rank)
       throw stale();
     if (embed) recall.current(c, vectorOptions);
@@ -111,14 +111,14 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
   };
   const vectorOptions = embed && { requiresRead: true, key: recall.getKey?.() ?? '', writeCheck: current };
   const rankOptions = rank && { requiresRead: true, key: recall.getRerankKey?.() ?? '', writeCheck: current };
-  function verify() {
-    inspect();
+  function verify(checkedJob) {
+    inspect(checkedJob);
     current();
     if (embed && cached.some((v, i) => v && cachedVector(db, provider, rows[i].id, documents[i])?.stamp !== v.stamp))
       throw stale();
   }
   const key = vectorHash(JSON.stringify([
-    a.from, a.to, a.type, a.cursor, query, job.linkEvents.get(a.cursor), generation, configRevision,
+    a.from, a.to, a.type, a.cursor, query, job.linkEvents.get(a.cursor), generation, linkRevision,
     provider, embed && cached.map(v => v?.stamp), rank && c.rerankUrl, rank && c.rerankModel,
     vectorOptions?.key, rankOptions?.key,
   ]));

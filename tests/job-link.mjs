@@ -115,6 +115,28 @@ test('search settings alone do not authorize link requests, and local linking st
   assert.equal(f.recall.status().today, 0);
 });
 
+test('changing log retention during a shared link check preserves its result and request budget', async t => {
+  const f = await semanticFixture(t, { logDays: 30 });
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  f.server.onCall = stage => {
+    if (stage === 'embed') {
+      started.resolve();
+      return release.promise;
+    }
+  };
+  const first = f.link();
+  await started.promise;
+  f.set({ logDays: 31 });
+  f.recall.configChanged({ logDays: 31 });
+  const second = f.link();
+  release.resolve();
+  const results = await Promise.all([first, second]);
+  assert.equal(results.filter(r => r.alreadyLinked).length, 1);
+  assert.deepEqual(f.calls.map(r => r.stage), ['embed', 'rank']);
+  assert.equal(f.status().pending.links, 1);
+  assert.equal(f.store.edges().length, 1);
+});
+
 test('revoking only link consent invalidates pending checks even after regrant', async t => {
   const f = await semanticFixture(t);
   f.server.onCall = () => {
@@ -285,6 +307,34 @@ test('causality needs evidence of direction, not chronology, negation or a clipp
   assert.deepEqual(f.calls, []);
   assert.ok((await f.link(cause)).ok);
   assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
+});
+
+test('automatic links distinguish a correction or question from unrelated negative context', async t => {
+  const quote = '咖啡机漏水更换密封圈导致香山公园拍摄枫叶的行程推迟';
+  const extra = [quote + '吗？', '如果' + quote + '，就改去图书馆。', quote + '。这两件事其实无关。',
+    quote + '。晚餐菜单和预算无关。'];
+  const f = await semanticFixture(t, {}, { extra });
+  for (const cursor of f.cursors.slice(0, 3)) {
+    await assert.rejects(f.link({ cursor, evidence: quote, type: 'cause' }), /两端|方向/);
+  }
+  assert.equal(f.status().pending.links, 0);
+  assert.ok((await f.link({ cursor: f.cursors[3], evidence: quote, type: 'cause' })).ok);
+  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
+  assert.deepEqual(f.calls, []);
+});
+
+for (const full of [false, true]) test(`unrelated denials and corrections agree for full quote=${full}`, async t => {
+  const quote = '咖啡机漏水更换密封圈导致香山公园拍摄枫叶的行程推迟';
+  const extra = [quote + '。其实维修咖啡机和香山赏枫无关。', quote + '。这句话说错了。',
+    quote + '，跟天气完全无关。晚餐菜单和预算无关。'];
+  const f = await semanticFixture(t, {}, { extra });
+  const cause = i => f.link({ type: 'cause', cursor: f.cursors[i], evidence: full ? extra[i] : quote });
+  await assert.rejects(cause(0), /两端|方向/);
+  await assert.rejects(cause(1), /两端|方向/);
+  assert.equal(f.status().pending.links, 0);
+  assert.ok((await cause(2)).ok);
+  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
+  assert.deepEqual(f.calls, []);
 });
 
 test('negative statements and unrelated sequential events never create links or trigger remote checks', async t => {
@@ -697,7 +747,7 @@ test('write-quota-full and read-only-plus-link jobs still review and link up to 
       occurredAt: START - i * DAY,
     }, true));
   }
-  const evidence = '今天又说起白沙海滩看日落和蓝色贝壳的回忆。';
+  const evidence = '今天又说起白沙海滩看日落和蓝色贝壳的回忆。明天继续学习钢琴。';
   const cursor = f.add(evidence);
 
   const { jobId } = await f.run();
@@ -707,9 +757,14 @@ test('write-quota-full and read-only-plus-link jobs still review and link up to 
   assert.equal(review.canLink, true);
   assert.equal(review.remainingLinks, 2);
 
-  await f.call('manage', {
+  await assert.rejects(f.call('manage', {
     action: 'link', jobId, from: olds[1].id, to: olds[0].id, type: 'next',
     cursor, evidence: '白沙海滩看日落', reason: '同一海滩两次日落先后记录',
+  }), /两端|方向/);
+  assert.equal(f.status().pending.links, 0);
+  await f.call('manage', {
+    action: 'link', jobId, from: olds[1].id, to: olds[0].id, type: 'next',
+    cursor, evidence: '又说起白沙海滩看日落', reason: '同一海滩两次日落先后记录',
   });
   await f.call('manage', {
     action: 'link', jobId, from: olds[2].id, to: olds[3].id, type: 'related',

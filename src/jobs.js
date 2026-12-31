@@ -64,7 +64,8 @@ function organizeNote(job, limit) {
       '逐对核对原文，能说清具体联系时再用 public_memory_manage(action="link",jobId,from,to,type,cursor,evidence,reason) 连线，最多 ' + limit + ' 条。' +
       '引用能分别对应两端具体细节的本批可信原话。回顾后若又写入，请重新回顾再连线或完成。' +
       '原因指向结果用 cause，前事指向后续用 next，证据指向结论用 supports，其他明确联系用 related。' +
-      '摘录要包含关系和方向的依据。原话否定联系、方向不明或只有关键词相同就跳过。冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
+      '结合上下文理解原话，只引用能说明这两条记忆联系的部分。疑问、假设、已纠正的说法或方向拿不准时可以跳过。' +
+      '冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
     '没有值得留下的内容也可以。处理完请调用 public_memory_reflect(action="finish",jobId) 确认完成。',
   ].filter(Boolean).join('\n');
 }
@@ -604,7 +605,7 @@ export class Jobs {
   }
   recordLink(jobId, from, to, cursor, excerpt, fn, afterCommit = (publish) => publish()) {
     const job = this.checkLink(jobId, from, to, cursor, excerpt);
-    const result = fn({ job, checkQuota: () => this.linkQuota(job) });
+    const result = fn({ job });
     if (result && !result.alreadyLinked) {
       const { today, reminisced, reflection, creates, updates, links } = this.usage();
       const state = this.persist({

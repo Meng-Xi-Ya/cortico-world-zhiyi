@@ -568,7 +568,7 @@ class Zhiyi {
     }
     if (vectorEndpoint) this.db.prepare("DELETE FROM meta WHERE k='endpoint'").run();
     if (rankEndpoint) this.db.prepare("DELETE FROM meta WHERE k='rerankEndpoint'").run();
-    this.recall.configChanged();
+    this.recall.configChanged(patch);
     this.jobs.changed(patch);
     if (next.logDays < previous.logDays) pruneOperationLogs(this.db, next.logDays);
     this.reminders.changed();

@@ -97,26 +97,23 @@ try {
     assert(await consent.isVisible());
     assert.equal(await consent.isChecked(), false);
     assert.equal(await automatic.isChecked(), false);
+    const description = await consent.getAttribute('aria-describedby');
+    assert.equal(await schedule.locator(`[id="${description}"]`).innerText(), '手动和定时整理可能外发原话摘录、标题和摘要。');
     await consent.click();
-    const note = schedule.locator('.sa-confirm');
-    await note.waitFor();
-    assert.match(await note.innerText(), /手动和定时整理.*向量检索和重排序.*原话摘录.*标题和摘要.*收费/s);
+    assert.equal(await schedule.locator('.sa-confirm').count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await note.getByRole('button', { name: '取消' }).click();
-    assert.equal(await consent.isChecked(), false);
-    assert.deepEqual(await page.evaluate(() => savedPatches), patches);
-    await consent.click();
-    await note.getByRole('button', { name: '确认开启' }).click();
     patches.push({ jobLinkRemote: true });
     await page.waitForFunction(n => savedPatches.length === n, patches.length);
+    assert.deepEqual(await page.evaluate(() => savedPatches), patches);
     assert(await consent.isChecked());
     await consent.click();
     patches.push({ jobLinkRemote: false });
     await page.waitForFunction(n => savedPatches.length === n, patches.length);
+    assert.equal(await consent.isChecked(), false);
     assert.deepEqual(await page.evaluate(() => savedPatches), patches);
     assert.equal(await automatic.isChecked(), false);
   }
-  console.log('PASS independent link consent in schedule card: default off, cancel, enable and revoke');
+  console.log('PASS independent link consent in schedule card: default off, one-click enable and revoke');
   await page.evaluate(async cfg => {
     const { mountLogs } = await import('/admin.js');
     const root = document.createElement('main');
