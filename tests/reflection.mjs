@@ -133,6 +133,44 @@ test('reflection summaries follow individual completed logs across restart, rete
   assert.equal(f.status().lastSummary, '');
 });
 
+test('missing cognition explicitly fails organization but permits main-session reflection', async t => {
+  const f = fixture(t, { jobMode: 'cognition' });
+  f.add('下午去了展览馆');
+  assert.equal((await f.runOrganize()).status, 'failed');
+  assert.equal(f.pushed.length, 0);
+  const result = await f.runManual();
+  assert.equal(result.status, 'pending');
+  assert.deepEqual(f.pushed[0].meta, { jobId: result.jobId, kind: 'reflection' });
+  assert.equal(f.status().pending.reflection, true);
+  assert.equal(f.status().pending.mode, 'main');
+});
+
+test('a successful request without finish never commits either cursor', async t => {
+  const f = fixture(t, { jobMode: 'cognition' });
+  f.host.cognition = { request: async () => ({ text: 'ok' }) };
+  f.add('整理旧相册');
+  const before = [f.j.state.cursor, f.j.reflectionState.cursor];
+  for (const run of [f.runOrganize, f.runManual]) {
+    const result = await run();
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason, /未提交完成回执/);
+    assert.equal(f.j.job, null);
+    assert.deepEqual([f.j.state.cursor, f.j.reflectionState.cursor], before);
+  }
+});
+
+test('cancelled job cannot render or finish the following job', async t => {
+  const f = fixture(t, { jobMode: 'main' });
+  f.add('整理今日照片');
+  const first = await f.runOrganize();
+  f.j.run('cancelJob', first);
+  const second = await f.runManual();
+  assert.equal(f.pushed[0].render(), null);
+  await assert.rejects(f.call('reflect', { action: 'finish', jobId: first.jobId }));
+  assert.equal(f.j.job.id, second.jobId);
+  assert.ok(f.pushed[1].render());
+});
+
 test('reflection checks decay both at collection and when pending is claimed', async t => {
   const f = fixture(t, { decayEnabled: true, jobMode: 'main' });
   t.mock.timers.enable({ apis: ['Date'], now: START - 200 * DAY });

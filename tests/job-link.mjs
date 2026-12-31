@@ -335,10 +335,19 @@ test('zero-match review finishes cleanly, concurrent edits and revocation block 
   const f = fixture(t);
   const cursor = f.add('今天天气不错，随意打了个招呼。');
   const firstJob = (await f.run()).jobId;
+  assert.equal(f.status().pending.reviewed, false);
+  assert.equal(f.status().pending.checked, 0);
+  assert.equal(f.status().pending.reflection, false);
+  assert.equal(f.j.details({ events: [], kind: 'organize', reflection: true }).reflection, false);
+  assert.equal(f.j.details({ events: [], reflection: true }).kind, 'reflection');
   await f.call('reflect', { action: 'pending', jobId: firstJob });
   const emptyReview = await f.call('reflect', { action: 'relation_candidates', jobId: firstJob });
   assert.equal(emptyReview.checked, 0);
+  assert.equal(f.status().pending.reviewed, true);
+  assert.equal(f.status().pending.checked, 0);
   assert.equal((await f.call('reflect', { action: 'finish', jobId: firstJob })).status, 'completed');
+  const history = operationLogs(f.db, { category: 'job' }).items.filter(r => r.id === firstJob);
+  assert.deepEqual(history.map(r => [r.detail.reviewDone, r.detail.reviewed]), [[true, 0], [false, 0]]);
 
   // Concurrent edit invalidates link submission.
   const a = f.store.run('create', {

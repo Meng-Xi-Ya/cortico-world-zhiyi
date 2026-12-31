@@ -731,8 +731,8 @@ async function execute(w, name, a, ctx, audit) {
             const toRow = store.view(store.raw(a.to));
             if (!discoverableMemory(fromRow) || fromRow.locked || !discoverableMemory(toRow) || toRow.locked)
               throw Error('两端记忆当前不可连线');
-            if (endpointStamp(fromRow) !== job.visibleStamps?.get(a.from) ||
-                endpointStamp(toRow) !== job.visibleStamps?.get(a.to))
+            if (endpointStamp(fromRow) !== job.review.stamps.get(a.from) ||
+                endpointStamp(toRow) !== job.review.stamps.get(a.to))
               throw Error('候选记忆已变更，请重新调用 relation_candidates');
             const [pA, pB] = a.from < a.to ? [a.from, a.to] : [a.to, a.from];
             if (w.db.prepare('SELECT 1 FROM relation_ignored WHERE src=? AND dst=?').get(pA, pB))

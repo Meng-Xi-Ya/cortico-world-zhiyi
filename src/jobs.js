@@ -15,6 +15,7 @@ const stamp = (cfg) =>
 const reflectionStamp = (cfg) =>
   `${allowed(cfg, 'reflection')}:${cfg.reflectionTime ?? '22:00'}`;
 const canSchedule = (cfg) => allowed(cfg, 'organize') && cfg.jobMode !== 'manual';
+const taskKind = job => job?.kind ?? (job?.reflection ? 'reflection' : 'organize');
 const text = (s, n) => (typeof s === 'string' ? s.trim().slice(0, n) : '');
 const EVENT_BATCH = 16,
   MAX_RANGE = 256,
@@ -193,7 +194,7 @@ export class Jobs {
   log(status, reason, job, trigger) {
     const at = this.now();
     trigger ??= job?.trigger ?? 'scheduled';
-    const isReflection = job?.kind === 'reflection' || trigger === 'reflection' || trigger === 'manualReflection';
+    const isReflection = job ? taskKind(job) === 'reflection' : trigger === 'reflection' || trigger === 'manualReflection';
     const isManual = trigger === 'manual' || trigger === 'manualReflection';
     const action = isReflection
       ? (isManual ? 'manualReflection' : 'scheduledReflection')
@@ -211,9 +212,10 @@ export class Jobs {
       count: job?.events.length ?? 0,
       creates: job?.creates ?? 0,
       updates: job?.updates ?? 0,
-      reflection: isReflection || !!job?.reflection,
-      ...(job && (job.canLink || job.reviewed || job.links) ? {
-        checked: job.checkedCount ?? 0,
+      reflection: isReflection,
+      ...(job && (job.canLink || job.review?.completed || job.links) ? {
+        checked: job.review?.count ?? 0,
+        reviewDone: !!job.review?.completed,
         links: job.links ?? 0,
       } : {}),
     };
@@ -414,12 +416,13 @@ export class Jobs {
   details(job) {
     if (!job) return null;
     const {
-      id, createdAt, mode, trigger, kind = 'organize', creates, updates, links = 0,
-      reflection, canLink = false, reviewed = false,
+      id, createdAt, mode, trigger, creates, updates, links = 0, canLink = false,
     } = job;
+    const kind = taskKind(job);
+    const reviewed = !!job.review?.completed;
     return {
-      id, createdAt, mode, trigger, kind, count: job.events.length, creates, updates, reflection,
-      ...(canLink || reviewed || links ? { links, checked: job.checkedCount ?? 0, reviewed } : {}),
+      id, createdAt, mode, trigger, kind, count: job.events.length, creates, updates, reflection: kind === 'reflection',
+      ...(canLink || reviewed || links ? { links, checked: job.review?.count ?? 0, reviewed } : {}),
     };
   }
   reflectionStatus(now = this.now()) {
@@ -532,7 +535,7 @@ export class Jobs {
         this.job = null;
         return result;
       }
-      if (job.canLink && !job.reviewed) throw Error('请先调用 relation_candidates 回顾相关旧记忆，再提交 finish');
+      if (job.canLink && !job.review?.completed) throw Error('请先调用 relation_candidates 回顾相关旧记忆，再提交 finish');
       this.save({ cursor: job.cursor });
       job.completed = true;
       releaseWriteBatch(job);
@@ -577,18 +580,15 @@ export class Jobs {
   }
   recordReview(jobId, review) {
     const job = this.requireActiveJob(jobId);
-    job.reviewed = true;
-    job.checkedCount = review.checked;
-    job.visibleIds = new Set(review.visibleIds);
-    job.visibleStamps = new Map(review.stamps);
+    job.review = { completed: true, count: review.checked, stamps: new Map(review.stamps) };
     return job;
   }
   checkLink(jobId, from, to, cursor, excerpt) {
     const job = this.requireLinkableJob(jobId);
-    if (!job.reviewed) throw Error('请先调用 relation_candidates 回顾相关旧记忆后再连线');
+    if (!job.review?.completed) throw Error('请先调用 relation_candidates 回顾相关旧记忆后再连线');
     this.matchEvidence(job, cursor, excerpt);
     if (!from || !to || from === to) throw Error('请选择两条不同的有效记忆');
-    if (!job.visibleIds?.has(from) || !job.visibleIds?.has(to))
+    if (!job.review.stamps.has(from) || !job.review.stamps.has(to))
       throw Error('只能连接本次整理回顾中可见的记忆');
     return job;
   }
@@ -762,7 +762,6 @@ export class Jobs {
         creates: 0,
         updates: 0,
         links: 0,
-        reflection: true,
         canWrite: allowed(cfg, 'memoryWrite'),
         canLink: false,
         read: false,
@@ -876,11 +875,9 @@ export class Jobs {
         creates: 0,
         updates: 0,
         links: 0,
-        checkedCount: 0,
-        reviewed: false,
+        review: { completed: false, count: 0 },
         touchedIds: new Set(),
         kind: 'organize',
-        reflection: false,
         canWrite: allowed(cfg, 'memoryWrite'),
         canLink: allowed(cfg, 'jobLink'),
         read: false,
@@ -894,7 +891,7 @@ export class Jobs {
         creates,
         updates,
         links,
-        reflection: false,
+        reflection: usage.reflection ?? false,
       });
       this.job = job;
       this.expiry = setTimeout(() => this.fail(job, '整理超时，未推进进度'), DEADLINE);
