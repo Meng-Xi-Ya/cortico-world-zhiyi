@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { defaults } from '../src/config.js';
 import { Recall } from '../src/recall.js';
-import { findExisting, ignoreRelation, relationCandidates } from '../src/relations.js';
+import { findExisting, ignoreRelation, jobRelationCandidates, relationCandidates } from '../src/relations.js';
+import { initLogs, recordOperation } from '../src/logs.js';
 import { Store } from '../src/store.js';
 import { DAY } from '../src/time.js';
 
@@ -30,6 +31,28 @@ function fixture(t) {
   );
   return { w: { store, recall, cfg }, make, db, vector };
 }
+
+test('read logs do not interrupt an organizer scan across pages', async t => {
+  const { w, make, db } = fixture(t);
+  initLogs(db);
+  for (let i = 0; i < 134; i++) make({ content: `晨跑训练记录${i}` });
+  const review = jobRelationCandidates(w, { events: [{ text: '晨跑训练记录' }] });
+  recordOperation(db, { category: 'memory', source: 'model', action: 'read' });
+  assert.equal((await review).checked, 8);
+});
+
+test('unrelated edges leave backfill pagination stable', async t => {
+  const { w, make } = fixture(t);
+  const query = { title: '茶园散步', limit: 1 };
+  for (const content of ['走过北门茶园', '绕行南门茶园']) make({ title: query.title, content });
+  const x = make({ content: '钢琴练习' }), y = make({ content: '钢琴考级' });
+  const first = await findExisting(w, query);
+  assert.equal(first.total, 2);
+  const next = { ...query, snapshot: first.snapshot, offset: first.next };
+  const second = await findExisting(w, next);
+  w.store.run('link', { from: x.id, to: y.id, type: 'related' }, true);
+  assert.deepEqual(await findExisting(w, next), second);
+});
 
 function events(make) {
   const first = make({

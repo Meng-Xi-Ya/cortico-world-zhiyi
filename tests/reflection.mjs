@@ -133,6 +133,23 @@ test('reflection summaries follow individual completed logs across restart, rete
   assert.equal(f.status().lastSummary, '');
 });
 
+test('reflection checks decay both at collection and when pending is claimed', async t => {
+  const f = fixture(t, { decayEnabled: true, jobMode: 'main' });
+  t.mock.timers.enable({ apis: ['Date'], now: START - 200 * DAY });
+  const faded = f.store.run('create', { content: '南门看过展览', kind: 'experience' }, true);
+  t.mock.timers.setTime(START - 60 * DAY);
+  const fuzzy = f.store.run('create', { content: '北门看过演出', kind: 'experience' }, true);
+  t.mock.timers.setTime(START);
+  for (const m of [faded, fuzzy]) f.store.run('update', { id: m.id, title: m.content + '更正' }, true);
+  const ticket = f.store.run('create', { content: '入场券', expiresAt: START + 500 }, true);
+  f.add('今天散步了。');
+  const { jobId } = await f.runManual();
+  assert.deepEqual(f.j.job.memories, [ticket.id, fuzzy.id]);
+  f.setNow(START + 1000);
+  const { memories } = await f.call('reflect', { action: 'pending', jobId });
+  assert.deepEqual(memories.map(m => [m.id, m.status]), [[fuzzy.id, 'fuzzy']]);
+});
+
 test('midnight timer releases an unclaimed reflection without a receipt or poll', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(t, { jobMode: 'main', dailyReflectionEnabled: false });

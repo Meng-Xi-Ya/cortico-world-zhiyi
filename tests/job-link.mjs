@@ -74,6 +74,53 @@ function fixture(t, overrides = {}) {
   return { db, cfg, store, j, w, host, call, add, set, pushed, run: () => j.run('runNow'), status: () => j.run('jobStatus') };
 }
 
+for (const reverse of [false, true]) test(`review reasons belong to the exact pair, reverse=${reverse}`, async t => {
+  const f = fixture(t);
+  const maple = f.store.run('create', {
+    title: '香山红叶', kind: 'commitment', subject: 'shared', content: '我们约好秋天去香山公园看红叶，带上相机拍摄枫叶。',
+  }, true);
+  const repair = f.store.run('create', {
+    title: '咖啡机检查', content: '咖啡机水垢需要清理，漏水的密封圈也需要更换。',
+  }, true);
+  const rows = [
+    { title: '香山公园赏枫', content: '今天我们一起去香山公园看红叶，带上相机拍摄枫叶。', subject: 'shared' },
+    { title: '咖啡机维修', content: '更换漏水的密封圈，清理咖啡机水垢。', subject: 'self' },
+  ];
+  for (const row of rows) row.cursor = f.add(row.content);
+  const { jobId } = await f.run();
+  await f.call('reflect', { action: 'pending', jobId });
+  for (const row of reverse ? [...rows].reverse() : rows) {
+    const result = await f.call('write', { ...row, action: 'create', jobId, evidence: row.content, kind: 'experience' });
+    row.id = result.id;
+  }
+  const { pairs } = await f.call('reflect', { action: 'relation_candidates', jobId });
+  assert.equal(pairs.length, 2);
+  for (const [old, current, expected] of [[maple, rows[0], /香山/], [repair, rows[1], /咖啡|漏水|密封/]]) {
+    const pair = pairs.find(p => p.from === old.id && p.to === current.id);
+    assert.ok(pair);
+    assert.match(pair.reasons.join(' '), expected);
+  }
+  assert.equal(f.store.edges().length, 0);
+});
+
+test('review excludes expired entries and uses the current fuzzy state for both endpoints', async t => {
+  const f = fixture(t, { decayEnabled: true });
+  t.mock.timers.enable({ apis: ['Date'], now: START - 60 * DAY });
+  const old = f.store.run('create', { title: '山顶展览', content: '山顶展览入场要带学生证。' }, true);
+  t.mock.timers.setTime(START);
+  f.store.run('create', { title: '山顶展览门票', content: '已购山顶展览门票。', expiresAt: START - 1 }, true);
+  const evidence = '山顶展览门票入场要带学生证，已经取到门票。';
+  const cursor = f.add(evidence);
+  const { jobId } = await f.run();
+  await f.call('reflect', { action: 'pending', jobId });
+  const current = await f.call('write', { action: 'create', jobId, cursor, evidence, content: evidence });
+  const review = await f.call('reflect', { action: 'relation_candidates', jobId });
+  assert.equal(f.store.run('read', old).status, 'fuzzy');
+  assert.deepEqual(review.items.map(m => m.id), [old.id]);
+  assert.ok((await f.call('manage', { action: 'link', jobId, from: old.id, to: current.id,
+    type: 'related', cursor, evidence, reason: '同一展览' })).ok);
+});
+
 test('job link limits are validated and invalid limits disable scheduling', () => {
   assert.equal(legacyDefaults().scheduleEnabled, false);
   assert.equal(legacyDefaults().jobLinks, 3);
