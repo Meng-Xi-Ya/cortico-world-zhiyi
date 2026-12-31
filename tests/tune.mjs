@@ -152,6 +152,25 @@ if (process.argv.includes('--browser')) {
     const max = await checkLabels();
     assert(max > zoomed && max <= size);
     console.log({initial,zoomed,max});
+    for (let i = 0; i < 10; i++) await p.getByRole('button', { name: '−', exact: true }).click();
+    const dense = await p.locator('.sl-node:not(.sl-core) circle:last-of-type').evaluateAll(items => {
+      const points = items.map(el => {
+        const box = el.getBoundingClientRect();
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      });
+      return points.find(a => points.filter(b => Math.hypot(a.x - b.x, a.y - b.y) < 75).length > 5);
+    });
+    assert(dense);
+    await p.mouse.move(dense.x, dense.y);
+    const nearest = await p.locator('.sl-node:not(.sl-core)').evaluateAll((nodes, point) => nodes.map(n => {
+      const box = n.querySelector('circle:last-of-type').getBoundingClientRect();
+      return { near: n.classList.contains('sl-near'),
+        distance: Math.hypot(box.x + box.width / 2 - point.x, box.y + box.height / 2 - point.y) };
+    }).sort((a, b) => a.distance - b.distance).map(n => n.near), dense);
+    assert.deepEqual(nearest, nearest.map((_, i) => i < 5));
+    await checkLabels();
+    await p.mouse.move(0, 0);
+    assert.equal(await p.locator('.sl-near').count(), 0);
     await p.getByRole('button', { name: '居中', exact: true }).click();
     assert.equal(await captions(), initial);
     const outer = p.locator('.sl-node:not(.sl-core) circle:last-of-type');

@@ -336,6 +336,7 @@ export function constellation(
     tooltip.hidden = !tip;
   }
   const lensRadius = 80;
+  const previewLimit = 5;
   let cursor, dirty = true, pointerChanged = false;
   const nearby = new Map(), near = [], changed = [];
   function preview(position, settle = true) {
@@ -365,8 +366,12 @@ export function constellation(
     }
     const active = hovered || focused;
     for (const n of ranked) {
-      const close = nearby.has(n) || active?.star === n;
-      if (close) near.push(n);
+      if (nearby.has(n) || active?.star === n) near.push(n);
+    }
+    near.sort((a, b) => (nearby.get(a) ?? -1) - (nearby.get(b) ?? -1));
+    if (near.length > previewLimit) near.length = previewLimit;
+    for (const n of ranked) {
+      const close = near.includes(n);
       if (close !== n.near) {
         n.near = close;
         n.el.classList.toggle('sl-near', close);
@@ -374,7 +379,6 @@ export function constellation(
         changed.push(n);
       }
     }
-    near.sort((a, b) => (nearby.get(a) ?? -1) - (nearby.get(b) ?? -1));
     if (plot.isConnected && (dirty || changed.length)) {
       labels.measure(dirty ? targets : changed, dirty);
       dirty = false;
