@@ -1,19 +1,16 @@
-import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { defaults, legacyDefaults, normalizeConfig, validate } from '../src/config.js';
 import { Jobs, nextReflectionCheck } from '../src/jobs.js';
 import { Recall } from '../src/recall.js';
 import { clearOperationLogs, operationLogs, pruneOperationLogs } from '../src/logs.js';
-import { Store } from '../src/store.js';
-import { tools } from '../src/tools.js';
+import { jobFixture, toolCaller } from './job-fixture.mjs';
 
 const DAY = 86_400_000;
 const START = Date.parse('2026-10-15T21:55:00+08:00');
 const SLOT_TODAY = Date.parse('2026-10-15T22:00:00+08:00');
 
 function fixture(t, overrides = {}) {
-  const db = new DatabaseSync(':memory:');
   const cfg = {
     ...defaults(),
     memoryRead: true,
@@ -26,19 +23,7 @@ function fixture(t, overrides = {}) {
   };
   let now = START;
   let j;
-  const events = [];
-  const pushed = [];
-  const store = new Store(db, () => cfg);
-  db.exec('CREATE TABLE writes(ts INTEGER,evidence TEXT,exempt INTEGER);');
-  const host = {
-    store: {
-      latestCursor: () => events.length,
-      get: (cursor) => events[cursor - 1],
-      range: ({ fromCursor, toCursor, source, origin }) =>
-        events.filter((e) => fromCursor <= e.cursor && e.cursor <= toCursor && e.source === source && e.origin === origin),
-    },
-    pushDeferred: (event, opts) => pushed.push({ source: 'zhiyi', ...event, opts }),
-  };
+  const { db, store, host, add, pushed } = jobFixture(t, cfg, () => now, () => j?.stop());
   const recall = new Recall(db, store, () => cfg, () => '');
   const w = { running: true, db, cfg, store, recall, host, revoked: {}, get jobs() { return j; } };
   const start = () => {
@@ -47,25 +32,7 @@ function fixture(t, overrides = {}) {
     j.start();
   };
   start();
-  const handlers = new Map(tools(w).map(({ name, handler }) => [name, handler]));
-  const call = async (name, args) => {
-    const res = await handlers.get(`public_memory_${name}`)(args);
-    if (res && typeof res === 'object' && res.failed) throw Error(res.text);
-    return JSON.parse(res);
-  };
-  const add = (text, fields = {}) => {
-    const event = {
-      source: 'console',
-      type: 'console.message',
-      origin: 'internal',
-      cursor: events.length + 1,
-      ts: new Date(now).toISOString(),
-      text,
-      ...fields,
-    };
-    events.push(event);
-    return event.cursor;
-  };
+  const call = toolCaller(w);
   const set = (patch) => {
     Object.assign(cfg, patch);
     for (const key of ['memoryRead', 'memoryWrite', 'memoryManage', 'dailyReflectionEnabled']) {
@@ -76,10 +43,6 @@ function fixture(t, overrides = {}) {
     }
     j.changed(patch);
   };
-  t.after(() => {
-    j?.stop();
-    db.close();
-  });
   return {
     db, cfg, store, host, pushed, call, add, set, start,
     get j() { return j; },

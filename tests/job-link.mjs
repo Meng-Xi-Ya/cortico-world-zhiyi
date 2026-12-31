@@ -6,13 +6,12 @@ import { Jobs } from '../src/jobs.js';
 import { operationLogs } from '../src/logs.js';
 import { Recall } from '../src/recall.js';
 import { Store } from '../src/store.js';
-import { tools } from '../src/tools.js';
+import { jobFixture, toolCaller } from './job-fixture.mjs';
 
 const START = Date.parse('2026-10-15T14:00:00+08:00');
 const DAY = 86_400_000;
 
 function fixture(t, overrides = {}) {
-  const db = new DatabaseSync(':memory:');
   const cfg = {
     ...defaults(),
     memoryRead: true,
@@ -22,42 +21,14 @@ function fixture(t, overrides = {}) {
     jobLinks: 3,
     ...overrides,
   };
-  const events = [];
-  const pushed = [];
-  const store = new Store(db, () => cfg);
-  db.exec('CREATE TABLE writes(ts INTEGER,evidence TEXT,exempt INTEGER);');
-  const host = {
-    store: {
-      latestCursor: () => events.length,
-      get: (cursor) => events[cursor - 1],
-      range: ({ fromCursor, toCursor, source, origin }) =>
-        events.filter((e) => fromCursor <= e.cursor && e.cursor <= toCursor && e.source === source && e.origin === origin),
-    },
-    pushDeferred: (event, opts) => pushed.push({ source: 'zhiyi', ...event, opts }),
-  };
-  const j = new Jobs({ db, store, host, getConfig: () => cfg, now: () => START, random: () => 0.5 });
+  let j;
+  const now = () => START;
+  const { db, store, host, add, pushed } = jobFixture(t, cfg, now, () => j?.stop());
+  j = new Jobs({ db, store, host, getConfig: () => cfg, now, random: () => 0.5 });
   j.start();
   const recall = new Recall(db, store, () => cfg, () => '');
   const w = { running: true, db, cfg, store, jobs: j, recall, host, revoked: {} };
-  const handlers = new Map(tools(w).map(({ name, handler }) => [name, handler]));
-  const call = async (name, args) => {
-    const res = await handlers.get(`public_memory_${name}`)(args);
-    if (res && typeof res === 'object' && res.failed) throw Error(res.text);
-    return JSON.parse(res);
-  };
-  const add = (text, fields = {}) => {
-    const event = {
-      source: 'console',
-      type: 'console.message',
-      origin: 'internal',
-      cursor: events.length + 1,
-      ts: new Date(START).toISOString(),
-      text,
-      ...fields,
-    };
-    events.push(event);
-    return event.cursor;
-  };
+  const call = toolCaller(w);
   const set = (patch) => {
     Object.assign(cfg, patch);
     for (const key of ['memoryRead', 'memoryWrite', 'memoryManage']) {
@@ -67,10 +38,6 @@ function fixture(t, overrides = {}) {
     }
     j.changed(patch);
   };
-  t.after(() => {
-    j.stop();
-    db.close();
-  });
   return { db, cfg, store, j, w, host, call, add, set, pushed, run: () => j.run('runNow'), status: () => j.run('jobStatus') };
 }
 
