@@ -7,7 +7,7 @@
 | src/index.js、config.js、permissions.js | World 生命周期、面板调用、配置校验与授权 |
 | src/tools.js、evidence.js、trust.js、ENV_PROMPT.md | 工具契约、原话核对、可信度标签和模型指引。trust.js 为面板与工具共用的纯函数 |
 | src/events.js、relations.js | 跨主体同事件整合与撤销、按线索推荐候选。推荐不新建向量，不自动改库 |
-| src/store.js、migration.js、quality.js | SQLite 持久化、旧库快照、归并和撤销 |
+| src/store.js、migration.js、quality.js | SQLite 持久化、启动前兼容性检查、归并和撤销 |
 | src/similarity.js | 质量检查、待整理清单与反思工具共用文本采样、评分和冲突判断。扫描范围由入口决定，分页只限制返回量 |
 | src/write-check.js | 模型新增的本地查重。先查规范化正文，再按同主体、类型、日期与冲突规则筛选。批次仅复用有限的规范化正文；编辑、删除、其他连接提交使缓存失效，结束或取消时释放。确认只保存有时限的摘要和回执，不持久化 |
 | src/scan.js | 分批执行查重，以记忆和关联的摘要校验续页和异步结果。排除查询日志、召回计数及连续衰减值 |
@@ -22,7 +22,7 @@
 | ui/admin.js、settings-form.js、model-settings.js、key-card.js、data-management.js、log-view.js | 设置入口、跨页保存队列、模型配置、密钥绑定、数据管理、操作日志及重排诊断 |
 | build.mjs | 将 UI 打包到 dist，记录 scripts/ui-build.json 输入和产物指纹，按工具声明与提示词生成 describe.json |
 
-新增表时逐项核对清空、导入、导出、历史版本与索引失效路径。旧库迁移不得覆盖已有目标。
+新增表时逐项核对清空、导入、导出、历史版本与索引失效路径。仅存早期库或迁移未完成时，启动前提示先用 0.2.4 过渡，保留现有库与配置。
 
 同一 Store 上有读取权限的模型新增和补录先捕获证据，再依次查重、复核和提交。等待不持有 SQLite 写锁。精确索引仍兼容旧库，命中后复核原文数字与冲突；仅凭去标点后的相等不能判重。`commitWrite` 在同一事务内复核扫描版本、检查额度、写记忆、写额度流水及整理用量，提交成功才更新内存计数和确认回执。外部编辑、撤权或任务失效不得自动重试。
 

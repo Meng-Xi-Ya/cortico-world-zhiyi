@@ -1,160 +1,137 @@
 import assert from 'node:assert/strict';
-import {writeFileSync,readFileSync,mkdtempSync,mkdirSync,renameSync,existsSync,rmSync} from 'node:fs';
+import {writeFileSync,readFileSync,mkdtempSync,mkdirSync,existsSync,readdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import def from '../src/index.js';
-import {finishLegacySettings,prepareDatabase,prepareSettings,pendingKey} from '../src/migration.js';
+import {prepareSettings} from '../src/migration.js';
 import {defaults,hostDefaults,legacyDefaults,KEY,RERANK_KEY} from '../src/config.js';
 import {Store} from '../src/store.js';
 import {DAY} from '../src/time.js';
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
 import { trustLabel } from '../src/trust.js';
-const root=mkdtempSync(join(tmpdir(),'zhiyi-upgrade-')), keys=new Map(),host={store:{latestCursor:()=>0,range:()=>[]},log:console};
-writeFileSync(join(root,'config.json'),'{}');
-const create=()=>{const cfg=def.defaults();return def.create({cfg,botDir:root,dataDir:root,secret:k=>keys.get(k),storeSecret:(k,v)=>keys.set(k,v),persist:p=>Object.assign(cfg,p)})};
-assert.equal(def.id,'zhiyi');assert(def.describe.events.every(e=>e.type.startsWith('zhiyi.')));
-const oldNotice = 'upgrade:0.2.0';
-let w = create();
-await w.start(host);
-assert.equal(w.getMeta(oldNotice), undefined);
-assert.equal(w.settings().migrationWarning, '');
-await w.invoke('ownerSave', { patch: { displayName: '测试档案' } });
-await w.stop();
-const folder=id=>join(root,id),file=id=>join(folder(id),'memory.sqlite');renameSync(folder('zhiyi'),folder('shiyi-public'));
-writeFileSync(join(root,'config.json'),JSON.stringify({worlds:{'shiyi-public':{memoryRead:true,ownerRead:true,embeddingEnabled:true,baseUrl:'https://old.invalid',maxNewDay:12},zhiyi:{memoryRead:false}}}));
-const old=new DatabaseSync(file('shiyi-public'));old.exec("PRAGMA journal_mode=WAL;INSERT OR REPLACE INTO meta VALUES('endpoint','old-key-binding'),('test-wal','committed')");
-w=create();await w.start(host);try{
- assert.equal(w.cfg.ownerRead,true);assert.equal(w.cfg.maxNewDay,12);assert.equal(w.cfg.embeddingEnabled,false);assert.equal(w.cfg.baseUrl,'');
- assert.equal(w.backups().filter(n=>n.startsWith('legacy-')).length,1);
- assert.equal(w.getMeta('test-wal'),'committed');assert.equal(w.getMeta('endpoint'),undefined);
- assert.equal(w.getMeta(oldNotice), undefined);
- assert.equal((await w.invoke('ownerRead',{})).displayName,'测试档案');assert.equal(w.cfg.memoryRead,false);
- await w.invoke('ownerSave',{patch:{displayName:'新档案'}});await w.invoke('restoreBackup',{name:w.backups().find(n=>n.startsWith('legacy-'))});assert.equal((await w.invoke('ownerRead',{})).displayName,'测试档案');
- const save=p=>w.invoke('saveSettings',p);for(const p of [{rerankEnabled:true},{rerankUrl:'http://example.com/rerank'},{rerankCandidates:101},{rerankModel:'a b'},{rerankLimit:0},{rerankTimeoutMs:0}])await assert.rejects(save(p));
- await save({baseUrl:'https://example.invalid',rerankUrl:'https://example.invalid/rerank/',rerankModel:'test'});
- await w.invoke('storeKey',{key:'test-embed'});await w.invoke('storeRerankKey',{key:'test-rank',url:w.cfg.rerankUrl});assert.equal(keys.get(KEY),'test-embed');assert.equal(keys.get(RERANK_KEY),'test-rank');
- assert.equal(w.settings().rerankKeySet,true);assert(!JSON.stringify(w.settings()).includes('test-rank'));
- await save({model:'embed',embeddingEnabled:true,rerankEnabled:true});
- let state=await save({rerankTimeoutMs:3000,timeoutMs:4000});assert(state.embeddingEnabled&&state.rerankEnabled);
- state=await save({rerankModel:'other'});assert(!state.rerankEnabled&&state.embeddingEnabled&&state.rerankKeySet);
- await save({rerankEnabled:true});state=await save({model:'new'});assert(!state.embeddingEnabled&&state.rerankEnabled&&state.keySet);
- await save({embeddingEnabled:true});state=await save({rerankUrl:'https://other.invalid/rerank'});assert(!state.rerankEnabled&&!state.rerankKeySet&&state.keySet&&state.embeddingEnabled);
- state=await save({rerankUrl:'https://example.invalid/rerank/',provider:'ollama'});assert(!state.rerankKeySet&&!state.keySet&&!state.embeddingEnabled);
- state=await save({provider:'openai'});assert(!state.keySet);
- await w.invoke('ownerSave',{patch:{displayName:'新版'}});
-}finally{await w.stop()}
-assert.equal(old.prepare("SELECT v FROM meta WHERE k='endpoint'").get().v,'old-key-binding');old.close();w=create();await w.start(host);assert.equal((await w.invoke('ownerRead',{})).displayName,'新版');await w.stop();
-w = create();
-await w.start(host);
-w.setMeta(oldNotice, '{}');
-await w.stop();
-w = create();
-await w.start(host);
-await assert.rejects(w.webUi().invoke('quality', 'upgradeNotice', []));
-await assert.rejects(w.webUi().invoke('library', 'ackUpgrade', [{ key: oldNotice }]));
-assert.equal(w.getMeta(oldNotice), '{}');
-await w.stop();
-const invalid=mkdtempSync(join(tmpdir(),'zhiyi-invalid-'));for(const id of ['zhiyi','shiyi-public'])mkdirSync(join(invalid,id));new DatabaseSync(join(invalid,'shiyi-public','memory.sqlite')).close();await assert.rejects(prepareDatabase(invalid));assert(!existsSync(join(invalid,'zhiyi','memory.sqlite')));
-const legacySetup=async()=>{
-  const dir=mkdtempSync(join(tmpdir(),'zhiyi-migration-'));
-  writeFileSync(join(dir,'config.json'),'{}');
-  let explicit={},persist=()=>{},attempts=0;
-  const make=()=>{
-    const cfg={...def.defaults(),...explicit};
-    return def.create({cfg,botDir:dir,dataDir:dir,secret:()=>'',persist:async patch=>{
-      attempts++;
-      await persist(patch);
-      Object.assign(explicit,patch);Object.assign(cfg,patch);
-      saveFile();
-    }});
-  };
-  const old=make();await old.start(host);await old.stop();
-  renameSync(join(dir,'zhiyi'),join(dir,'shiyi-public'));
-  const configFile=join(dir,'config.json');let oldSettings={};
-  const saveFile=()=>writeFileSync(configFile,JSON.stringify({worlds:{'shiyi-public':oldSettings,zhiyi:explicit}}));
-  return {dir,configFile,make,attempts:()=>attempts,failWith:fn=>{persist=fn},setConfig:(previous,next)=>{
-    oldSettings=previous;explicit=next;saveFile();
-  }};
-};
-const retry=await legacySetup();
-writeFileSync(retry.configFile,'{');
-w=retry.make();await w.start(host);try{
-  assert.equal(w.cfg.ownerRead,false);assert.equal(w.getMeta(pendingKey),'1');
-  assert.match((await w.invoke('readSettings',{})).migrationWarning,/下次启动.*重试/);assert.equal(retry.attempts(),0);
-}finally{await w.stop()}
-retry.setConfig({ownerRead:true,memoryRead:true},{});
-retry.failWith(async()=>{throw Error('模拟异步写入失败')});
-w=retry.make();await w.start(host);try{
-  assert.equal(w.cfg.ownerRead,false);assert.equal(w.getMeta(pendingKey),'1');
-  assert.match(w.settings().migrationWarning,/下次启动.*重试/);assert.equal(retry.attempts(),1);
-}finally{await w.stop()}
-retry.setConfig({ownerRead:true,memoryRead:true},{memoryRead:false});
-retry.failWith(()=>{});
-w=retry.make();await w.start(host);try{
-  assert.equal(w.cfg.ownerRead,true);assert.equal(w.cfg.memoryRead,false);
-  assert.equal(w.getMeta(pendingKey),undefined);assert.equal(w.settings().migrationWarning,'');assert.equal(retry.attempts(),2);
-  assert.equal(w.backups().filter(n=>n.startsWith('legacy-')).length,1);
-}finally{await w.stop()}
-w=retry.make();await w.start(host);try{
-  assert.equal(w.cfg.ownerRead,true);assert.equal(retry.attempts(),2);
-}finally{await w.stop()}
-
-const partial=await legacySetup();
-partial.setConfig({ownerRead:true,ownerSuggest:1,memoryWrite:true,maxNewDay:0,maxNewHour:2,
-  autoRecall:true,recallChars:1,scheduleEnabled:true,scheduleMode:'clock',clockTimes:'oops',
-  reminisceEnabled:true,backupEnabled:true,backupKeep:0,memoryManage:true},{backupKeep:3,memoryManage:false});
-w=partial.make();await w.start(host);try{
-  assert.equal(w.cfg.ownerRead,true);assert.equal(w.cfg.ownerSuggest,false);assert.equal(w.cfg.maxNewHour,2);
-  assert.equal(w.cfg.memoryWrite,false);assert.equal(w.cfg.autoRecall,false);
-  assert.equal(w.cfg.scheduleEnabled,false);assert.equal(w.cfg.reminisceEnabled,false);
-  assert.equal(w.cfg.backupEnabled,true);assert.equal(w.cfg.backupKeep,3);assert.equal(w.cfg.memoryManage,false);
-  for(const k of ['ownerSuggest','maxNewDay','memoryWrite','recallChars','autoRecall','clockTimes','scheduleEnabled','reminisceEnabled'])assert(w.settings().migrationWarning.includes(k));
-  assert(!w.settings().migrationWarning.includes('backupKeep'));assert.equal(w.getMeta(pendingKey),undefined);
-}finally{await w.stop()}
-w=partial.make();await w.start(host);try{
-  assert.match(w.settings().migrationWarning,/未继承/);assert.equal(partial.attempts(),1);
-}finally{await w.stop()}
-
-const invalidEdges=await legacySetup();
-const oldEdges=new DatabaseSync(join(invalidEdges.dir,'shiyi-public','memory.sqlite'));
-oldEdges.exec('DROP TABLE edges;CREATE TABLE edges(unexpected TEXT)');oldEdges.close();
-const targetDir=join(invalidEdges.dir,'zhiyi');mkdirSync(targetDir);
-await assert.rejects(prepareDatabase(invalidEdges.dir),err=>err.cause?.message.includes('no such column: src'));
-assert(!existsSync(join(targetDir,'memory.sqlite')));
-console.log('PASS zhiyi WAL snapshot, independent edits, migration failure and retry, per-setting fail-closed limits, edges schema, and isolated endpoint keys');
+const host = { store: { latestCursor: () => 0, range: () => [] }, log: console };
+const upgradeRequired = /先.*0\.2\.4.*再升级/;
 
 const permissions = (cfg) => [cfg.memoryRead, cfg.memoryWrite, cfg.memoryManage, cfg.reminderEnabled];
 
-test('migration publication failure preserves the source, leaves no partial target and retries', async t => {
-  for (const code of ['EPERM', 'ENOSPC']) {
-    const {dir} = await legacySetup();
-    const target = join(dir, 'zhiyi', 'memory.sqlite');
-    mkdirSync(join(dir, 'zhiyi'));
-    const link = fs.linkSync;
-    const mocked = t.mock.method(fs, 'linkSync', (from, to) => {
-      if (to === target) throw Object.assign(Error('simulated publication failure'), {code});
-      return link(from, to);
-    });
-    syncBuiltinESMExports();
-    try {
-      await assert.rejects(prepareDatabase(dir), error => error.cause?.code === code);
-      assert(!existsSync(target));
-      assert.deepEqual(fs.readdirSync(join(dir, 'zhiyi')), []);
-    } finally {
-      mocked.mock.restore();
-      syncBuiltinESMExports();
-    }
-    assert.equal(await prepareDatabase(dir), target);
-    for (const id of ['zhiyi', 'shiyi-public']) {
-      const db = new DatabaseSync(join(dir, id, 'memory.sqlite'), {readOnly:true});
-      try { assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok'); }
-      finally { db.close(); }
-    }
+test('old-only storage refuses activation before touching source, config or target directory', async (t) => {
+  for (const existingFolder of [false, true]) {
+    const f = deployment(t, { zhiyi: { enabled: true } });
+    const oldDir = join(f.dir, 'shiyi-public'), targetDir = join(f.dir, 'zhiyi');
+    mkdirSync(oldDir);
+    if (existingFolder) mkdirSync(targetDir);
+    const config = join(f.dir, 'config.json');
+    const source = new DatabaseSync(join(oldDir, 'memory.sqlite'));
+    f.cleanup.unshift(() => source.close());
+    source.exec(`CREATE TABLE meta(k PRIMARY KEY,v);
+      PRAGMA journal_mode=WAL;
+      INSERT INTO meta VALUES ('endpoint', 'old-key-binding'), ('test-wal', 'committed');`);
+    const names = readdirSync(oldDir);
+    const bytes = names.map((name) => readFileSync(join(oldDir, name)));
+    const raw = readFileSync(config);
+    for (let i = 0; i < 2; i++) await assert.rejects(f.start(), upgradeRequired);
+    assert.deepEqual(readdirSync(oldDir), names);
+    assert.deepEqual(names.map((name) => readFileSync(join(oldDir, name))), bytes);
+    assert.deepEqual(readFileSync(config), raw);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.deliveries, []);
+    if (existingFolder) assert.deepEqual(readdirSync(targetDir), []);
+    else assert.equal(existsSync(targetDir), false);
   }
+});
+
+test('existing legacy backup, endpoint separation, and retired notice behavior remain compatible', async (t) => {
+  const f = deployment(t, { 'shiyi-public': { memoryRead: true, ownerRead: false, maxNewDay: 12 },
+    zhiyi: { memoryRead: false, ownerRead: true } });
+  const keys = new Map();
+  const create = () => def.create({ ...f.context(), secret: (key) => keys.get(key),
+    storeSecret: (key, value) => keys.set(key, value) });
+  const start = async () => {
+    const w = create();
+    f.cleanup.push(() => w.stop());
+    await w.start(host);
+    return w;
+  };
+  assert.equal(def.id, 'zhiyi');
+  assert(def.describe.events.every((e) => e.type.startsWith('zhiyi.')));
+  const oldNotice = 'upgrade:0.2.0';
+  let w = await start();
+  assert.equal(w.getMeta(oldNotice), undefined);
+  assert.equal(w.settings().migrationWarning, '');
+  assert.equal(w.cfg.ownerRead, true);
+  assert.equal(w.cfg.memoryRead, false);
+  assert.notEqual(w.cfg.maxNewDay, 12);
+  assert.equal(w.cfg.embeddingEnabled, false);
+  assert.equal(w.cfg.baseUrl, '');
+  assert.deepEqual(w.backups(), []);
+  await w.invoke('ownerSave', { patch: { displayName: '测试档案' } });
+  const data = await w.invoke('export', {});
+  assert.equal(data.format, 'shiyi-2');
+  const name = 'legacy-1735689600000-aaaaaaaa.json';
+  writeFileSync(join(f.dir, 'zhiyi', 'backups', name), JSON.stringify(data));
+  w.setMeta('migration:warning', '旧版记录：部分旧版设置未继承');
+  await w.stop();
+
+  // A retained source no longer shadows a usable destination or overwrites its settings.
+  const oldDir = join(f.dir, 'shiyi-public');
+  mkdirSync(oldDir);
+  const oldPath = join(oldDir, 'memory.sqlite');
+  const old = new DatabaseSync(oldPath);
+  old.exec("CREATE TABLE meta(k,v); INSERT INTO meta VALUES ('endpoint', 'old-key-binding');");
+  old.close();
+  const oldBytes = readFileSync(oldPath);
+  w = await start();
+  assert.equal(w.settings().migrationWarning, '旧版记录：部分旧版设置未继承');
+  assert.equal(w.cfg.ownerRead, true);
+  assert.equal(w.cfg.memoryRead, false);
+  assert.deepEqual(w.backups(), [name]);
+  assert.equal(w.getMeta('endpoint'), undefined);
+  assert.equal((await w.invoke('ownerRead', {})).displayName, '测试档案');
+  await w.invoke('ownerSave', { patch: { displayName: '新档案' } });
+  await w.invoke('restoreBackup', { name });
+  assert.equal((await w.invoke('ownerRead', {})).displayName, '测试档案');
+  const save = (patch) => w.invoke('saveSettings', patch);
+  for (const patch of [{ rerankEnabled: true }, { rerankUrl: 'http://example.com/rerank' },
+    { rerankCandidates: 101 }, { rerankModel: 'a b' }, { rerankLimit: 0 }, { rerankTimeoutMs: 0 }]) {
+    await assert.rejects(save(patch));
+  }
+  await save({ baseUrl: 'https://example.invalid', rerankUrl: 'https://example.invalid/rerank/', rerankModel: 'test' });
+  await w.invoke('storeKey', { key: 'test-embed' });
+  await w.invoke('storeRerankKey', { key: 'test-rank', url: w.cfg.rerankUrl });
+  assert.equal(keys.get(KEY), 'test-embed');
+  assert.equal(keys.get(RERANK_KEY), 'test-rank');
+  assert.equal(w.settings().rerankKeySet, true);
+  assert(!JSON.stringify(w.settings()).includes('test-rank'));
+  await save({ model: 'embed', embeddingEnabled: true, rerankEnabled: true });
+  let state = await save({ rerankTimeoutMs: 3000, timeoutMs: 4000 });
+  assert(state.embeddingEnabled && state.rerankEnabled);
+  state = await save({ rerankModel: 'other' });
+  assert(!state.rerankEnabled && state.embeddingEnabled && state.rerankKeySet);
+  await save({ rerankEnabled: true });
+  state = await save({ model: 'new' });
+  assert(!state.embeddingEnabled && state.rerankEnabled && state.keySet);
+  await save({ embeddingEnabled: true });
+  state = await save({ rerankUrl: 'https://other.invalid/rerank' });
+  assert(!state.rerankEnabled && !state.rerankKeySet && state.keySet && state.embeddingEnabled);
+  state = await save({ rerankUrl: 'https://example.invalid/rerank/', provider: 'ollama' });
+  assert(!state.rerankKeySet && !state.keySet && !state.embeddingEnabled);
+  state = await save({ provider: 'openai' });
+  assert(!state.keySet);
+  await w.invoke('ownerSave', { patch: { displayName: '新版' } });
+  await w.stop();
+  assert.deepEqual(readFileSync(oldPath), oldBytes);
+
+  w = await start();
+  assert.equal((await w.invoke('ownerRead', {})).displayName, '新版');
+  assert.equal(w.getMeta(oldNotice), undefined);
+  w.setMeta(oldNotice, '{}');
+  await w.stop();
+  w = await start();
+  await assert.rejects(w.webUi().invoke('quality', 'upgradeNotice', []));
+  await assert.rejects(w.webUi().invoke('library', 'ackUpgrade', [{ key: oldNotice }]));
+  assert.equal(w.getMeta(oldNotice), '{}');
 });
 
 test('same-tick edits lose confirmation, failed restore keeps current state and history', async t => {
@@ -361,55 +338,31 @@ test('a failed combined permission update does not expose half-saved permissions
   assert.deepEqual(permissions(world.cfg), [true, true, false, false]);
 });
 
-test('parallel legacy snapshots, interrupted config commit and restart preserve one backup and current choices', async (t) => {
-  const f = deployment(t, { 'shiyi-public': { memoryRead: true, memoryWrite: false, halfLives: { self: 22 } },
-    zhiyi: { enabled: true, halfLives: { experience: 44 } } });
-  mkdirSync(join(f.dir, 'shiyi-public'));
-  mkdirSync(join(f.dir, 'zhiyi'));
-  const oldPath = join(f.dir, 'shiyi-public', 'memory.sqlite');
-  const source = new DatabaseSync(oldPath);
-  source.exec(`CREATE TABLE memories(id,data,canonical); CREATE TABLE owner(id,data); CREATE TABLE revisions(id,data);
-    CREATE TABLE owner_suggestions(id,data); CREATE TABLE meta(k PRIMARY KEY,v); CREATE TABLE edges(src,dst,type);
-    INSERT INTO meta VALUES ('test', 'source');`);
-  source.close();
-  const bytes = readFileSync(oldPath);
-  const link = fs.linkSync;
-  try {
-    for (const code of ['EPERM', 'ENOTSUP']) {
-      fs.linkSync = () => { throw Object.assign(Error('blocked'), { code }); };
-      syncBuiltinESMExports();
-      await assert.rejects(prepareDatabase(f.dir), /保留旧库.*硬链接/);
-      assert.deepEqual(readFileSync(oldPath), bytes);
-      assert.deepEqual(fs.readdirSync(join(f.dir, 'zhiyi')), []);
+test('pending in the current database or its active WAL refuses activation without business writes', async (t) => {
+  for (const activeWal of [false, true]) {
+    const f = deployment(t, { 'shiyi-public': { memoryRead: true, halfLives: { self: 22 } },
+      zhiyi: { enabled: true, memoryRead: false, halfLives: { experience: 44 } } });
+    const targetDir = join(f.dir, 'zhiyi'), path = join(targetDir, 'memory.sqlite');
+    mkdirSync(targetDir);
+    const db = new DatabaseSync(path);
+    f.cleanup.unshift(() => db.close());
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL); INSERT INTO meta VALUES ('test','preserve');");
+    const files = [path];
+    if (activeWal) {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+      files.push(`${path}-wal`);
     }
-  } finally {
-    fs.linkSync = link;
-    syncBuiltinESMExports();
+    db.exec("INSERT INTO meta VALUES ('migration:pending','1');");
+    const config = join(f.dir, 'config.json');
+    const bytes = [...files, config].map((file) => readFileSync(file));
+    await Promise.all([assert.rejects(f.start(), upgradeRequired), assert.rejects(f.start(), upgradeRequired)]);
+    assert.deepEqual([...files, config].map((file) => readFileSync(file)), bytes);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.deliveries, []);
+    assert.equal(existsSync(join(targetDir, 'backups')), false);
+    assert.deepEqual(db.prepare('SELECT k,v FROM meta ORDER BY k').all().map(({k, v}) => [k, v]),
+      [['migration:pending', '1'], ['test', 'preserve']]);
   }
-  const [first, second] = await Promise.all([prepareDatabase(f.dir), prepareDatabase(f.dir)]);
-  assert.equal(first, second);
-  const a = new DatabaseSync(first), b = new DatabaseSync(second);
-  f.cleanup.push(() => { a.close(); b.close(); });
-  const controller = new AbortController();
-  let backedUp = false, backupCount = 0;
-  const ensureBackup = () => { if (!backedUp) { backedUp = true; backupCount++; } };
-  const initial = f.context();
-  const persist = initial.persist;
-  initial.persist = async (patch) => { await persist(patch); controller.abort(); };
-  const { cfg } = await prepareSettings(initial);
-  await assert.rejects(finishLegacySettings(initial, a, cfg, ensureBackup, controller.signal), { name: 'AbortError' });
-  assert.equal(a.prepare('SELECT v FROM meta WHERE k=?').get(pendingKey).v, '1');
-  const [left, right] = await Promise.all([a, b].map(async (db) => {
-    const context = f.context();
-    const { cfg: saved } = await prepareSettings(context);
-    return finishLegacySettings(context, db, saved, ensureBackup);
-  }));
-  assert.deepEqual(permissions(left.cfg), [true, false, false, false]);
-  assert.deepEqual(right.cfg, left.cfg);
-  assert.deepEqual(left.cfg.halfLives, { ...legacyDefaults().halfLives, experience: 44, self: 22 });
-  assert.equal(a.prepare('SELECT v FROM meta WHERE k=?').get(pendingKey), undefined);
-  assert.equal(backupCount, 1);
-  assert.equal(f.writes.length, 1);
 });
 
 if (process.env.ZHIYI_TEST_UPGRADE_HOST === '1') test('Coopanion WorldAssembly saves activation and later settings', async (t) => {

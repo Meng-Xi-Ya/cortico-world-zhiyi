@@ -12,7 +12,7 @@ import {
 import { join, resolve, dirname } from 'node:path';
 import { randomUUID, createHmac } from 'node:crypto';
 import { configOf, hostDefaults, KEY, RERANK_KEY, validate } from './config.js';
-import { prepareDatabase, prepareSettings, finishLegacySettings, pendingKey, warningKey } from './migration.js';
+import { prepareDatabase, prepareSettings, warningKey } from './migration.js';
 import { Store, active, eligible, transaction } from './store.js';
 import { DAY, beijingDay } from './time.js';
 import { Quality } from './quality.js';
@@ -56,7 +56,6 @@ const beforeClose = (fn) =>
   Promise.resolve()
     .then(fn)
     .catch(() => {});
-const migrationRetry = '旧版权限和设置尚未继承，下次启动织忆时会重试。请在系统设置中核对权限。';
 class Zhiyi {
   id = 'zhiyi';
   running = false;
@@ -176,6 +175,7 @@ class Zhiyi {
   }
   async start(host) {
     if (this.running) throw Error('织忆已经启动');
+    const file = prepareDatabase(this.ctx.dataDir);
     this.host = host;
     this.cancel = new AbortController();
     const prepared = await prepareSettings(this.ctx, this.cancel.signal);
@@ -184,7 +184,6 @@ class Zhiyi {
     const dir = resolve(this.ctx.dataDir, 'zhiyi');
     this.backupDir = join(dir, 'backups');
     mkdirSync(this.backupDir, { recursive: true, mode: 0o700 });
-    const file = await prepareDatabase(this.ctx.dataDir);
     const db = (this.db = new DatabaseSync(file));
     try {
       if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok')
@@ -195,11 +194,6 @@ class Zhiyi {
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS writes(ts INTEGER,evidence TEXT,exempt INTEGER);`);
       db.prepare("INSERT OR IGNORE INTO meta VALUES('localScope',?)").run(randomUUID());
-      const legacy = await finishLegacySettings(this.ctx, db, this.cfg, () => {
-        if (!this.backups().some((n) => n.startsWith('legacy-'))) this.backup('legacy');
-      }, this.cancel.signal);
-      this.cfg = legacy.cfg;
-      if (legacy.pending) this.host.log?.warn?.(`织忆：${migrationRetry}`);
       this.quality = new Quality(this.store);
       this.recall = new Recall(db, this.store, config, () => this.boundKey());
       this.recall.getRerankKey = () => this.boundRerankKey();
@@ -212,7 +206,7 @@ class Zhiyi {
       this.maintenance = setInterval(() => this.tick(), 3600000);
       this.maintenance.unref?.();
       // First run of this settings policy: leave indexing and archival to the normal timer.
-      if (!legacy.pending && !this.settingsWarning) {
+      if (!this.settingsWarning) {
         if (this.getMeta('settings:independent-v1') === '1') this.tick();
         else this.setMeta('settings:independent-v1', '1');
       }
@@ -338,13 +332,11 @@ class Zhiyi {
     return value && this.getMeta('rerankEndpoint') === this.rerankBinding(value) ? value : '';
   }
   settings() {
-    const migrationWarning =
-      this.getMeta(pendingKey) === '1' ? migrationRetry : (this.getMeta(warningKey) ?? '');
     return {
       ...structuredClone(this.cfg),
       keySet: !!this.boundKey(),
       rerankKeySet: !!this.boundRerankKey(),
-      migrationWarning: [this.settingsWarning, migrationWarning].filter(Boolean).join(' '),
+      migrationWarning: [this.settingsWarning, this.getMeta(warningKey)].filter(Boolean).join(' '),
     };
   }
   backups() {
