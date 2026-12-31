@@ -10,7 +10,7 @@ function version(rows, edges, scope) {
   // Order and derived status matter. Continuous decay, recall counters and logs do not.
   for (const { strength, halfLife, permanent, lastRecall, recallCount, ...row } of rows)
     digest.update(JSON.stringify(row));
-  digest.update(JSON.stringify(edges));
+  if (edges !== undefined) digest.update(JSON.stringify(edges));
   return digest.digest('hex');
 }
 
@@ -26,7 +26,8 @@ export function scanGuard(store, rows, edges, scope, { offset = 0, snapshot } = 
   return {
     verify() {
       if (!store.db.isOpen) throw Error('织忆已停止');
-      if (token !== version(store.all(), store.edges(), binding))
+      // Queries that do not use edges must omit them on both reads.
+      if (token !== version(store.all(), edges === undefined ? undefined : store.edges(), binding))
         throw Error('检查期间数据已变更，请从第一页重新扫描。');
     },
     finish(report) {

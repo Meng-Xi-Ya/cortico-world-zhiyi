@@ -8,6 +8,8 @@ import { beijingDay } from './time.js';
 import { readFloat32Vector, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
 
 const scans = new WeakMap();
+const reviewEpochs = new WeakMap();
+const reviewVectorEpochs = new WeakMap();
 const memoryId = /^M[0-9a-f]{16}$/u;
 const split = new Intl.Segmenter('zh', { granularity: 'word' });
 const generic = new Set((
@@ -184,14 +186,20 @@ export function reviewTopics(a, b, eventText) {
   };
 }
 
+function reviewProvider(cfg) {
+  return allowed(cfg, 'semantic') && cfg.model && cfg.baseUrl ? vectorFingerprint(cfg) : '';
+}
+
+function hasReviewVectors(db) {
+  return db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='recall_vectors'").get();
+}
+
 // Read the existing Recall cache without running status/prune, indexing, or any remote call.
 function vectorState(store, rows, load) {
   const vectors = new Map();
-  const cfg = store.getConfig();
-  const save = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_vectors'");
-  if (!allowed(cfg, 'semantic') || !cfg.model || !cfg.baseUrl || !save.get()) return { vectors, signature: '' };
+  const provider = reviewProvider(store.getConfig());
+  if (!provider || !hasReviewVectors(store.db)) return { vectors, signature: '' };
   const byId = new Map(rows.filter(discoverable).map((m) => [m.id, m]));
-  const provider = vectorFingerprint(cfg);
   const digest = createHash('sha256').update(provider);
   const sizes = new Map();
   const saved = store.db.prepare('SELECT id,hash,vector FROM recall_vectors WHERE provider=? ORDER BY id');
@@ -433,30 +441,94 @@ export async function relationCandidates(w, a = {}, check = () => {}) {
   return guard.finish({ items, total, next: end < total ? end : null, semanticCount: vectors.size });
 }
 
+// Connection-local triggers compare only the tables consumed by the review. The counters are
+// transactional and temporary; logs and recall touches do not change the main review epoch.
+function reviewEpoch(db) {
+  if (reviewEpochs.has(db)) return reviewEpochs.get(db);
+  db.exec('CREATE TEMP TABLE relation_review_epoch AS SELECT 0 AS n;');
+  for (const table of ['memories', 'edge_versions', 'relation_ignored']) {
+    for (const change of ['INSERT', 'UPDATE', 'DELETE']) {
+      const when = table === 'memories' && change === 'UPDATE' ? `WHEN OLD.rowid IS NOT NEW.rowid OR
+        json_remove(OLD.data,'$.lastRecall','$.recallCount') IS NOT json_remove(NEW.data,'$.lastRecall','$.recallCount')`
+        : '';
+      db.exec(`CREATE TEMP TRIGGER relation_review_${table}_${change} AFTER ${change} ON main.${table} ${when}
+        BEGIN UPDATE relation_review_epoch SET n=n+1; END;`);
+    }
+  }
+  // Other connections don't run our TEMP triggers. Continue to invalidate on any external commit.
+  const read = db.prepare(`SELECT n, (SELECT data_version FROM pragma_data_version) AS external
+    FROM temp.relation_review_epoch`);
+  reviewEpochs.set(db, read);
+  return read;
+}
+
+function reviewVectorEpoch(db, provider) {
+  if (!provider) return null;
+  if (!reviewVectorEpochs.has(db)) {
+    if (!hasReviewVectors(db)) return null;
+    const bump = expr => `INSERT INTO relation_review_vector_epoch SELECT ${expr}
+      ON CONFLICT(provider) DO UPDATE SET n=n+1;`;
+    // REPLACE can evict an old provider's vector without running a DELETE trigger.
+    db.exec(`CREATE TEMP TABLE relation_review_vector_epoch(provider TEXT PRIMARY KEY, n INTEGER);
+      CREATE TEMP TRIGGER relation_review_vector_replace BEFORE INSERT ON main.recall_vectors BEGIN
+        ${bump('provider, 1 FROM main.recall_vectors WHERE id=NEW.id AND provider IS NOT NEW.provider')}
+      END;
+      CREATE TEMP TRIGGER relation_review_vector_insert AFTER INSERT ON main.recall_vectors BEGIN
+        ${bump('NEW.provider, 1')}
+      END;
+      CREATE TEMP TRIGGER relation_review_vector_update AFTER UPDATE ON main.recall_vectors BEGIN
+        ${bump('OLD.provider, 1 WHERE OLD.provider IS NOT NEW.provider')}
+        ${bump('NEW.provider, 1')}
+      END;
+      CREATE TEMP TRIGGER relation_review_vector_delete AFTER DELETE ON main.recall_vectors BEGIN
+        ${bump('OLD.provider, 1')}
+      END;`);
+    reviewVectorEpochs.set(db, db.prepare('SELECT n FROM temp.relation_review_vector_epoch WHERE provider=?'));
+  }
+  return reviewVectorEpochs.get(db).get(provider)?.n ?? 0;
+}
+
 export async function jobRelationCandidates(w, job, check = () => {}) {
   check();
   const { store } = w;
   const db = store.db;
-  const version = () => JSON.stringify(db.prepare('SELECT total_changes(), (SELECT data_version FROM pragma_data_version)').get());
+  const verifyConnection = () => {
+    if (!db.isOpen) throw Error('织忆已停止');
+    // A rollback would drop newly installed TEMP triggers. Never yield in a caller's transaction.
+    if (db.isTransaction) throw Error('记忆事务尚未结束，请重新回顾');
+  };
+  verifyConnection();
+  const revision = reviewEpoch(db);
+  const version = () => {
+    const cfg = store.getConfig(), provider = reviewProvider(cfg);
+    const decay = allowed(cfg, 'decay') ? kinds.map(kind => cfg.halfLives[kind]) : null;
+    return JSON.stringify([revision.get(), decay, provider, reviewVectorEpoch(db, provider)]);
+  };
   const stamp = version();
+  const verify = () => {
+    check();
+    verifyConnection();
+    if (stamp !== version()) throw Error('记忆已变化，请重新回顾');
+  };
   const resume = async () => {
     await new Promise(resolve => setImmediate(resolve));
-    check();
-    if (stamp !== version()) throw Error('记忆已变化，请重新回顾');
+    verify();
   };
   const byId = new Map();
   const now = Date.now();
   const page = db.prepare('SELECT rowid,data FROM memories WHERE rowid>? ORDER BY rowid LIMIT 128');
   let cursor = 0;
   for (;;) {
+    const first = cursor === 0;
     const rows = page.all(cursor);
     for (const row of rows) {
       const m = store.view(JSON.parse(row.data), now);
       if (discoverable(m) && !m.locked) byId.set(m.id, m);
       cursor = row.rowid;
     }
+    // Let pending revocations run even for a small or empty review.
+    if (first || rows.length === 128) await resume();
     if (rows.length < 128) break;
-    await resume();
   }
   const { edges, ignored, vectors } = relatedState(store, [...byId.values()], true);
   const blocked = new Set([...edges, ...ignored].map(e => pairKey(e.from, e.to)));
@@ -486,7 +558,7 @@ export async function jobRelationCandidates(w, job, check = () => {}) {
       oldScores.set(m.id, { score: 100 + (hit?.score ?? 0), reasons: hit ? [hit.reason] : [] });
     }
   }
-  check();
+  verify();
   const MAX_OLD = 8;
   const oldIds = [...oldScores.entries()]
     .sort((a, b) => b[1].score - a[1].score || byText(a[0], b[0]))
@@ -518,6 +590,7 @@ export async function jobRelationCandidates(w, job, check = () => {}) {
   const anchors = anchorIds.filter(id => visibleIds.has(id)).map(id => project(byId.get(id)));
   const items = oldIds.filter(id => visibleIds.has(id)).map(id => project(byId.get(id), oldScores.get(id).reasons));
   const filteredPairs = pairs.filter((p) => visibleIds.has(p.from) && visibleIds.has(p.to));
+  verify();
   return {
     anchors,
     items,
@@ -576,7 +649,7 @@ export async function findExisting(w, a = {}, check = () => {}) {
   if (!query.title && !query.body.text && !query.tags.size && !query.terms.size) throw Error('请填写补录标题或内容');
   // Bind explicit continuation to both the query and current data, without keeping a query history.
   const rows = store.all();
-  const guard = scanGuard(store, rows, store.edges(), 'find-existing', options, input);
+  const guard = scanGuard(store, rows, undefined, 'find-existing', options, input);
   const matches = [];
   function* search() {
     for (const m of rows) {

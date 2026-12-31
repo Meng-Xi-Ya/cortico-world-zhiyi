@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { defaults } from '../src/config.js';
@@ -8,18 +11,19 @@ import { findExisting, ignoreRelation, jobRelationCandidates, relationCandidates
 import { initLogs, recordOperation } from '../src/logs.js';
 import { Store } from '../src/store.js';
 import { DAY } from '../src/time.js';
+import { tools } from '../src/tools.js';
 
 const occurredAt = Date.UTC(2025, 5, 10, 6);
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const includesPair = ({ items }, a, b) => items.some(({ from, to }) =>
   (from === a.id && to === b.id) || (from === b.id && to === a.id));
 
-function fixture(t) {
+function fixture(t, file = ':memory:') {
   const cfg = {
     ...defaults(), memoryRead: true, embeddingEnabled: true, autoIndex: true, rerankEnabled: true,
     provider: 'openai', baseUrl: 'https://memory.invalid/v1', model: 'fixture',
   };
-  const db = new DatabaseSync(':memory:');
+  const db = new DatabaseSync(file);
   t.after(() => db.close());
   const store = new Store(db, () => cfg);
   const recall = new Recall(db, store, () => cfg);
@@ -35,23 +39,159 @@ function fixture(t) {
 test('read logs do not interrupt an organizer scan across pages', async t => {
   const { w, make, db } = fixture(t);
   initLogs(db);
+  const touched = make({ content: '晨跑训练记录与路线' });
   for (let i = 0; i < 134; i++) make({ content: `晨跑训练记录${i}` });
+  t.mock.method(w.store, 'all', () => assert.fail('整理扫描不应在分页间全量读取记忆'));
+  const before = w.store.raw(touched.id).recallCount;
   const review = jobRelationCandidates(w, { events: [{ text: '晨跑训练记录' }] });
   recordOperation(db, { category: 'memory', source: 'model', action: 'read' });
+  w.store.touch([touched.id]);
   assert.equal((await review).checked, 8);
+  assert.equal(w.store.raw(touched.id).recallCount, before + 1);
+});
+
+test('organizer scan detects business changes but can retry after rollback', async t => {
+  const { w, make, db } = fixture(t);
+  const review = () => jobRelationCandidates(w, { events: [] });
+  const { first, same, next } = events(make);
+  db.exec('BEGIN');
+  await assert.rejects(review(), /记忆事务尚未结束/);
+  db.exec('ROLLBACK');
+  assert.equal((await review()).checked, 0);
+
+  const inserted = make({ content: '编号样本用于合成删除' });
+  const link = { from: first.id, to: same.id, type: 'related' };
+  for (const mutate of [
+    () => make({ content: '编号样本用于合成新增' }),
+    () => w.store.run('update', { id: first.id, title: '合成标题修改' }, true),
+    () => db.prepare('DELETE FROM memories WHERE id=?').run(inserted.id),
+    () => w.store.run('link', link, true),
+    () => w.store.run('unlink', link, true),
+    () => w.store.ignoreRelation(first.id, next.id),
+  ]) {
+    const pending = review();
+    mutate();
+    await assert.rejects(pending, /记忆已变化/);
+  }
+  const pending = review();
+  db.exec('BEGIN');
+  db.prepare("UPDATE memories SET data=json_set(data,'$.title',?) WHERE id=?").run('将要回滚的修改', first.id);
+  db.exec('ROLLBACK');
+  assert.equal((await pending).checked, 0);
+  assert.equal(w.store.raw(first.id).title, '合成标题修改');
+
+  const blocked = review();
+  db.exec('BEGIN');
+  await assert.rejects(blocked, /记忆事务尚未结束/);
+  db.exec('ROLLBACK');
+  assert.equal((await review()).checked, 0);
+});
+
+test('organizer scan observes only the configured vectors while semantics are enabled', async t => {
+  const { w, make, db, vector } = fixture(t);
+  const { first, same, next } = events(make);
+  vector(first, [1, 0]);
+  vector(same, [0.99, 0.01]);
+  const review = () => jobRelationCandidates(w, { events: [] });
+  assert.equal((await review()).semanticCount, 2);
+
+  let pending = review();
+  vector(next, [1, 0], { provider: 'inactive-fixture' });
+  assert.equal((await pending).semanticCount, 2);
+  for (const mutate of [
+    () => vector(first, [0.8, 0.2]),
+    () => vector(first, [1, 0], { provider: 'inactive-fixture' }),
+    () => db.prepare('DELETE FROM recall_vectors WHERE id=?').run(same.id),
+    () => { w.cfg.model = 'changed-fixture'; },
+  ]) {
+    pending = review();
+    mutate();
+    await assert.rejects(pending, /记忆已变化/);
+  }
+  w.cfg.embeddingEnabled = false;
+  pending = review();
+  vector(first, [1, 0]);
+  assert.equal((await pending).semanticCount, 0);
+});
+
+test('organizer scan still invalidates commits from another SQLite connection', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'zhiyi-relations-'));
+  const file = join(directory, 'fixture.sqlite');
+  const { w, make } = fixture(t, file);
+  const writer = new DatabaseSync(file);
+  t.after(() => { writer.close(); rmSync(directory, { recursive: true, force: true }); });
+  const item = make({ content: '外部连接合成变更' });
+  const pending = jobRelationCandidates(w, { events: [] });
+  writer.prepare("UPDATE memories SET data=json_set(data,'$.title',?) WHERE id=?").run('外部编辑后的标题', item.id);
+  await assert.rejects(pending, /记忆已变化/);
+  assert.equal(w.store.raw(item.id).title, '外部编辑后的标题');
+});
+
+test('organizer delivery filters memories that expire while the scan is yielding', async t => {
+  const { w, make } = fixture(t);
+  let now = Date.UTC(2026, 11, 31);
+  t.mock.method(Date, 'now', () => now);
+  const { first, same } = events(make);
+  const expiring = make({ ...same, content: `${same.content}又拍到一张。`, expiresAt: now + 5 });
+  for (let i = 0; i < 128; i++) make({ content: `无关的合成钟表编号 ${i}` });
+  const job = { touchedIds: [first.id], events: [{ text: first.content }] };
+  const before = await jobRelationCandidates(w, job);
+  assert(before.items.some(({ id }) => id === expiring.id));
+  assert(before.pairs.some(({ from, to }) => from === expiring.id || to === expiring.id));
+  const pending = jobRelationCandidates(w, job);
+  now += 5;
+  const delivered = await pending;
+  assert(delivered.items.some(({ id }) => id === same.id));
+  assert(!delivered.items.some(({ id }) => id === expiring.id));
+  assert(!delivered.pairs.some(({ from, to }) => from === expiring.id || to === expiring.id));
+  assert(!delivered.stamps.has(expiring.id));
+  assert(!delivered.visibleIds.has(expiring.id));
 });
 
 test('unrelated edges leave backfill pagination stable', async t => {
-  const { w, make } = fixture(t);
+  const { w, make, db } = fixture(t);
   const query = { title: '茶园散步', limit: 1 };
-  for (const content of ['走过北门茶园', '绕行南门茶园']) make({ title: query.title, content });
+  const [north, south] = ['走过北门茶园', '绕行南门茶园'].map(content => make({ title: query.title, content }));
   const x = make({ content: '钢琴练习' }), y = make({ content: '钢琴考级' });
   const first = await findExisting(w, query);
   assert.equal(first.total, 2);
   const next = { ...query, snapshot: first.snapshot, offset: first.next };
   const second = await findExisting(w, next);
+  t.mock.method(w.store, 'edges', () => assert.fail('补录首读和复核均不应读取关系'));
+  const pending = findExisting(w, next);
   w.store.run('link', { from: x.id, to: y.id, type: 'related' }, true);
+  assert.deepEqual(await pending, second);
   assert.deepEqual(await findExisting(w, next), second);
+  db.prepare("UPDATE memories SET data=json_set(data,'$.eventRoot',?) WHERE id=?").run(north.id, south.id);
+  await assert.rejects(findExisting(w, next), /重新扫描/);
+  assert.deepEqual((await findExisting(w, query)).items.map(({ id }) => id), [north.id]);
+});
+
+test('public organizer and backfill scans cannot resume after read permission is restored', async t => {
+  const { w, make, db } = fixture(t);
+  initLogs(db);
+  const { first } = events(make);
+  Object.assign(w, { running: true, db, revoked: {}, jobs: {} });
+  const run = tools(w).find(({ name }) => name === 'public_memory_reflect').handler;
+  const organize = { action: 'relation_candidates', jobId: 'fixture' };
+  const backfill = { action: 'find_existing', content: first.content };
+
+  for (const args of [organize, backfill]) {
+    const job = args === organize ? { events: [], touchedIds: [first.id] } : undefined;
+    let delivered = 0;
+    w.jobs = { job, requireActiveJob: () => job, recordReview: () => delivered++ };
+    const pending = run(args);
+    w.cfg.memoryRead = false;
+    w.revoked = { ...w.revoked, memoryRead: Symbol('memoryRead') };
+    w.cfg.memoryRead = true;
+    assert.deepEqual(await pending, { failed: true, text: '权限已撤销，请重新发起操作' });
+    assert.equal(delivered, 0);
+    const result = JSON.parse(await run(args));
+    if (job) {
+      assert.equal(delivered, 1);
+      assert.equal(result.anchors[0].id, first.id);
+    } else assert(result.total > 0);
+  }
 });
 
 function events(make) {
