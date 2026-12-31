@@ -1,5 +1,7 @@
 import { BEIJING_OFFSET } from '../src/time.js';
 
+export const textError = (e) => (e instanceof Error ? e.message : '操作失败，请重试');
+
 // Keep user, model and provider text out of HTML parsing.
 export function el(tag, cls = '', text) {
   const node = document.createElement(tag);

@@ -33,13 +33,13 @@ Remove-Item Env:ZHIYI_TEST_UPGRADE_HOST, Env:ZHIYI_TEST_HOST -ErrorAction Silent
 
 补录查询 `find_existing` 续页须保持条件并传 snapshot 和 offset；撤销读写授权后旧请求不能因重新授权而复活。模型和候选确认按记忆对排重，人工详情按方向和类型排重。备份不含提醒计划和提醒日志，恢复或清空后均不可找回。
 
-基线记录包括版本、命令、失败用例名、跳过原因。通过数相同也要核对失败名单。CI 使用已提交的前端产物。构建会记录 `scripts/ui-build.json`；检查时核对所有实际打包输入、构建脚本、JS/CSS 指纹和六个面板的顺序及挂载入口。不要手改指纹。密集星图用 70、120、200 三档验证重要与珍贵常显、普通悬停显示、事件线保留和拖回最新端后的实际位移。超过 100 颗星或 240 条常驻连线时目标刷新率 15 帧/秒，超过 180 颗或 450 条时 10 帧/秒。只计常驻归属线与事件线，悬停、聚焦临时线不参与定档。
+基线记录包括版本、命令、失败用例名、跳过原因。通过数相同也要核对失败名单。CI 使用已提交的前端产物。构建会记录 `scripts/ui-build.json`，检查时核对所有实际打包输入、构建脚本、JS/CSS 指纹和六个面板的顺序及挂载入口。不要手改指纹。密集星图用 70、120、200 三档验证常驻标题、事件线和拖回最新端后的实际位移。运动时各档均以 30 帧/秒为目标，鼠标靠近时继续运动，星点边缘外 80 屏幕像素内最多预览 5 个完整标题。检查点击打开详情暂停、关闭恢复、键盘焦点、拖动、后台暂停和卸载。减少动态效果和静态模式保持静止。浏览器实测分别记录 SVG 更新率、帧间隔 P95、长任务、主线程忙碌占比和堆用量。
 
 0.1.x 旧库迁移由正式版 0.2.4 完成。用临时库核对仅有旧库、迁移仍待完成时启动受阻，且不创建空库、不持久化新装授权。已有完整 0.2.x 库与旧目录共存时只使用当前库。验证旧版备份恢复、权限开关、修改设置后连续两次重启。
 
 `node --expose-gc scripts/bench-write.mjs` 使用四档合成内存库，测单次新增及连续整理 16 条（测试将单批新增上限设为 16）。`--long` 加长背景正文；将 `ZHIYI_BENCH_ROOT` 指向旧版并加 `--lookup` 可测逐条显式 `find_existing` 后再写的对照，去掉该选项是旧版不查相似项直接写。计时不包括模型推理；内存为工具返回时的 JS 堆增量采样，不是进程峰值。`node scripts/bench-write-quality.mjs` 比较单次、批次和三字全文预筛选，记录误报与漏报。数据库变更后，确认请求须重校验候选、主条、原话与任务；撤权再恢复不复用旧确认。
 
-检索、推荐与界面基准均使用合成数据。`node tests/recall-benchmark.mjs` 可用 `ZHIYI_BENCH_ROOT` 指定另一个源码根，比较命中指纹与耗时；`ZHIYI_BENCH_MODE` 可选 `local` 或 `hybrid`，`ZHIYI_BENCH_SIZE` 限定单档条数。`node scripts/bench-relations.mjs --quality-only` 对照标注样本，去掉该参数可测多档规模（可用 `--sizes=`、`--samples=` 调整）；设置上述变量时会先测试基线。`node scripts/bench-ui.mjs` 测已构建页面，可用 `--project` 切换副本、`--playwright`（或环境变量 `ZHIYI_PLAYWRIGHT`）指定 `playwright-core` 的所在目录或入口文件，`--source` 改测 `ui/` 源码。不同基准的语料、向量维度、预热次数不同，不混比。
+检索、推荐与界面基准均使用合成数据。`node tests/recall-benchmark.mjs` 可用 `ZHIYI_BENCH_ROOT` 指定另一个源码根，比较命中指纹与耗时。`ZHIYI_BENCH_MODE` 可选 `local`、`hybrid` 或索引已齐全且自动补齐开启的 `auto`，`ZHIYI_BENCH_SIZE` 限定单档条数。`node scripts/bench-relations.mjs --quality-only` 对照标注样本，去掉该参数可测多档规模（可用 `--sizes=`、`--samples=` 调整）。设置上述变量时会先测试基线。`node scripts/bench-ui.mjs` 测已构建页面，可用 `--project` 切换副本、`--playwright`（或环境变量 `ZHIYI_PLAYWRIGHT`）指定 `playwright-core` 的所在目录或入口文件，`--source` 改测 `ui/` 源码。不同基准的语料、向量维度、预热次数不同，不混比。
 
 写入基准加 `--numbers` 额外写入 8 条同模板、不同数字的记录，可与 `--long` 合用。该模式的调用数和扫描次数包含额外写入，不能直接和默认模式对比。质量基准另覆盖 20,000 条和 4,000,000 UTF-16 码元索引边界；摘录用例只记录当前行为，不代表已决定将摘录判为重复。
 

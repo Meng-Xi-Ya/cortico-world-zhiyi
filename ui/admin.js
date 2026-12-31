@@ -1,5 +1,5 @@
-import { el as dom, hint, bar, button } from './dom.js';
-import { textError, logCategories, logSources, operationRow } from './log-view.js';
+import { el as dom, hint, bar, button, textError } from './dom.js';
+import { logCategories, logSources, operationRow } from './log-view.js';
 import {
   waitForSettingsWrites, field, selectOptions, settings, grid, systemSettings,
 } from './settings-form.js';

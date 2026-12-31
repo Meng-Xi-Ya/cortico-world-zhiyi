@@ -4,6 +4,7 @@ var DAY = 1440 * MINUTE;
 var BEIJING_OFFSET = 480 * MINUTE;
 
 // ui/dom.js
+var textError = (e) => e instanceof Error ? e.message : "操作失败，请重试";
 function el(tag, cls = "", text) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -1816,6 +1817,29 @@ var graphCap = 200;
 var clamp = (n, min, max) => Math.max(min, Math.min(max, n));
 var memorySubject = (m) => m.subject === "owner" || m.subject === "shared" ? m.subject : "self";
 var storedPoint = (point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
+function graphPreview(targets, ranked, position, matrix, cursor, focused) {
+  const distances = /* @__PURE__ */ new Map();
+  let nearest = null, best = Infinity;
+  if (matrix && cursor) {
+    const scale = Math.hypot(matrix.a, matrix.b);
+    for (const node of targets) {
+      const { x, y } = position(node);
+      const distance = Math.hypot(matrix.a * x + matrix.e - cursor.x, matrix.d * y + matrix.f - cursor.y);
+      const reach = node.radius * scale + (node.m ? 80 : 0);
+      if (!(distance <= reach)) continue;
+      if (node.m) distances.set(node, distance);
+      if (distance < best) {
+        nearest = node.target;
+        best = distance;
+      }
+    }
+  }
+  const active = nearest || focused;
+  const near = ranked.filter((node) => distances.has(node) || active?.star === node);
+  near.sort((a, b) => (distances.get(a) ?? -1) - (distances.get(b) ?? -1));
+  if (near.length > 5) near.length = 5;
+  return { nearest, near };
+}
 function boundNode(x, y, pad = 0) {
   return [clamp(x, 34 - pad, graphWidth - 34 + pad), clamp(y, 28 - pad, graphHeight - 43 + pad)];
 }
@@ -2412,40 +2436,21 @@ function constellation(rows, edges, view2, focus, open, refocus, enterGraph, own
     tooltip.textContent = tip || "";
     tooltip.hidden = !tip;
   }
-  const lensRadius = 80;
-  const previewLimit = 5;
   let cursor, dirty = true, pointerChanged = false;
-  const nearby = /* @__PURE__ */ new Map(), near = [], changed = [];
+  const changed = [];
   function preview(position, settle = true) {
     settle ||= pointerChanged;
     pointerChanged = false;
-    nearby.clear();
-    near.length = changed.length = 0;
+    changed.length = 0;
     const matrix = cursor || focused ? field2.getScreenCTM() : null;
     const scale = matrix ? Math.hypot(matrix.a, matrix.b) : 1;
-    let nearest = null, best = Infinity;
-    if (matrix && cursor && !drag && !click && !time2.dialog?.open) {
-      for (const n of targets) {
-        const { x: x2, y: y2 } = position(n);
-        const distance = Math.hypot(matrix.a * x2 + matrix.e - cursor.x, matrix.d * y2 + matrix.f - cursor.y);
-        const reach = n.m ? lensRadius : 0;
-        if (n.m && distance <= n.radius * scale + reach) nearby.set(n, distance);
-        if (distance <= n.radius * scale + reach && distance < best) {
-          nearest = n.target;
-          best = distance;
-        }
-      }
-    }
+    const pointer = drag || click || time2.dialog?.open ? null : cursor;
+    const { nearest, near } = graphPreview(targets, ranked, position, matrix, pointer, focused);
     if (hovered !== nearest) {
       hovered = nearest;
       highlight();
     }
     const active = hovered || focused;
-    for (const n of ranked) {
-      if (nearby.has(n) || active?.star === n) near.push(n);
-    }
-    near.sort((a, b) => (nearby.get(a) ?? -1) - (nearby.get(b) ?? -1));
-    if (near.length > previewLimit) near.length = previewLimit;
     for (const n of ranked) {
       const close = near.includes(n);
       if (close !== n.near) {
@@ -4252,7 +4257,6 @@ function mountLibrary(ctx) {
 }
 
 // ui/log-view.js
-var textError = (e) => e instanceof Error ? e.message : "操作失败，请重试";
 var logModes = { hybrid: "混合检索", local: "本地检索", fallback: "已回退本地" };
 var rerankModes = { applied: "重排序已应用", fallback: "重排序已回退", skipped: "未执行重排序" };
 var rerankReasons = {

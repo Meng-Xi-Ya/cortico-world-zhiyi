@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
 import {graphHighlight,graphLayout,graphTimeMarks,ownerOverview,parseGraphLayout,rasterInfo,readAvatar,rowsAt} from '../ui/library.js';
 import {orbitPoint} from '../ui/motion.js';
+import { graphPreview } from '../ui/graph-layout.js';
+
+{
+  const stars = [4, -4, 2, 3, 5, 6, 45, 46].map(x => ({ x, y: 0, radius: 5, m: {}, target: { x } }));
+  const core = { x: 0, y: 0, radius: 10, target: { core: 'self' } };
+  const matrix = { a: 2, b: 0, c: 0, d: 2, e: 101, f: 43 };
+  const cursor = { x: 101, y: 43 };
+  const preview = (nodes, ranked, at, focus) => graphPreview(nodes, ranked, n => n, matrix, at, focus);
+  const hit = preview([...stars, core], stars, cursor);
+  assert.equal(hit.nearest, core.target);
+  assert.deepEqual(hit.near.map(n => n.x), [2, 3, 4, -4, 5]);
+  assert.deepEqual(preview(stars.slice(6), stars, cursor).near, [stars[6]]);
+  assert.deepEqual(preview(stars, stars, { x: NaN, y: 43 }), { nearest: null, near: [] });
+  assert.equal(preview([core], [], { ...cursor, x: 122 }).nearest, null);
+  assert.deepEqual(preview(stars, stars, null, { star: stars[7] }), { nearest: null, near: [stars[7]] });
+}
 
 const id=i=>'M'+i.toString(16).padStart(16,'0');
 const row=(i,options={})=>({id:id(i),title:`记忆 ${i}`,content:`正文 ${i}`,summary:`摘要 ${i}`,tags:[],kind:'experience',subject:'self',tier:'normal',status:'active',occurredAt:i*1000,updatedAt:i*1000,strength:1,...options});

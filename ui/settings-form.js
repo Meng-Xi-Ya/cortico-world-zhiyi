@@ -1,7 +1,5 @@
-import { el as dom, button, hint, bar, formatBeijingTime } from './dom.js';
-import { jobStates } from './labels.js';
-import { textError, jobModes } from './log-view.js';
-import { kinds as memoryKinds } from './labels.js';
+import { el as dom, button, hint, bar, formatBeijingTime, textError } from './dom.js';
+import { jobModes, jobStates, kinds as memoryKinds } from './labels.js';
 
 // A single queue across tabs prevents slow responses from overwriting newer edits.
 let writes = Promise.resolve();

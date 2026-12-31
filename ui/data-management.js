@@ -1,5 +1,4 @@
-import { el as dom, hint, bar, formatBeijingTime as time } from './dom.js';
-import { textError } from './log-view.js';
+import { el as dom, hint, bar, formatBeijingTime as time, textError } from './dom.js';
 import { grid, advanced, number, statusReader } from './settings-form.js';
 import { rebuildQuestion, rebuildOutcome } from './model-settings.js';
 

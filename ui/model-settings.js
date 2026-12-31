@@ -1,5 +1,5 @@
-import { el as dom, hint, bar } from './dom.js';
-import { textError, logModes, rerankDiagnostics } from './log-view.js';
+import { el as dom, hint, bar, textError } from './dom.js';
+import { logModes, rerankDiagnostics } from './log-view.js';
 import { settings, grid, advanced, number, featureState } from './settings-form.js';
 import { keyCard } from './key-card.js';
 

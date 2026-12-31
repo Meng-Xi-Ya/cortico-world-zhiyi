@@ -1,7 +1,7 @@
 import { readAvatar } from './avatar.js';
 import { el, wrap as block } from './dom.js';
 import {
-  boundNode, clamp, graphHeight, graphHighlight, graphLayout, graphTimeMarks, graphWidth,
+  boundNode, clamp, graphHeight, graphHighlight, graphLayout, graphPreview, graphTimeMarks, graphWidth,
 } from './graph-layout.js';
 import { relations } from './labels.js';
 import { btn, check, input } from './library-controls.js';
@@ -335,41 +335,21 @@ export function constellation(
     tooltip.textContent = tip || '';
     tooltip.hidden = !tip;
   }
-  const lensRadius = 80;
-  const previewLimit = 5;
   let cursor, dirty = true, pointerChanged = false;
-  const nearby = new Map(), near = [], changed = [];
+  const changed = [];
   function preview(position, settle = true) {
     settle ||= pointerChanged;
     pointerChanged = false;
-    nearby.clear();
-    near.length = changed.length = 0;
+    changed.length = 0;
     const matrix = cursor || focused ? field.getScreenCTM() : null;
     const scale = matrix ? Math.hypot(matrix.a, matrix.b) : 1;
-    let nearest = null, best = Infinity;
-    if (matrix && cursor && !drag && !click && !time.dialog?.open) {
-      for (const n of targets) {
-        const { x, y } = position(n);
-        const distance = Math.hypot(matrix.a * x + matrix.e - cursor.x, matrix.d * y + matrix.f - cursor.y);
-        const reach = n.m ? lensRadius : 0;
-        if (n.m && distance <= n.radius * scale + reach) nearby.set(n, distance);
-        if (distance <= n.radius * scale + reach && distance < best) {
-          nearest = n.target;
-          best = distance;
-        }
-      }
-
-    }
+    const pointer = drag || click || time.dialog?.open ? null : cursor;
+    const { nearest, near } = graphPreview(targets, ranked, position, matrix, pointer, focused);
     if (hovered !== nearest) {
       hovered = nearest;
       highlight();
     }
     const active = hovered || focused;
-    for (const n of ranked) {
-      if (nearby.has(n) || active?.star === n) near.push(n);
-    }
-    near.sort((a, b) => (nearby.get(a) ?? -1) - (nearby.get(b) ?? -1));
-    if (near.length > previewLimit) near.length = previewLimit;
     for (const n of ranked) {
       const close = near.includes(n);
       if (close !== n.near) {

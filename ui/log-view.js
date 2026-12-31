@@ -1,7 +1,6 @@
-import { el as dom, hint, bar, formatBeijingTime as time, reminderState, reminderReason } from './dom.js';
+import { el as dom, hint, bar, formatBeijingTime as time, reminderState, reminderReason, textError } from './dom.js';
 import { jobModes, jobStates } from './labels.js';
 
-const textError = (e) => (e instanceof Error ? e.message : '操作失败，请重试');
 const logModes = { hybrid: '混合检索', local: '本地检索', fallback: '已回退本地' };
 const rerankModes = { applied: '重排序已应用', fallback: '重排序已回退', skipped: '未执行重排序' };
 const rerankReasons = {
@@ -212,4 +211,4 @@ function operationRow(ctx, row, current) {
   return entry;
 }
 
-export { textError, logModes, jobModes, logCategories, logSources, rerankDiagnostics, operationRow };
+export { logModes, logCategories, logSources, rerankDiagnostics, operationRow };

@@ -6,6 +6,32 @@ export const graphWidth = 960,
 export const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
 export const memorySubject = (m) => (m.subject === 'owner' || m.subject === 'shared' ? m.subject : 'self');
 const storedPoint = (point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
+
+// Keep hit testing in screen pixels. Equal distances retain the existing caption priority.
+export function graphPreview(targets, ranked, position, matrix, cursor, focused) {
+  const distances = new Map();
+  let nearest = null, best = Infinity;
+  if (matrix && cursor) {
+    const scale = Math.hypot(matrix.a, matrix.b);
+    for (const node of targets) {
+      const { x, y } = position(node);
+      const distance = Math.hypot(matrix.a * x + matrix.e - cursor.x, matrix.d * y + matrix.f - cursor.y);
+      const reach = node.radius * scale + (node.m ? 80 : 0);
+      if (!(distance <= reach)) continue;
+      if (node.m) distances.set(node, distance);
+      if (distance < best) {
+        nearest = node.target;
+        best = distance;
+      }
+    }
+  }
+  const active = nearest || focused;
+  const near = ranked.filter(node => distances.has(node) || active?.star === node);
+  near.sort((a, b) => (distances.get(a) ?? -1) - (distances.get(b) ?? -1));
+  if (near.length > 5) near.length = 5;
+  return { nearest, near };
+}
+
 export function boundNode(x, y, pad = 0) {
   return [clamp(x, 34 - pad, graphWidth - 34 + pad), clamp(y, 28 - pad, graphHeight - 43 + pad)];
 }
