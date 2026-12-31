@@ -1,9 +1,9 @@
 import { clean, clip, isStopWord, parseQuery, timestamp } from './query.js';
 import { DAY, BEIJING_OFFSET as OFFSET } from './time.js';
 import { vectorHash, vectorInput, vectorMinSimilarity } from './vectors.js';
+import { active, unprotected } from './store.js';
 
-const active = (m) => m.status === 'active' || m.status === 'fuzzy';
-export const indexable = (m) => active(m) && !m.localOnly && !m.sensitive && !m.suppressed;
+export const indexable = (m) => active(m) && unprotected(m);
 const recent = (m, now, cfg) =>
   (cfg.repeatMinutes ?? 15) > 0 && !!m.lastRecall && m.lastRecall > now - (cfg.repeatMinutes ?? 15) * 60_000;
 export function eligibleForProactive(m, now, cfg) {

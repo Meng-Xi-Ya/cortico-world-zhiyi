@@ -7,6 +7,7 @@ import { compact as canonical, conflict, features } from './similarity.js';
 export { DAY };
 export const tiers = Object.freeze(['normal', 'important', 'precious']);
 export const active = (m) => ['active', 'fuzzy'].includes(m.status);
+export const unprotected = (m) => !m.sensitive && !m.localOnly && !m.suppressed;
 export const eligible = (m) => active(m) && !m.suppressed;
 export const subjects = Object.freeze(['self', 'owner', 'shared']);
 export const ownerFields = Object.freeze([

@@ -3,7 +3,7 @@ import { kinds } from './config.js';
 import { allowed } from './permissions.js';
 import { runScan, scanGuard } from './scan.js';
 import { compact, conflict, features, normalize, pairKey, similarity } from './similarity.js';
-import { active, subjects } from './store.js';
+import { active, subjects, unprotected } from './store.js';
 import { beijingDay } from './time.js';
 import { readFloat32Vector, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
 
@@ -22,7 +22,7 @@ const followUp = /后续|续篇|复盘|继续|接着|再次|第二次|第[二三
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const hasLetter = /\p{L}/u;
 const root = (m) => !m.eventRoot || m.eventRoot === m.id;
-const visible = (m) => root(m) && !m.sensitive && !m.localOnly && !m.suppressed;
+const visible = (m) => root(m) && unprotected(m);
 const discoverable = (m) => visible(m) && active(m);
 
 export function reviewableMemory(m) {
@@ -445,12 +445,13 @@ export async function jobRelationCandidates(w, job, check = () => {}) {
     if (stamp !== version()) throw Error('记忆已变化，请重新回顾');
   };
   const byId = new Map();
+  const now = Date.now();
   const page = db.prepare('SELECT rowid,data FROM memories WHERE rowid>? ORDER BY rowid LIMIT 128');
   let cursor = 0;
   for (;;) {
     const rows = page.all(cursor);
     for (const row of rows) {
-      const m = JSON.parse(row.data);
+      const m = store.view(JSON.parse(row.data), now);
       if (discoverable(m) && !m.locked) byId.set(m.id, m);
       cursor = row.rowid;
     }
@@ -481,7 +482,8 @@ export async function jobRelationCandidates(w, job, check = () => {}) {
       const pair = reviewAffinity(item, anchor);
       if (!pair) continue;
       pairs.push(pair);
-      oldScores.set(m.id, { score: 100 + (hit?.score ?? 0), reasons: pair.reasons });
+      // Item-level reasons describe only the batch topic. Pair evidence stays on its two endpoints.
+      oldScores.set(m.id, { score: 100 + (hit?.score ?? 0), reasons: hit ? [hit.reason] : [] });
     }
   }
   check();
@@ -504,29 +506,18 @@ export async function jobRelationCandidates(w, job, check = () => {}) {
     ...(reasons.length ? { reasons } : {}),
   });
 
-  const anchors = anchorIds.map((id) => project(byId.get(id)));
-  const items = oldIds.map((id) => project(byId.get(id), oldScores.get(id)?.reasons ?? []));
-  const visibleIds = new Set([...anchorIds, ...oldIds]);
-  const filteredPairs = pairs.filter((p) => visibleIds.has(p.from) && visibleIds.has(p.to));
-  // Surface matching unlinked pairs between batch anchors and selected old memories if not already listed.
-  const seenPairs = new Set(filteredPairs.map((p) => pairKey(p.from, p.to)));
-  for (const oldId of oldIds) {
-    for (const anchorId of anchorIds) {
-      const key = pairKey(anchorId, oldId);
-      if (blocked.has(key) || seenPairs.has(key)) continue;
-      seenPairs.add(key);
-      filteredPairs.push({
-        from: oldId,
-        to: anchorId,
-        type: 'related',
-        reasons: oldScores.get(oldId)?.reasons ?? ['与本批经历话题相关'],
-        fromTitle: byId.get(oldId).title,
-        toTitle: byId.get(anchorId).title,
-      });
-    }
-  }
+  const deliveredAt = Date.now();
+  const visibleIds = new Set();
   const stamps = new Map();
-  for (const id of visibleIds) stamps.set(id, endpointStamp(byId.get(id)));
+  for (const id of [...anchorIds, ...oldIds]) {
+    const current = store.view(store.raw(id), deliveredAt);
+    if (!discoverable(current) || current.locked) continue;
+    visibleIds.add(id);
+    stamps.set(id, endpointStamp(current));
+  }
+  const anchors = anchorIds.filter(id => visibleIds.has(id)).map(id => project(byId.get(id)));
+  const items = oldIds.filter(id => visibleIds.has(id)).map(id => project(byId.get(id), oldScores.get(id).reasons));
+  const filteredPairs = pairs.filter((p) => visibleIds.has(p.from) && visibleIds.has(p.to));
   return {
     anchors,
     items,

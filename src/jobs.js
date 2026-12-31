@@ -478,15 +478,17 @@ export class Jobs {
     if (action === 'pending') {
       job.read = true;
       if (job.kind === 'reflection') {
+        const now = this.now();
+        const read = this.db.prepare('SELECT data FROM memories WHERE id=?');
         return {
           ...this.details(job),
           jobId: job.id,
           events: job.events,
           memories: job.memories.flatMap(id => {
-            const row = this.db.prepare('SELECT data FROM memories WHERE id=?').get(id);
+            const row = read.get(id);
             if (!row) return [];
-            const m = JSON.parse(row.data);
-            if (!visible(m, this.now())) return [];
+            const m = this.store.view(JSON.parse(row.data), now);
+            if (!visible(m, now)) return [];
             return [{ id, title: text(m.title, 120), summary: text(m.summary, 240), content: text(m.content, 600),
               kind: m.kind, subject: m.subject, status: m.status, occurredAt: m.occurredAt || null }];
           }),
@@ -705,7 +707,7 @@ export class Jobs {
     const events = todayEvents(this.host, floor, now, message);
     const memories = [];
     for (const row of this.db.prepare('SELECT data FROM memories ORDER BY rowid DESC').iterate()) {
-      const m = JSON.parse(row.data);
+      const m = this.store.view(JSON.parse(row.data), now);
       if (visible(m, now)) memories.push(m.id);
       if (memories.length === 12) break;
     }

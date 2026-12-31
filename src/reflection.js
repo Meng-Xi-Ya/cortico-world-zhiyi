@@ -1,4 +1,5 @@
 import { beijingMidnight } from './time.js';
+import { active, unprotected } from './store.js';
 
 // Read the tail backwards, bounded independently of the organizer's cursor. Old events never
 // consume today's slots. Do not persist a second copy of any conversation or memory body.
@@ -29,8 +30,8 @@ export function todayEvents(host, floor, now, message) {
 
 export function visible(m, now) {
   const start = beijingMidnight(now);
-  return !m.sensitive && !m.localOnly && !m.suppressed && !m.locked && !m.eventRoot &&
+  return unprotected(m) && !m.locked && !m.eventRoot &&
     !/^(?:手动|定时|每日)反思 /.test(m.source ?? '') &&
-    ['active', 'fuzzy'].includes(m.status) && (!m.expiresAt || m.expiresAt > now) &&
+    active(m) && (!m.expiresAt || m.expiresAt > now) &&
     [m.updatedAt, m.createdAt, m.occurredAt].some(ts => ts >= start && ts <= now);
 }
