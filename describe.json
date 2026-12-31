@@ -99,7 +99,7 @@
     },
     {
       "name": "public_memory_write",
-      "description": "一条一事。create 新增；update 修订；confirm 用独立原话证实；supersede 替代；supplement 补充。backfill 补旧事。新增与补记自动查重，saved:false 表示暂缓，不称已保存。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理仍须可信原话。不改主体绕过核验，不存凭据。修订补记不转正，未核实内容不作档案、授权或提醒依据。",
+      "description": "一条一事。create 新增，update 修订，confirm 用独立原话证实，supersede 替代，supplement 追加正文。backfill 补旧事，普通补记正文为整条原话时可只附 cursor。similar 表示已保存且有相似条目，saved:false 表示暂缓。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理须可信来源，整理个人经历按任务说明。不得改主体绕过核验或存凭据。修订补记不转正，未核实内容不作档案、授权或提醒依据。",
       "tags": [
         "write"
       ],
@@ -132,7 +132,7 @@
               "supplement",
               "conflict"
             ],
-            "description": "同事件附录：补充或矛盾视角。"
+            "description": "只用于附加同事件视角。追加正文用 supplement 直接传 id 和 content，连线用 type。"
           },
           "independent": {
             "type": "string",
@@ -297,9 +297,13 @@
             "type": "string",
             "enum": [
               "supplement",
-              "conflict"
+              "conflict",
+              "related",
+              "cause",
+              "next",
+              "supports"
             ],
-            "description": "同事件附录：补充或矛盾视角。"
+            "description": "只用于附加同事件视角。追加正文用 supplement 直接传 id 和 content，连线用 type。"
           },
           "version": {
             "type": "string",

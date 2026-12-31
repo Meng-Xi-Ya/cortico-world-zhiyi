@@ -58,11 +58,12 @@ function organizeNote(job, limit) {
     materials,
     '下次聊起这件事时，哪些细节能帮我理解主人、接续往事或兑现约定？留意主人特意交代的事、纠正过的误解、共同决定和事情的新进展。',
     '用第一人称，一条记一件事，分清我、主人和我们。保留时间、场景和选择的理由。分清愿望与承诺。主人说不想记录的内容不要保存。',
-    job.canWrite ? evidence + '新增自动查重。saved:false 表示尚未保存，先核对差异。确属独立事件才保持原参数、带返回的 independent 重试一次。'
+    job.canWrite ? evidence + '新增自己的经历、感受或收获（self 主体，experience、emotion 或 self 类型）可只附 jobId 和本批 cursor。' +
+      '新增自动查重。saved:false 表示尚未保存，先核对差异。确属独立事件才保持原参数、带返回的 independent 重试一次。'
       : '本次未获写入授权，不能新增或修订记忆。',
-    job.canLink ? '处理完经历后，即使没有新增或写入额度已满，也要用 public_memory_reflect(action="relation_candidates",jobId) 回顾旧记忆。' +
+    job.canLink ? '想连线时先用 public_memory_reflect(action="relation_candidates",jobId) 回顾旧记忆。直接 finish 会在本地补做回顾，不会自动连线。' +
       '逐对核对原文，能说清具体联系时再用 public_memory_manage(action="link",jobId,from,to,type,cursor,evidence,reason) 连线，最多 ' + limit + ' 条。' +
-      '引用能分别对应两端具体细节的本批可信原话。回顾后若又写入，请重新回顾再连线或完成。' +
+      '引用能分别对应两端具体细节的本批可信原话。回顾后若又写入，请重新回顾再连线。' +
       '原因指向结果用 cause，前事指向后续用 next，证据指向结论用 supports，其他明确联系用 related。' +
       '结合上下文理解原话，只引用能说明这两条记忆联系的部分。疑问、假设、已纠正的说法或方向拿不准时可以跳过。' +
       '冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
@@ -538,7 +539,9 @@ export class Jobs {
       this.save({ cursor: job.cursor });
       job.completed = true;
       this.releaseJob(job);
-      return this.log('completed', '已收到完成回执并保存进度', job);
+      const result = this.log('completed', '已收到完成回执并保存进度', job);
+      if (job.review?.completed) return { ...result, reviewed: true, checked: job.review.count };
+      return result;
     }
     throw Error('未知整理操作');
   }

@@ -10,7 +10,7 @@ import { recordOperation } from './logs.js';
 import { checkWrite, shareable } from './write-check.js';
 import {
   backfillMode, changedEvidence, EvidenceError, evidenceFact, evidenceFor, evidenceKey, evidenceStamp,
-  hasEvidenceInput, recentEvidenceEvent, requireMemoryRequest, sameEvidence, sharesDetail, supportedOccurrence,
+  hasEvidenceInput, linkEventStamp, recentEvidenceEvent, requireMemoryRequest, sameEvidence, sharesDetail, supportedOccurrence,
 } from './evidence.js';
 import { isUnverifiedBackfill as uncertain, trustLabel } from './trust.js';
 
@@ -45,7 +45,7 @@ const text = { type: 'string' },
   offset = { ...number, description: '分页从 0 开始，续页用上次返回的 next。' },
   jobId = { ...text, description: '整理任务编号，仅任务中使用，取自事件。' },
   id = { ...text, description: '记忆编号' },
-  relation = { ...text, enum: ['supplement', 'conflict'], description: '同事件附录：补充或矛盾视角。' },
+  relation = { ...text, enum: ['supplement', 'conflict'], description: '只用于附加同事件视角。追加正文用 supplement 直接传 id 和 content，连线用 type。' },
   version = { ...text, maxLength: 36, description: '撤销必须提供原关系版本；提醒可带上原计划版本。' },
   occurredAt = { ...number, description: '事件实际发生时间，Unix 毫秒；不知道就省略。' },
   subject = {
@@ -112,7 +112,7 @@ export const declarations = [
   declare(
     'public_memory_write',
     'create update confirm supersede supplement backfill',
-    '一条一事。create 新增；update 修订；confirm 用独立原话证实；supersede 替代；supplement 补充。backfill 补旧事。新增与补记自动查重，saved:false 表示暂缓，不称已保存。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理仍须可信原话。不改主体绕过核验，不存凭据。修订补记不转正，未核实内容不作档案、授权或提醒依据。',
+    '一条一事。create 新增，update 修订，confirm 用独立原话证实，supersede 替代，supplement 追加正文。backfill 补旧事，普通补记正文为整条原话时可只附 cursor。similar 表示已保存且有相似条目，saved:false 表示暂缓。普通新增 owner/shared 或补记无原话时只存未核实候选。明确要求、确认与整理须可信来源，整理个人经历按任务说明。不得改主体绕过核验或存凭据。修订补记不转正，未核实内容不作档案、授权或提醒依据。',
     {
       id: { ...text, description: 'create 不传；backfill 可填已确认是同一事件的主条编号；其他操作必填。' },
       relation,
@@ -161,7 +161,7 @@ export const declarations = [
       id,
       from: { ...text, description: '关联起点记忆编号。' },
       to: { ...text, description: '关联终点或同事件子条编号。' },
-      relation,
+      relation: { ...relation, enum: ['supplement', 'conflict', 'related', 'cause', 'next', 'supports'] },
       version,
       jobId,
       cursor,
@@ -236,6 +236,18 @@ function valid(f, v) {
     (typeof v !== 'string' || (v.length <= (f.maxLength ?? 16000) && !v.includes('\0')))
   );
 }
+function normalizeRelation(name, a) {
+  if (!object(a) || !Object.hasOwn(a, 'relation')) return a;
+  const { relation, ...rest } = a;
+  if (name === 'public_memory_manage' && ['link', 'unlink'].includes(a.action)) {
+    if (Object.hasOwn(rest, 'type') && rest.type !== relation) throw Error('连线类型不一致，请只传 type');
+    return { ...rest, type: relation };
+  }
+  if (name === 'public_memory_write' && ['create', 'supplement'].includes(a.action) && relation === 'supplement')
+    return rest;
+  return a;
+}
+
 function validate(def, a) {
   if (!object(a) || !Object.hasOwn(a, 'action')) throw Error('必须指定操作');
   const fields = def.parameters.properties;
@@ -440,6 +452,7 @@ async function backfillMemory(w, a, mode, check, previous, signal) {
   return {
     ok: true,
     id: saved.id,
+    ...(gate?.similar && { similar: gate.similar }),
     uncertain: uncertain(saved),
     ...(a.id && { attached: true, version: saved.eventVersion }),
   };
@@ -499,7 +512,16 @@ async function writeMemory(w, a, act, check, previous, signal) {
       if (!sameEvidence(stamp, fresh.event, fresh.body)) throw changedEvidence();
     }
   }
-  const job = a.jobId ? jobs.evidence(a.jobId, a.cursor, a.evidence) : null;
+  const job = a.jobId ? jobs.requireWritableJob(a.jobId) : null;
+  const personal = job?.kind === 'organize' && act === 'create' && (a.subject ?? 'self') === 'self' &&
+    ['experience', 'emotion', 'self'].includes(a.kind ?? 'experience') && a.evidence === undefined;
+  if (personal) {
+    const event = job.events.find(e => e.cursor === a.cursor);
+    if (!event) throw Error('请提供本次整理的可信原文游标');
+    // Use the preview only to locate the event. Never copy it into a personal note.
+    a = { ...a, evidence: event.text };
+  }
+  if (job) jobs.matchEvidence(job, a.cursor, a.evidence);
   const old = act === 'create' ? null : mutate(canRead, () => store.run('read', { id: a.id }));
   if (old && a.subject !== undefined && a.subject !== subjectOf(old))
     throw Error(canRead ? '模型不能修改记忆主体' : unreadableOperation);
@@ -513,9 +535,10 @@ async function writeMemory(w, a, act, check, previous, signal) {
   const proof = evidenceFor(host, a, !correcting && (explicit || subj !== 'self' || act === 'confirm' || !!a.jobId));
   if (explicit) requireMemoryRequest(proof);
   const { event: ev, excerpt } = proof ?? {};
+  if (personal && job.linkEvents.get(a.cursor) !== linkEventStamp(ev, proof.body)) throw changedEvidence();
   const { action, requested, independent, saveUnverified, cursor: _cursor, jobId: _jobId, evidence: _evidence, ...data } = a;
   data.subject = subj;
-  if (proof) data.evidence = excerpt;
+  if (proof && !personal) data.evidence = excerpt;
   if (explicit && !a.tier && act === 'create') data.tier = 'important';
   const eventKey = evidenceKey(ev);
   data.source = job
@@ -538,6 +561,7 @@ async function writeMemory(w, a, act, check, previous, signal) {
     if (stamp) {
       const fresh = evidenceFor(host, a, true);
       if (!sameEvidence(stamp, fresh.event, fresh.body)) throw changedEvidence();
+      if (personal && job.linkEvents.get(a.cursor) !== linkEventStamp(fresh.event, fresh.body)) throw changedEvidence();
     }
     gate = finish();
     if (gate.result) {
@@ -550,7 +574,8 @@ async function writeMemory(w, a, act, check, previous, signal) {
   const m = commitWrite(w, a, act, data, gate, canRead, ev);
   if (!m.duplicate && (m.kind === 'commitment' || old?.kind === 'commitment')) w.reminders?.changed();
   if (m.duplicate) return canRead && shareable(m) ? { ok: true, duplicate: true, id: m.id } : { ok: true };
-  return ['create', 'supersede'].includes(act) ? { ok: true, id: m.id } : { ok: true };
+  return ['create', 'supersede'].includes(act)
+    ? { ok: true, id: m.id, ...(gate?.similar && { similar: gate.similar }) } : { ok: true };
 }
 function readDetail(w, row) {
   const { eventRoot, eventRelation, eventVersion, ...base } = annotate(row);
@@ -810,9 +835,21 @@ async function execute(w, name, a, ctx, audit) {
       return { id };
     }
     case 'public_memory_reflect': {
+      const reviewBatch = async job => {
+        const revision = job.reviewRevision;
+        const review = await jobRelationCandidates(w, job, checkScan);
+        checkScan();
+        jobs.recordReview(job.id, review, revision);
+        return review;
+      };
       if (act === 'pending' || act === 'finish') {
         requirePermission(cfg, 'memoryRead');
         if (!a.jobId) throw Error('请提供当前整理任务编号');
+        if (act === 'finish' && startedJob?.canLink && startedJob.read && !startedJob.review?.completed &&
+          startedJob.id === a.jobId) {
+          await reviewBatch(startedJob);
+          checkScan();
+        }
         const result = jobs.run(act, a);
         audit.covered = true; // Job allocation and completion already have lifecycle records.
         return result;
@@ -824,10 +861,8 @@ async function execute(w, name, a, ctx, audit) {
           if (!a.jobId) throw Error('整理任务请带上 jobId');
           const job = jobs.requireActiveJob(a.jobId);
           if (job.kind === 'reflection') throw Error('每日反思任务不能调用整理关联候选');
-          const revision = job.reviewRevision;
-          const review = await jobRelationCandidates(w, job, checkScan);
+          const review = await reviewBatch(job);
           checkScan();
-          jobs.recordReview(a.jobId, review, revision);
           return {
             anchors: review.anchors,
             items: review.items,
@@ -902,12 +937,18 @@ export function tools(w) {
         )
           action = args.action;
         ctx.signal?.throwIfAborted();
-        validate(def, args);
-        const input = def.name === 'public_memory_write' || action === 'link' ? structuredClone(args) : args;
+        const normalized = normalizeRelation(def.name, args);
+        validate(def, normalized);
+        const input = def.name === 'public_memory_write' || ['link', 'finish', 'relation_candidates'].includes(action)
+          ? structuredClone(normalized) : normalized;
         result = await execute(w, def.name, input, ctx, audit);
         if (result === undefined) throw Error('操作没有返回结果');
         const serialized = JSON.stringify(result);
-        log('success');
+        if (def.name === 'public_memory_write' && ['create', 'backfill'].includes(action)) {
+          if (result.saved === false) log('held');
+          else if (result.duplicate || !result.id) log('duplicate');
+          else log(result.uncertain ? 'unverified' : 'success');
+        } else log('success');
         return serialized;
       } catch (e) {
         log('failed');

@@ -66,6 +66,22 @@ async function fixture(t) {
   return { cfg, store, old, calls, server, create, writes, recall, handler, world };
 }
 
+for (const flag of ['localOnly', 'sensitive', 'suppressed']) {
+  test(`supplement keeps ${flag} through later edits and automatic indexing`, async t => {
+    const { cfg, calls, handler, store, old, recall } = await fixture(t);
+    cfg.autoIndex = true;
+    const append = patch => handler({ action: 'supplement', id: old.id, content: '测试追加材料', ...patch });
+    assert.equal(JSON.parse(await append({ [flag]: true })).ok, true);
+    assert.equal(store.raw(old.id)[flag], true);
+    if (flag === 'sensitive') assert.equal(store.raw(old.id).localOnly, true);
+    assert.equal(JSON.parse(await append({ [flag]: false })).ok, true);
+    assert.equal(store.raw(old.id)[flag], true);
+    await recall.run('autoIndex');
+    assert.equal(recall.status().indexed, 0);
+    assert.deepEqual(calls, []);
+  });
+}
+
 test('semantic confirmation and receipt use no further requests even with exhausted quota', async t => {
   const { cfg, calls, create, recall, writes, store, old } = await fixture(t);
   const { independent } = await create();

@@ -198,16 +198,39 @@ function linkAssertion(excerpt, body, hits) {
     ? '' : after.match(/^[^。!?,;\n]*\??/u)[0];
   const assertion = before + quote + suffix;
   if (/\?|如果|假如|是否/u.test(assertion) || denied(assertion)) return '';
-  const next = (last >= 0 && parts[last + 1] || after.slice(suffix.length)).replace(/^[\s。!?,;]+/u, '').split(/[。!?,;\n]/u)[0];
-  if (/^(?:这两件事|这句话|两者|刚才|上面|说错了|撤回|忽略)/u.test(next) && denied(next)) return '';
-  for (const clause of normalize(body).split(/[。!?,;\n]/u)) {
+  // A correction can itself match words copied into the newer memory. Check the original
+  // clause boundary whether the model included that correction in the excerpt or not.
+  const clauses = normalize(body).split(/[。!?,;\n]+/u).map(s => s.trim()).filter(Boolean);
+  for (const [i, clause] of clauses.entries()) {
     if (denied(clause) && hits.every(terms => mentions(clause, terms))) return '';
+    if (i && assertion.includes(clauses[i - 1]) && /^(?:这两件事|这件事|这事|这句话|两者|刚才|上面|说错了|撤回|忽略)/u.test(clause) &&
+      (denied(clause) || clause.includes('取消'))) return '';
   }
   return quote;
 }
 
-// Use details unique to each endpoint so a common place or topic cannot establish direction.
-function directedQuote(type, quote, hits, from, to) {
+// Use the full recorded utterance for an implicit follow-up. A comment after the activity
+// may contain an unrelated negative, so check only the part describing the plan.
+function matchesPlan(from, to, shared, quote, body) {
+  if (from.subject !== to.subject || to.kind !== 'experience' || normalize(to.evidence ?? '').trim() !== body)
+    return false;
+  const details = [...words(from.content)].filter(word => !routine.has(word));
+  if (details.length < 3 || !details.every(word => shared.includes(word))) return false;
+  const end = Math.max(...details.map(word => quote.lastIndexOf(word) + word.length));
+  return body.startsWith(quote) && !/没|未|不|取消/u.test(quote.slice(0, end));
+}
+
+function directedQuote(type, quote, hits, from, to, body) {
+  if (type === 'next') {
+    const dated = [from, to].every(m => m.occurredAt > 0 && m.occurredAt !== m.createdAt);
+    if (dated && from.occurredAt >= to.occurredAt) return false;
+    const shared = hits[0].filter(word => hits[1].includes(word));
+    if (from.kind === 'commitment' && to.kind !== 'commitment') {
+      if (/按约定|如约|赴约|兑现/u.test(quote)) return true;
+      if (dated && matchesPlan(from, to, shared, quote, normalize(body).trim())) return true;
+    }
+    if (dated && shared.length >= 2 && (followUp.test(quote) || quote.includes('又说起'))) return true;
+  }
   const [source, target] = hits.map((terms, i) => terms.filter(term => !hits[1 - i].includes(term)));
   const binds = (left, right) => source.some(word => left.includes(word) && !right.includes(word)) &&
     target.some(word => right.includes(word) && !left.includes(word));
@@ -215,17 +238,10 @@ function directedQuote(type, quote, hits, from, to) {
     const passive = /^([^。!?\n]+?)(?:是由|由)([^。!?\n]+?)(?:导致|引起|造成|引发)的?[。.!]?$/u.exec(quote);
     if (passive) return binds(passive[2], passive[1]);
   }
-  if (type === 'next') {
-    const dated = [from, to].every(m => m.occurredAt > 0 && m.occurredAt !== m.createdAt);
-    if (dated && from.occurredAt >= to.occurredAt) return false;
-    if (from.kind === 'commitment' && to.kind !== 'commitment' && /按约定|如约|赴约|兑现/u.test(quote)) return true;
-    const shared = hits[0].filter(word => hits[1].includes(word));
-    if (dated && shared.length >= 2 && /继续|后续|接着|复盘|回访|复诊|复测|跟进|再次|又说起/u.test(quote)) return true;
-  }
   const markers = {
     cause: /导致|造成|引起|引发|使得|所以|因此|因而|源于|归因于|(?:是|就)因为|(?:是|就)由于|\b(?:caused by|caused|because of|led to)\b/iu,
     supports: /证实|证明|印证|佐证|表明|支持|验证了|说明了|\b(?:confirms|proves|supports)\b/iu,
-    next: /后续|继续|跟进|复诊|回访|复测|再次|\bfollow[ -]?up\b/iu,
+    next: followUp,
   };
   const marker = markers[type]?.exec(quote);
   if (marker) {
@@ -253,7 +269,7 @@ export function linkEvidenceState(excerpt, from, to, type, body = excerpt) {
   const assertion = linkAssertion(excerpt, body, hits);
   if (!assertion) return 'reject';
   if (hits.every(concrete)) {
-    return type === 'related' || directedQuote(type, assertion, hits, from, to) ? 'local' : 'reject';
+    return type === 'related' || directedQuote(type, assertion, hits, from, to, body) ? 'local' : 'reject';
   }
   // An excerpt entirely about one endpoint cannot establish the other by itself.
   if (hits.some(h => !h.length) && hits.some(h => h.length === terms.length)) return 'reject';

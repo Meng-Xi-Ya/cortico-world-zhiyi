@@ -5,6 +5,7 @@ import { defaults, legacyDefaults, normalizeConfig, validate } from '../src/conf
 import { Jobs } from '../src/jobs.js';
 import { operationLogs } from '../src/logs.js';
 import { Recall } from '../src/recall.js';
+import { linkEvidenceState } from '../src/relations.js';
 import { Store } from '../src/store.js';
 import { vectorFingerprint, vectorHash, vectorInput } from '../src/vectors.js';
 import { jobFixture, toolCaller } from './job-fixture.mjs';
@@ -450,13 +451,65 @@ async function outingBatch(t) {
     repair: () => create(second, repair) };
 }
 
+test('personal observations bind the current batch without copying a user quote', async t => {
+  const f = await outingBatch(t);
+  const input = { action: 'create', jobId: f.jobId, cursor: f.cursor, content: '我开始学着观察光线的变化。' };
+  const write = patch => f.call('write', { ...input, ...patch });
+  for (const patch of [{ cursor: 999 }, { subject: 'shared' }, { subject: 'owner' }, { kind: 'commitment' },
+    { kind: 'profile' }, { evidence: '' }, { evidence: '编造的话' }]) await assert.rejects(write(patch));
+  const event = f.host.store.get(f.cursor);
+  const pending = write({});
+  event.text += '有补充';
+  await assert.rejects(pending, /变化/);
+  await assert.rejects(write({}), /变化/);
+  assert.equal(f.status().pending.creates, 0);
+  event.text = f.evidence;
+  const saved = await write({});
+  assert.equal(f.store.raw(saved.id).evidence, '');
+  assert.ok(f.store.raw(saved.id).source.endsWith('console:' + f.cursor));
+  assert.equal((await write({})).duplicate, true);
+  assert.equal(f.status().pending.creates, 1);
+});
+
+test('finish fills a missing review locally and never links on behalf of the model', async t => {
+  const f = await outingBatch(t);
+  await f.outing();
+  const network = t.mock.method(globalThis, 'fetch', () => { throw Error('unexpected network'); });
+  const result = await f.reflect('finish');
+  assert.equal(result.status, 'completed');
+  assert.equal(result.reviewed, true);
+  assert.ok(result.checked > 0);
+  assert.equal(f.status().cursor, 2);
+  assert.deepEqual(f.store.edges(), []);
+  assert.equal(network.mock.callCount(), 0);
+  await assert.rejects(f.reflect('finish'), /失效/);
+});
+
+for (const change of ['revoke', 'edit', 'duplicate']) test(`auto review stops on ${change}`, async t => {
+  const f = await outingBatch(t);
+  const old = f.store.run('create', { content: f.evidence }, true);
+  let resume;
+  const pause = t.mock.method(globalThis, 'setImmediate', callback => { resume = callback; });
+  const stopped = assert.rejects(f.reflect('finish'), /变|撤|结束|中止|取消|aborted|关闭|失效/);
+  pause.mock.restore();
+  assert.equal(typeof resume, 'function');
+  try {
+    if (change === 'revoke') f.set({ memoryRead: false });
+    if (change === 'edit') f.store.run('update', { id: old.id, title: '修订标题' }, true);
+    if (change === 'duplicate') assert.equal((await f.outing()).duplicate, true);
+  } finally { resume(); }
+  await stopped;
+  assert.equal(f.status().cursor, 0);
+  assert.deepEqual(f.store.edges(), []);
+});
+
 test('review before writing cannot advance the persisted cursor or authorize stale links', async t => {
   const f = await outingBatch(t);
   const persisted = () => JSON.parse(f.db.prepare('SELECT data FROM job_state WHERE id=1').get().data).cursor;
   assert.equal((await f.reflect('relation_candidates')).anchors.length, 0);
   const first = await f.outing();
   await f.repair();
-  await assert.rejects(f.reflect('finish'), /relation_candidates/);
+  assert.throws(() => f.j.run('finish', { jobId: f.jobId }), /relation_candidates/);
   assert.equal(persisted(), 0);
   assert.equal(f.status().pending.reviewed, false);
   assert.equal(f.status().pending.creates, 2);
@@ -467,7 +520,7 @@ test('review before writing cannot advance the persisted cursor or authorize sta
   await f.call('write', { action: 'update', id: first.id, jobId: f.jobId, cursor: f.cursor,
     evidence: f.evidence, title: '香山拍摄红叶' });
   await assert.rejects(f.link(first.id), /relation_candidates/);
-  await assert.rejects(f.reflect('finish'), /relation_candidates/);
+  assert.throws(() => f.j.run('finish', { jobId: f.jobId }), /relation_candidates/);
   assert.equal(persisted(), 0);
   await f.reflect('relation_candidates');
   assert.ok((await f.link(first.id)).ok);
@@ -496,7 +549,7 @@ test('a newly touched duplicate invalidates an in-flight review without consumin
   await stale;
   assert.equal(f.status().pending.creates, 0);
   assert.equal(f.status().pending.reviewed, false);
-  await assert.rejects(f.reflect('finish'), /relation_candidates/);
+  assert.throws(() => f.j.run('finish', { jobId: f.jobId }), /relation_candidates/);
   const review = await f.reflect('relation_candidates');
   assert.deepEqual(review.anchors.map(row => row.id), [prior.id]);
   assert.equal((await f.outing()).duplicate, true);
@@ -579,6 +632,58 @@ test('job link limits are validated and invalid limits disable scheduling', () =
   assert.ok(broken.skipped.includes('scheduleEnabled'));
 });
 
+test('cancellation of the quoted plan applies even when the correction is outside the excerpt', () => {
+  const from = { kind: 'commitment', subject: 'shared', content: '约好去香山公园拍摄枫叶。', occurredAt: START - DAY };
+  for (const marker of ['', '按约定']) {
+    const quote = `今天我们${marker}去了香山公园拍摄枫叶`;
+    for (const [suffix, expected] of [['，这事后来取消了。', 'reject'], ['。这事取消了。', 'reject'],
+      ['，晚上的聚餐取消了。', 'local']]) {
+      const body = quote + suffix;
+      const to = { kind: 'experience', subject: 'shared', content: body, evidence: body, occurredAt: START };
+      for (const excerpt of [quote, body]) assert.equal(linkEvidenceState(excerpt, from, to, 'next', body), expected, body);
+    }
+  }
+});
+
+test('a place alone, a different activity, a denial or clipped evidence cannot fulfill an outing', () => {
+  const from = { kind: 'commitment', subject: 'shared', content: '约好去香山公园拍摄枫叶。', occurredAt: START - DAY };
+  for (const content of ['在香山公园跑步。', '香山公园', '今天在香山公园喂了松鼠。', '今天我们没去香山公园拍摄枫叶。',
+    '今天在香山公园拍摄松鼠。', '今天我们去了香山公园拍摄枫叶吗？']) {
+    const to = { kind: 'experience', subject: 'shared', content, evidence: content, occurredAt: START };
+    assert.equal(linkEvidenceState(content, from, to, 'next'), 'reject', content);
+  }
+  const evidence = '香山公园拍摄枫叶';
+  const to = { kind: 'experience', subject: 'shared', content: evidence, evidence, occurredAt: START };
+  assert.equal(linkEvidenceState(evidence, from, to, 'next', '今天没有去' + evidence), 'reject');
+  assert.equal(linkEvidenceState(evidence, from, to, 'next', '今天去了' + evidence + '吗？'), 'reject');
+  for (const comment of ['，风景不错。', '那里的风景不错。']) {
+    const content = '今天我们去了香山公园拍摄枫叶' + comment;
+    const outing = { ...to, content, evidence: content };
+    assert.equal(linkEvidenceState(content, from, outing, 'next'), 'local');
+    assert.equal(linkEvidenceState('香山公园', from, outing, 'next', content), 'reject');
+  }
+});
+
+test('a dated outing can follow its commitment without a stock fulfillment phrase', async t => {
+  const f = fixture(t, { jobMode: 'main' });
+  const content = '今天我们终于去了香山公园拍摄枫叶。';
+  const cursor = f.add(content);
+  const { id: from } = f.store.run('create', { kind: 'commitment', subject: 'shared',
+    content: '约好去香山公园拍摄枫叶。', occurredAt: START - DAY }, true);
+  const { jobId } = await f.run();
+  await f.call('reflect', { action: 'pending', jobId });
+  const { id: to } = await f.call('write', { action: 'create', jobId, cursor, evidence: content,
+    subject: 'shared', content, occurredAt: START });
+  await f.call('reflect', { action: 'relation_candidates', jobId });
+  const link = { action: 'link', jobId, cursor, evidence: content, reason: '赏枫约定的进展', type: 'next', from, to };
+  await assert.rejects(f.call('manage', { ...link, from: to, to: from }), /两端|方向/);
+  assert.equal(f.status().pending.links, 0);
+  assert.deepEqual(f.store.edges(), []);
+  assert.ok((await f.call('manage', link)).ok);
+  assert.equal(f.store.raw(from).done, false);
+  assert.equal(f.status().pending.links, 1);
+});
+
 test('manual organization with scheduling off links a maple outing without completing the commitment', async (t) => {
   const f = fixture(t, { scheduleEnabled: false });
   const commitment = f.store.run('create', {
@@ -605,7 +710,7 @@ test('manual organization with scheduling off links a maple outing without compl
   assert.equal(pending.jobLinks, 3);
 
   // Must review old memories before finishing.
-  await assert.rejects(f.call('reflect', { action: 'finish', jobId }), /relation_candidates/);
+  assert.throws(() => f.j.run('finish', { jobId }), /relation_candidates/);
   // Linking before reviewing is also rejected.
   await assert.rejects(
     f.call('manage', {

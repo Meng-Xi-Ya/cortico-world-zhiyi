@@ -48,6 +48,64 @@ function fixture(t, settings = {}) {
 const original = '我和主人在南山小屋一起做了一盏彩色玻璃台灯';
 const rewrite = '我在南山小屋和主人一起做了一盏彩色玻璃台灯';
 
+for (const action of ['create', 'backfill']) test(`${action} saves a related note with new details once`, async t => {
+  const { call, store, w } = fixture(t);
+  const old = store.run('create', { content: original }, true);
+  const input = { content: original + '送到市集展出' };
+  const result = await call('write', action, input);
+  assert.ok(result.id && result.id !== old.id);
+  assert.deepEqual(result.similar, [old.id]);
+  assert.equal(result.independent, undefined);
+  assert.equal(store.raw(result.id).content, input.content);
+  assert.equal(store.raw(result.id).status, action === 'backfill' ? 'candidate' : 'active');
+  assert.equal((await call('write', action, input)).duplicate, true);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM writes').get().n, 1);
+  assert.deepEqual(store.edges(), []);
+});
+
+test('a verbatim backfill can reuse its body without implicitly verifying a partial quote', async t => {
+  const { call, store, push } = fixture(t);
+  const content = '上次海边露营时搭了蓝色帐篷。';
+  const cursor = push(content);
+  const draft = { content, subject: 'shared', cursor };
+  await assert.rejects(call('write', 'backfill', { ...draft, cursor: push('不是' + content) }), /原话|摘录/);
+  await assert.rejects(call('write', 'backfill', { ...draft, requested: true }), /摘录/);
+  const result = await call('write', 'backfill', draft);
+  assert.equal(result.uncertain, false);
+  assert.equal(store.raw(result.id).evidence, content);
+  assert.equal(store.all().length, 1);
+});
+
+test('write audit separates persisted, duplicate, held and unverified outcomes', async t => {
+  const { call, w, store } = fixture(t);
+  const create = input => call('write', 'create', input);
+  const first = await create({ content: original });
+  assert.equal((await create({ content: original })).duplicate, true);
+  assert.equal((await create({ content: rewrite })).saved, false);
+  assert.equal((await create({ subject: 'owner', content: '可能偏爱简洁的回答' })).uncertain, true);
+  const rows = w.db.prepare("SELECT status,id FROM operation_logs WHERE action='create' ORDER BY seq").all();
+  assert.deepEqual(rows.map(r => r.status), ['success', 'duplicate', 'held', 'unverified']);
+  assert.equal(rows[1].id, first.id);
+  assert.equal(rows[2].id, null);
+  assert.equal(store.all().length, 2);
+});
+
+test('unambiguous relation aliases work without merging or overwriting another relation', async t => {
+  const { call, store } = fixture(t);
+  const from = (await call('write', 'create', { content: '第一次学画素描', relation: 'supplement' })).id;
+  const to = (await call('write', 'create', { content: '画好了铅笔速写' })).id;
+  await call('write', 'supplement', { id: from, content: '加上了光影练习', relation: 'supplement' });
+  assert.match(store.raw(from).content, /光影练习/);
+  assert.deepEqual(store.eventChildren(from), []);
+  await assert.rejects(call('manage', 'link', { from, to, relation: 'next', type: 'cause' }), /type/);
+  assert.deepEqual(store.edges(), []);
+  const linked = await call('manage', 'link', { from, to, relation: 'next' });
+  assert.equal(linked.type, 'next');
+  assert.equal(store.edges().length, 1);
+  await call('manage', 'unlink', { from, to, relation: 'next', version: linked.version });
+  assert.deepEqual(store.edges(), []);
+});
+
 test('related keeps direction, version, subject and page order while reading only distinct neighbors', async t => {
   const { call, store, cfg } = fixture(t);
   const create = (content, subject) => store.run('create', { content, subject }, true).id;

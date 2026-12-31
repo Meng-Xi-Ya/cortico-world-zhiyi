@@ -4361,6 +4361,9 @@ var logActions = {
   clearAll: "清空数据"
 };
 var logStates = {
+  held: "暂缓保存",
+  duplicate: "已存在",
+  unverified: "已存为未核实补记",
   success: "成功",
   ok: "成功",
   done: "已完成",

@@ -133,6 +133,11 @@ function semanticScope({ db, cfg, recall }, epoch) {
 function confirmation(w, args, evidence, rows, same, scope) {
   const { independent, ...input } = args;
   if (!rows.length && independent === undefined) return {};
+  // Advisory matches are local text scores only. Never downgrade a pending confirmation.
+  if (independent === undefined && !scope && !args.jobId && !args.requested && !args.id &&
+    ['experience', 'self', 'emotion'].includes(args.kind ?? 'experience') && rows[0].score < 0.85) {
+    return { similar: rows.map(row => row.id) };
+  }
   const tokens = pending.get(w.store) ?? new Map();
   pending.set(w.store, tokens);
   const now = Date.now();

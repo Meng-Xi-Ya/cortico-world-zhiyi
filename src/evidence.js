@@ -53,7 +53,9 @@ export function linkEventStamp(event, body) {
 
 export function evidenceFor(host, a, required, now = Date.now()) {
   if (!required && !hasEvidenceInput(a)) return null;
-  const excerpt = a.evidence?.trim();
+  const verbatim = a.action === 'backfill' && !a.requested && !a.jobId && a.cursor !== undefined &&
+    a.evidence === undefined && a.content?.length <= 2000;
+  const excerpt = (verbatim ? a.content : a.evidence)?.trim();
   if (!excerpt || (a.cursor === undefined && a.jobId))
     throw new EvidenceError('此操作需要可信来源的原始事件及逐字摘录；整理时还须提供真实游标');
 
@@ -93,6 +95,7 @@ export function evidenceFor(host, a, required, now = Date.now()) {
   if (event?.cursor !== cursor) throw new EvidenceError(`${unavailable}：找不到该游标对应的原始事件`);
   const body = trustedText(event);
   if (!body) throw new EvidenceError(`${unavailable}：该事件不是可信的控制台或桌宠用户原话`);
+  if (verbatim && body.trim() !== excerpt) throw new EvidenceError('补记正文与整条原话不同，请提供逐字摘录');
   if (!body.includes(excerpt)) throw new EvidenceError(`${unavailable}：摘录与该事件原文不符`);
   if (match && !sameEvidence(match, event, body)) throw changedEvidence();
   return { event, excerpt, body };

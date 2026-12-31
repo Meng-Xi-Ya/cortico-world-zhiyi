@@ -711,6 +711,10 @@ export class Store {
         break;
       }
       case 'supplement':
+        // A single summary and vector represent the whole note. Appending can only tighten protection.
+        m.sensitive ||= a.sensitive === true;
+        m.localOnly ||= m.sensitive || a.localOnly === true;
+        m.suppressed ||= a.suppressed === true;
         m.content += '\n' + str(a.content, 16000);
         m.summary = a.summary ?? m.content.slice(0, 300);
         break;
