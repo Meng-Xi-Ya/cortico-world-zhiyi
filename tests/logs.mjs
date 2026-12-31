@@ -23,6 +23,31 @@ function insertAsJson(db, table, at, obj) {
   db.prepare(`INSERT INTO ${table} VALUES(?,?)`).run(at, JSON.stringify(obj));
 }
 
+test('standalone and log-first initialization share indexes and summary cleanup after rollback', t => {
+  const schemas = [];
+  for (const logsFirst of [false, true]) {
+    const db = tempDb(t), store = new Store(db, defaults);
+    const setup = () => {
+      if (logsFirst) initLogs(db);
+      new Jobs({ db, store, getConfig: defaults, host: {} });
+      new Recall(db, store, defaults);
+      insertAsJson(db, 'job_logs', 1, { id: jobId, status: 'completed' });
+      insertAsJson(db, 'recall_logs', 2, { mode: 'local' });
+      initLogs(db);
+    };
+    assert.throws(() => transaction(db, () => { setup(); throw Error('abort schema'); }), /abort schema/);
+    setup();
+    db.prepare('INSERT INTO reflection_summaries VALUES (?,?)').run(jobId, '示例');
+    assert.equal(operationLogs(db).items.length, 2);
+    clearOperationLogs(db);
+    assert.equal(db.prepare('SELECT count(*) n FROM reflection_summaries').get().n, 0);
+    schemas.push(db.prepare(`SELECT name,sql FROM sqlite_schema WHERE name IN
+      ('recall_log_time','job_log_at','drop_reflection_summary') ORDER BY name`).all());
+  }
+  assert.equal(schemas[0].length, 3);
+  assert.deepEqual(schemas[0], schemas[1]);
+});
+
 test('opens an old logs schema without rewriting history and can be initialized repeatedly', (t) => {
   const db = tempDb(t);
   db.exec(`CREATE TABLE reminder_logs (

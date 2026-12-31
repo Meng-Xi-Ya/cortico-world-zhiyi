@@ -10,6 +10,11 @@ const count = (v) => Number.isSafeInteger(v) && v >= 0 ? v : undefined;
 const flag = (v) => typeof v === 'boolean' ? v : undefined;
 const initialized = new WeakSet();
 
+export const recallLogSchema = `CREATE TABLE IF NOT EXISTS recall_logs(time INTEGER NOT NULL, data TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS recall_log_time ON recall_logs(time);`;
+export const jobLogSchema = `CREATE TABLE IF NOT EXISTS job_logs(at INTEGER NOT NULL, data TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS job_log_at ON job_logs(at);`;
+
 function atomic(db, fn) {
   return db.isTransaction ? fn() : transaction(db, fn);
 }
@@ -25,10 +30,8 @@ export function initLogs(db) {
       CREATE INDEX IF NOT EXISTS operation_log_category ON operation_logs(category,at,seq);
       CREATE INDEX IF NOT EXISTS operation_log_source ON operation_logs(source,at,seq);
       CREATE INDEX IF NOT EXISTS operation_log_id ON operation_logs(id,at,seq) WHERE id IS NOT NULL;
-      CREATE TABLE IF NOT EXISTS recall_logs(time INTEGER NOT NULL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS recall_log_time ON recall_logs(time);
-      CREATE TABLE IF NOT EXISTS job_logs(at INTEGER NOT NULL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS job_log_at ON job_logs(at);
+      ${recallLogSchema}
+      ${jobLogSchema}
       CREATE TABLE IF NOT EXISTS reminder_logs (
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL,
         fromRemindAt INTEGER, fromDueAt INTEGER, remindAt INTEGER, dueAt INTEGER,

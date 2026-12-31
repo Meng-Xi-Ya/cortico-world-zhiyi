@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { allowed } from './permissions.js';
 import { RerankFault, rerankEndpoint, sameRerankConfig, requestScores, reorder } from './rerank.js';
 import { subjects } from './store.js';
+import { recallLogSchema } from './logs.js';
 import { clip } from './query.js';
 import { indexable, pack, rank, rerankPool, samePool } from './ranking.js';
 import {
@@ -41,8 +42,7 @@ export class Recall {
     this.generation = 0;
     this.configRevision = 0;
     this.inFlight = new Set();
-    db.exec(`CREATE TABLE IF NOT EXISTS recall_logs(time INTEGER NOT NULL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS recall_log_time ON recall_logs(time);
+    db.exec(`${recallLogSchema}
       CREATE TABLE IF NOT EXISTS recall_quota(day TEXT PRIMARY KEY, used INTEGER NOT NULL);`);
     initVectors(db);
   }

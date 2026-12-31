@@ -2,6 +2,7 @@ import { todayEvents, visible } from './reflection.js';
 import { randomUUID } from 'node:crypto';
 import { allowed, trustedText } from './permissions.js';
 import { transaction } from './store.js';
+import { jobLogSchema } from './logs.js';
 import { hasProactiveCandidate, hasProactiveModes, pickProactive } from './recall.js';
 import { DAY, MINUTE as MIN, beijingDay as dayOf, beijingMidnight as midnight } from './time.js';
 import { releaseWriteBatch } from './write-check.js';
@@ -125,7 +126,7 @@ export class Jobs {
     this.proactiveVersion = 0;
     db.exec(`CREATE TABLE IF NOT EXISTS job_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS reflection_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS job_logs (at INTEGER NOT NULL, data TEXT NOT NULL);
+      ${jobLogSchema}
       CREATE TABLE IF NOT EXISTS reflection_summaries (id TEXT PRIMARY KEY, summary TEXT NOT NULL);
       CREATE TRIGGER IF NOT EXISTS drop_reflection_summary AFTER DELETE ON job_logs
       WHEN json_valid(OLD.data) BEGIN
