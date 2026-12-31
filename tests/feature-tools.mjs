@@ -48,6 +48,50 @@ function fixture(t, settings = {}) {
 const original = '我和主人在南山小屋一起做了一盏彩色玻璃台灯';
 const rewrite = '我在南山小屋和主人一起做了一盏彩色玻璃台灯';
 
+test('related keeps direction, version, subject and page order while reading only distinct neighbors', async t => {
+  const { call, store, cfg } = fixture(t);
+  const create = (content, subject) => store.run('create', { content, subject }, true).id;
+  const root = create('湖边摄影', 'self'), a = create('冲洗底片', 'owner'), b = create('湖畔漫步', 'shared');
+  const other = create('清洗相机', 'self');
+  for (const [from, to, type] of [[a, root, 'cause'], [other, b, 'related'], [root, b, 'next'], [root, a, 'supports']])
+    store.run('link', { from, to, type }, true);
+  store.run('archive', { id: a }, true);
+  const edges = store.edges().filter(e => e.from === root || e.to === root);
+  t.mock.method(store, 'all', () => assert.fail('unexpected full read'));
+  const views = t.mock.method(store, 'view');
+  const page = args => call('search', 'related', { id: root, limit: 2, ...args });
+  const first = await page({});
+  assert.deepEqual(views.mock.calls.map(c => c.arguments[0].id).sort(), [a, b].sort());
+  assert.deepEqual([first.total, first.next], [3, 2]);
+  const last = await page({ offset: first.next });
+  assert.deepEqual([last.total, last.items.length, last.next], [3, 1, null]);
+  const items = [...first.items, ...last.items];
+  assert.deepEqual(items.map(({ target, ...edge }) => edge), edges);
+  assert.deepEqual(items.map(e => e.target.id), [a, b, a]);
+  assert.deepEqual(await page({ subject: 'owner' }), { total: 2, next: null, items: [items[0], items[2]] });
+  await assert.rejects(page({ id: 'M0000000000000000' }), /记忆不存在/);
+  cfg.memoryRead = false;
+  await assert.rejects(page({}), /未授权/);
+});
+
+test('recent and timeline fill pages after dynamic filtering and keep row order for tied timestamps', async t => {
+  const { call, store, now, advance } = fixture(t);
+  const ids = Array.from({ length: 7 }, (_, i) => store.run('create', {
+    content: `模拟活动${i}`, subject: i === 4 ? 'owner' : 'self', occurredAt: now() - (i % 2) * 1000,
+    ...(i === 5 ? { expiresAt: now() + 1000 } : {}),
+  }, true).id);
+  store.run('archive', { id: ids[3] }, true);
+  advance(2000);
+  t.mock.method(store, 'all', () => assert.fail('unexpected full read'));
+  for (const [action, order] of [['recent', [6, 2, 1, 0]], ['timeline', [6, 2, 0, 1]]]) {
+    const page = offset => call('search', action, { offset, subject: 'self', limit: 3 });
+    const first = await page(0), last = await page(first.next);
+    assert.deepEqual([first.total, first.next, last.total, last.next], [4, 3, 4, null]);
+    assert.deepEqual([...first.items, ...last.items].map(m => m.id), order.map(i => ids[i]));
+    assert.equal((await call('search', action, { includeArchived: true })).total, 7);
+  }
+});
+
 test('parallel creates and backfills share a queue without losing independent notes', async t => {
   const { call, store, w } = fixture(t, { maxNewHour: 10, maxNewDay: 10 });
   const add = content => call('write', 'create', { content });

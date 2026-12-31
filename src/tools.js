@@ -1,5 +1,5 @@
 import { kinds } from './config.js';
-import { active, ownerFields, subjects, tiers, transaction } from './store.js';
+import { active, ownerFields, subjects, tiers, transaction, unprotected as unrestricted } from './store.js';
 import { beijingMidnight } from './time.js';
 import { duplicatePage } from './similarity.js';
 import { allowed, requirePermission } from './permissions.js';
@@ -248,7 +248,6 @@ function validate(def, a) {
 const subjectOf = (m) => m.subject ?? 'self';
 const applicable = (m) => active(m) || (m.status === 'candidate' && uncertain(m));
 const eventPerspective = (m) => applicable(m) || m.status === 'conflict';
-const unrestricted = (m) => !m.sensitive && !m.localOnly && !m.suppressed;
 const timeOf = (m) => m.occurredAt || null;
 function annotate(m) {
   return { ...m, occurredAt: timeOf(m), uncertain: uncertain(m), trust: trustLabel(m) };
@@ -577,6 +576,35 @@ const reminderActions = Object.freeze({
   reminder_status: 'reminderStatus',
 });
 const versionAvailable = (s) => /^[0-9a-f]{32}$/u.test(s ?? '');
+function listMemories(store, a) {
+  const matches = (m) => !a.subject || subjectOf(m) === a.subject;
+  if (a.action === 'related') {
+    const edges = store.neighbors(a.id).filter(e => e.target && matches(e.target));
+    return page(edges, a, e => ({ ...e, target: brief(e.target) }));
+  }
+  if (a.action === 'stats') {
+    const all = store.all().filter(matches);
+    const ids = new Set(all.map(m => m.id));
+    return {
+      total: all.length,
+      active: all.filter(active).length,
+      edges: store.edges().filter(e => ids.has(e.from) && ids.has(e.to)).length,
+    };
+  }
+  // Count every eligible row for the public total, retaining only the requested page.
+  const start = a.offset ?? 0, limit = a.limit ?? 8, items = [];
+  let total = 0;
+  for (const m of store.orderedMemories(a.action === 'recent')) {
+    if (!matches(m) || (!a.includeArchived && (!applicable(m) || (m.eventRoot && !a.subject && !uncertain(m))))) continue;
+    if ((a.kind && a.kind !== m.kind) || (a.tag && !m.tags.includes(a.tag)) || (a.tier && a.tier !== m.tier)) continue;
+    if (!(m.occurredAt >= (a.from ?? 0) && m.occurredAt <= (a.to ?? Infinity))) continue;
+    if (total >= start && items.length < limit) items.push(brief(m));
+    total++;
+  }
+  const end = start + items.length;
+  return { total, items, next: end < total ? end : null };
+}
+
 async function execute(w, name, a, ctx, audit) {
   const { store, recall, jobs, cfg } = w,
     act = a.action;
@@ -637,37 +665,7 @@ async function execute(w, name, a, ctx, audit) {
           note: result.degraded ? '已降级为本地查询' : undefined,
         };
       }
-      const all = store.all().filter(matches),
-        byId = new Map(all.map((m) => [m.id, m]));
-      if (act === 'stats')
-        return {
-          total: all.length,
-          active: all.filter(active).length,
-          edges: store.edges().filter((e) => byId.has(e.from) && byId.has(e.to)).length,
-        };
-      if (act === 'related') {
-        store.run('read', a);
-        const targetId = (e) => (e.from === a.id ? e.to : e.from);
-        return page(
-          store.edges().filter((e) => (e.from === a.id || e.to === a.id) && byId.has(targetId(e))),
-          a,
-          (e) => ({ ...e, target: brief(byId.get(targetId(e))) })
-        );
-      }
-      const rows = all.filter(
-        (m) =>
-          (a.includeArchived || (applicable(m) && (!m.eventRoot || a.subject || uncertain(m)))) &&
-          (!a.kind || a.kind === m.kind) &&
-          (!a.tag || m.tags.includes(a.tag)) &&
-          (!a.tier || m.tier === a.tier) &&
-          m.occurredAt >= (a.from ?? 0) &&
-          m.occurredAt <= (a.to ?? Infinity)
-      );
-      const field = act === 'recent' ? 'updatedAt' : 'occurredAt';
-      return page(
-        rows.sort((x, y) => y[field] - x[field]),
-        a
-      );
+      return listMemories(store, a);
     }
     case 'public_memory_write': {
       requirePermission(cfg, 'memoryWrite');

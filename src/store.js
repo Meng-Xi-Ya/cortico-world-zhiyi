@@ -256,6 +256,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS edge_versions(
         src TEXT,dst TEXT,type TEXT,version TEXT NOT NULL,PRIMARY KEY(src,dst,type),
         FOREIGN KEY(src,dst,type) REFERENCES edges ON DELETE CASCADE);
+      CREATE INDEX IF NOT EXISTS edge_versions_dst ON edge_versions(dst);
       CREATE TABLE IF NOT EXISTS edge_meta(
         src TEXT,dst TEXT,type TEXT,reason TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT '',
         jobId TEXT NOT NULL DEFAULT '',createdAt INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(src,dst,type),
@@ -311,19 +312,36 @@ export class Store {
   ownerSuggestions() {
     return readRows(this.db, 'SELECT data FROM owner_suggestions ORDER BY rowid DESC');
   }
-  edges() {
+  edges(endpoint) {
+    const filter = endpoint === undefined ? '' : 'WHERE v.src=? OR v.dst=? ORDER BY v.rowid';
     return this.db.prepare(
       `SELECT v.src AS "from",v.dst AS "to",v.type,v.version,
         m.reason,m.source,m.jobId,m.createdAt
        FROM edge_versions v
-       LEFT JOIN edge_meta m ON m.src=v.src AND m.dst=v.dst AND m.type=v.type`
-    ).all().map(({ reason, source, jobId, createdAt, ...edge }) => ({
+       LEFT JOIN edge_meta m ON m.src=v.src AND m.dst=v.dst AND m.type=v.type ${filter}`
+    ).all(...(endpoint === undefined ? [] : [endpoint, endpoint])).map(({ reason, source, jobId, createdAt, ...edge }) => ({
       ...edge,
       ...(reason ? { reason } : {}),
       ...(source ? { source } : {}),
       ...(jobId ? { jobId } : {}),
       ...(createdAt ? { createdAt } : {}),
     }));
+  }
+  neighbors(id) {
+    this.raw(id);
+    const edges = this.edges(id);
+    const ids = [...new Set(edges.map(e => e.from === id ? e.to : e.from))];
+    const now = Date.now();
+    const rows = readRows(this.db, 'SELECT data FROM memories WHERE id IN (SELECT value FROM json_each(?))',
+      JSON.stringify(ids));
+    const targets = new Map(rows.map(row => [row.id, this.view(row, now)]));
+    return edges.map(edge => ({ ...edge, target: targets.get(edge.from === id ? edge.to : edge.from) }));
+  }
+  *orderedMemories(recent) {
+    const field = recent ? 'updatedAt' : 'occurredAt';
+    const now = Date.now();
+    const query = this.db.prepare(`SELECT data FROM memories ORDER BY json_extract(data,'$.${field}') DESC, rowid DESC`);
+    for (const row of query.iterate()) yield this.view(JSON.parse(row.data), now);
   }
   ignoredRelations() {
     return this.db.prepare('SELECT src AS "from",dst AS "to" FROM relation_ignored ORDER BY src,dst').all();
