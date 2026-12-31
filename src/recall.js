@@ -49,8 +49,8 @@ export class Recall {
   pruneLogs() {
     this.db.prepare('DELETE FROM recall_logs WHERE time<?').run(Date.now() - this.getConfig().logDays * DAY);
   }
-  prune() {
-    const provider = vectorFingerprint(this.getConfig()),
+  prune(cfg = this.getConfig()) {
+    const provider = vectorFingerprint(cfg),
       eligible = new Map(
         this.store
           .all()
@@ -60,8 +60,10 @@ export class Recall {
     return pruneVectors(this.db, provider, eligible);
   }
   status() {
-    const cfg = this.getConfig(),
-      s = this.prune();
+    const cfg = this.getConfig();
+    return this.#formatStatus(this.prune(cfg), cfg);
+  }
+  #formatStatus(s, cfg) {
     return {
       ...s,
       enabled: allowed(cfg, 'semantic'),
@@ -91,7 +93,7 @@ export class Recall {
   rebuildStatus(afterTransfer) {
     const c = this.getConfig();
     if (!allowed(c, 'semantic') || (afterTransfer && c.autoIndex)) return null;
-    const pending = this.prune().pending.length;
+    const pending = this.prune(c).pending.length;
     if (afterTransfer && !pending) return null;
     return this.rebuildPreview(c, this.getKey?.() ?? '', afterTransfer, this.rebuildRows(), pending);
   }
@@ -219,18 +221,22 @@ export class Recall {
       this.running--;
     }
   }
-  async index(manual, signal, { requiresRead = false, inject = false, afterTransfer = false, expected } = {}) {
+  async #index(
+    manual, signal, { requiresRead = false, inject = false, afterTransfer = false, expected } = {}, initial
+  ) {
     const c = { ...this.getConfig() };
     if (!allowed(c, manual ? 'semantic' : 'index')) {
       if (expected || afterTransfer) throw rebuildChanged();
       return { ok: false, processed: 0, ...this.status() };
     }
     if (this.indexing) throw fault('索引任务正在运行');
+    const stats = initial ?? this.prune(c);
+    const { pending, dimensions } = stats;
+    if (!manual && !pending.length) return { ...this.#formatStatus(stats, c), ok: true, processed: 0 };
     const gen = this.generation;
     const options = {
       automatic: !manual, indexing: true, requiresRead, inject, afterTransfer, key: this.getKey?.() ?? '',
     };
-    const { pending, dimensions } = this.prune();
     const queue = manual ? this.rebuildRows() : pending.slice(0, c.batchSize);
     let scope;
     if (manual) {
@@ -384,10 +390,14 @@ export class Recall {
     if (allowed(c, 'semantic') && !args.local && args.query.trim() && !remoteSignal?.aborted) {
       try {
         const options = { inject: auto, requiresRead, key: this.getKey?.() ?? '' };
-        if (allowed(c, 'index') && !this.indexing) await this.index(false, remoteSignal, options);
         abort(remoteSignal);
-        this.current(c, options);
-        const s = this.status();
+        let s = this.prune(this.current(c, options));
+        if (s.pending.length && allowed(c, 'index') && !this.indexing) {
+          await this.#index(false, remoteSignal, options, s);
+          abort(remoteSignal);
+          // Indexing can wait on the service while data or settings change.
+          s = this.prune(this.current(c, options));
+        }
         if (s.indexed) {
           const gen = this.generation;
           const [q] = await this.embed(c, [clip(args.query, 2000)], remoteSignal, options);
@@ -398,7 +408,7 @@ export class Recall {
           vectorScores(this.db, vectorFingerprint(c), q, vector);
           mode = 'hybrid';
           semanticRun = { options, gen };
-        } else if (s.eligible) throw fault(s.lastError || '向量索引尚未建立');
+        } else if (s.eligible) throw fault(this.lastError || '向量索引尚未建立');
       } catch (e) {
         abort(signal);
         mode = 'fallback';
@@ -558,12 +568,12 @@ export class Recall {
         return { ok, elapsedMs: Date.now() - started };
       }
       case 'reindex':
-        return this.index(true, a.signal, {
+        return this.#index(true, a.signal, {
           afterTransfer: !!a.afterTransfer,
           expected: a.afterTransfer ?? a.confirmation,
         });
       case 'autoIndex':
-        return this.index(false, a.signal);
+        return this.#index(false, a.signal);
       default:
         throw Error('未知召回操作');
     }

@@ -1,4 +1,5 @@
 // Offline search benchmark. Set ZHIYI_BENCH_ROOT to compare against a source snapshot.
+// Set ZHIYI_BENCH_MODE=auto to run hybrid queries with a complete automatic index.
 // Cold = first query after loading a fresh fixture. RSS is sampled after each query;
 // query max does not measure browser frame stalls or process startup.
 import assert from 'node:assert/strict';
@@ -14,6 +15,7 @@ const { defaults } = await load('config.js');
 const { Store } = await load('store.js');
 const { Recall } = await load('recall.js');
 const modes = process.env.ZHIYI_BENCH_MODE ? [process.env.ZHIYI_BENCH_MODE] : ['local', 'hybrid'];
+assert(modes.every((mode) => ['local', 'hybrid', 'auto'].includes(mode)), 'invalid ZHIYI_BENCH_MODE');
 const sizes = process.env.ZHIYI_BENCH_SIZE ? [Number(process.env.ZHIYI_BENCH_SIZE)] : [100, 1000, 1500, 5000, 10000];
 const warmups = 8;
 const samples = 40;
@@ -83,9 +85,10 @@ function seedVectors(db, data, config) {
 async function run(size, mode) {
   const db = new DatabaseSync(':memory:');
   const config = defaults();
+  const hybrid = mode !== 'local';
   Object.assign(config, {
-    embeddingEnabled: mode === 'hybrid', baseUrl: 'https://mock.invalid/v1', model: 'synthetic',
-    autoIndex: false, dailyRequests: 500,
+    embeddingEnabled: hybrid, baseUrl: 'https://mock.invalid/v1', model: 'synthetic',
+    autoIndex: mode === 'auto', dailyRequests: 500,
   });
   const store = new Store(db, () => config);
   const recall = new Recall(db, store, () => config, () => 'synthetic-key');
@@ -103,7 +106,7 @@ async function run(size, mode) {
 
   try {
     assert.equal(store.run('import', { data }, true).added, size);
-    if (mode === 'hybrid') seedVectors(db, data, config);
+    if (hybrid) seedVectors(db, data, config);
     const all = store.all.bind(store);
     let reads = 0, readMs = 0;
     let { rss: peakRss, heapUsed: peakHeap, arrayBuffers: peakBuffers } = process.memoryUsage();
@@ -129,8 +132,8 @@ async function run(size, mode) {
       peakHeap = Math.max(peakHeap, memory.heapUsed);
       peakBuffers = Math.max(peakBuffers, memory.arrayBuffers);
       const semanticOnly = args.query === '合成别称';
-      assert.equal(result.mode, args.query && mode === 'hybrid' ? 'hybrid' : 'local');
-      assert.equal(result.rows.length > 0, !semanticOnly || mode === 'hybrid');
+      assert.equal(result.mode, args.query && hybrid ? 'hybrid' : 'local');
+      assert.equal(result.rows.length > 0, !semanticOnly || hybrid);
       if (semanticOnly) {
         for (const row of result.rows) {
           assert(row.title.includes('湖边摄影') && !row.sensitive && !row.localOnly && !row.suppressed);
@@ -141,7 +144,7 @@ async function run(size, mode) {
       if (results.has(args)) assert.equal(signature, results.get(args), 'same query must produce the same ranking');
       results.set(args, signature);
     }
-    assert.equal(requests, mode === 'hybrid' ? 39 : 0);
+    assert.equal(requests, hybrid ? 39 : 0);
     timings.sort((a, b) => a - b);
     const n = (x) => x.toFixed(2);
     console.log(size, mode, 'cold', n(cold), 'median', n((timings[19] + timings[20]) / 2), 'p95', n(timings[37]),

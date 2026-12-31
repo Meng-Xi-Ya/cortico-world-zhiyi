@@ -17,6 +17,7 @@ globalThis.fetch=async (url,options)=>{
   if(behavior==='fail')throw Error('must not echo '+key);
   if(behavior==='401')return Response.json({message:key},{status:401});
   if(behavior==='bad')return Response.json({data:[{embedding:[0,0,0]}]});
+  if (behavior === 'dimension') return Response.json({ data: [{ embedding: [1, 0] }] });
   if(behavior==='timeout')return new Promise((ok,no)=>{
     const timer=setTimeout(()=>no(Error('timeout not handled')),500);
     options.signal.addEventListener('abort',()=>{clearTimeout(timer);no(options.signal.reason)},{once:true});
@@ -140,6 +141,62 @@ try{
   assert.deepEqual(ids(await query('饮料',{subject:'owner'})),[tea.id]);
   assert.deepEqual(ids(await query('饮料',{subject:'self'})),[]);
 
+  c.autoIndex = true;
+  const all = store.all;
+  let fullReads = 0;
+  store.all = function () {
+    fullReads++;
+    return all.call(this);
+  };
+  try {
+    const before = requests.length;
+    const idle = await recall.run('autoIndex');
+    assert.equal(fullReads, 1, 'an empty index queue uses its first scan for the status response');
+    assert.deepEqual([idle.ok, idle.processed, idle.indexed, idle.pending], [true, 0, idx.indexed, 0]);
+    assert.equal(requests.length, before);
+    fullReads = 0;
+    assert.deepEqual(await query('饮料'), semantic);
+    assert.equal(fullReads, 2, 'complete auto-indexed search scans once for maintenance and once for fresh ranking');
+    assert.deepEqual(requests.slice(before).map((r) => r.input), [['饮料']]);
+  } finally {
+    delete store.all;
+  }
+
+  // Time alone can invalidate a row during query embedding, without a data or index write.
+  const clock = Date.now;
+  const start = clock();
+  Date.now = () => start;
+  try {
+    const expiring = add('茉莉限时示例', { expiresAt: start + 1000 });
+    const before = requests.length;
+    assert(ids(await query('饮料')).includes(expiring.id));
+    assert.deepEqual(requests.slice(before).map((r) => r.input), [[`${expiring.title}\n${expiring.summary}`], ['饮料']]);
+    behavior = () => { Date.now = () => start + 1000; };
+    const expired = await query('饮料');
+    assert.equal(expired.mode, 'hybrid');
+    assert(!ids(expired).includes(expiring.id));
+    assert.equal((await status()).indexed, idx.indexed);
+    store.run('purge', { id: expiring.id }, true);
+  } finally {
+    Date.now = clock;
+    behavior = 'normal';
+  }
+
+  const model = c.model;
+  behavior = () => { c.model = 'changed-during-query'; recall.configChanged(); };
+  const changedProvider = await query('饮料');
+  assert.equal(changedProvider.mode, 'fallback');
+  assert.match(changedProvider.notice, /配置/);
+  assert.deepEqual(ids(changedProvider), []);
+  c.model = model;
+  recall.configChanged();
+  behavior = 'dimension';
+  const changedDimensions = await query('饮料');
+  assert.equal(changedDimensions.mode, 'fallback');
+  assert.match(changedDimensions.notice, /维度/);
+  assert.deepEqual(ids(changedDimensions), []);
+  behavior = 'normal';
+
   // A synchronous rollback must restore the vector evicted by the update trigger.
   db.exec('BEGIN');
   db.prepare("UPDATE memories SET data=json_set(data,'$.summary','替换摘要') WHERE id=?").run(tea.id);
@@ -198,7 +255,6 @@ try{
   assert(!JSON.stringify(requests).includes('工具已撤权的查询词'));
   assert.equal((await status()).pending, 1);
   store.run('purge', { id: toolPending.id }, true);
-  c.autoIndex = false;
   let querySignal;
   behavior = (_items, { signal }) => {
     querySignal = signal;
@@ -210,6 +266,7 @@ try{
   recall.configChanged();
   assert(querySignal.aborted);
   assert((await duringQuery).degraded);
+  c.autoIndex = false;
   let configAbort=false;
   behavior=(_input,{signal})=>{key='ROTATED-FAKE';recall.configChanged();configAbort=signal.aborted};
   const rotated=await query('饮料');assert(configAbort&&rotated.degraded);assert.deepEqual(ids(rotated),[]);
