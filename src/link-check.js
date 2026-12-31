@@ -1,10 +1,10 @@
 import { allowed } from './permissions.js';
 import { cancellable } from './async.js';
 import { changedEvidence, evidenceFor, linkEventStamp } from './evidence.js';
-import { discoverableMemory, endpointStamp, linkEvidenceState } from './relations.js';
+import { discoverableMemory, endpointStamp } from './relations.js';
 import { readFloat32Vector, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
 
-const insufficient = '原话缺少与两端记忆分别对应的具体细节，请补充摘录或跳过连线';
+const insufficient = '语义预览不可用，未保存。可自行判断后直接连线';
 const stale = () => Error('连线核对期间状态已变化，请重新回顾');
 
 // Each review belongs to one job. Share only live model work, never a write or its receipt.
@@ -24,7 +24,7 @@ async function shareCheck(review, key, signal, run) {
   }
   entry.users++;
   try {
-    await (signal ? cancellable(signal, () => entry.promise) : entry.promise);
+    return await (signal ? cancellable(signal, () => entry.promise) : entry.promise);
   } finally {
     if (--entry.users === 0 && pending.get(key) === entry) {
       pending.delete(key);
@@ -43,11 +43,13 @@ function cachedVector(db, provider, id, text) {
   return Number.isFinite(norm) && norm > 0 ? { vector, norm, stamp: vectorHash(bytes) } : null;
 }
 
-function similar(query, vector, norm, min) {
-  if (query.length !== vector.length) return false;
+function cosine(query, vector, norm) {
+  if (!vector || query.length !== vector.length) throw Error(insufficient);
   let dot = 0;
   for (let i = 0; i < query.length; i++) dot += query[i] * vector[i];
-  return dot / norm >= min;
+  const score = dot / norm;
+  if (!Number.isFinite(score)) throw Error(insufficient);
+  return score;
 }
 
 // Check the same permission, pair and quota before sending, between requests and under the writer lock.
@@ -83,14 +85,12 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
   const review = job.review;
   const inspect = checkedJob => endpoints(w, a, job, review, check, checkedJob);
   const { rows, retry, proof } = inspect(job);
-  const state = linkEvidenceState(proof.excerpt, ...rows, a.type, proof.body);
-  if (retry || state === 'local') return checkedJob => {
+  if (!a.preview) return checkedJob => {
     if (!inspect(checkedJob).retry && retry) throw stale();
   };
   const c = { ...w.cfg };
   const embed = allowed(c, 'semantic'), rank = allowed(c, 'rerank');
-  // Similarity alone cannot infer a direction. Conflicts and vacuous excerpts stay blocked.
-  if (state !== 'uncertain' || a.type !== 'related' || !recall || !allowed(c, 'jobLinkRemote') || (!embed && !rank))
+  if (retry || a.type !== 'related' || !recall || !allowed(c, 'jobLinkRemote') || (!embed && !rank))
     throw Error(insufficient);
   const consent = w.revoked?.jobLinkRemote;
   if ([proof.event, proof.event.meta].some(e => e?.sensitive || e?.localOnly || e?.suppressed)) throw Error(insufficient);
@@ -122,7 +122,8 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
     provider, embed && cached.map(v => v?.stamp), rank && c.rerankUrl, rank && c.rerankModel,
     vectorOptions?.key, rankOptions?.key,
   ]));
-  await shareCheck(review, key, signal, async sharedSignal => {
+  const scores = await shareCheck(review, key, signal, async sharedSignal => {
+    const result = {};
     const combined = AbortSignal.any([sharedSignal, taskSignal]);
     combined.throwIfAborted();
     verify();
@@ -132,16 +133,20 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
       combined.throwIfAborted();
       verify();
       let next = 1;
-      const min = rank ? 0.8 : 0.94;
-      if (!vectors || !cached.every(v => similar(vectors[0], v?.vector ?? vectors[next++], v?.norm ?? 1, min)))
-        throw Error(insufficient);
+      if (!vectors) throw Error(insufficient);
+      result.cosine = cached.map(v => cosine(vectors[0], v?.vector ?? vectors[next++], v?.norm ?? 1));
     }
     if (rank) {
       const scores = await recall.rerankRequest(c, query, documents, 2, combined, rankOptions).catch(() => null);
       combined.throwIfAborted();
       verify();
-      if (!scores || !documents.every((_, i) => scores.get(i) >= 0.85 && scores.get(i) <= 1)) throw Error(insufficient);
+      result.rerank = documents.map((_, i) => scores?.get(i));
+      if (!result.rerank.every(s => Number.isFinite(s) && s >= 0 && s <= 1)) throw Error(insufficient);
     }
+    return result;
   });
-  return verify;
+  return () => {
+    verify();
+    return { ok: true, preview: true, saved: false, ...scores };
+  };
 }

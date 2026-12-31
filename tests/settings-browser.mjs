@@ -98,7 +98,7 @@ try {
     assert.equal(await consent.isChecked(), false);
     assert.equal(await automatic.isChecked(), false);
     const description = await consent.getAttribute('aria-describedby');
-    assert.equal(await schedule.locator(`[id="${description}"]`).innerText(), '手动和定时整理可能外发原话摘录、标题和摘要。');
+    assert.equal(await schedule.locator(`[id="${description}"]`).innerText(), '手动和定时整理仅在请求语义预览时外发原话摘录、标题和摘要。');
     await consent.click();
     assert.equal(await schedule.locator('.sa-confirm').count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

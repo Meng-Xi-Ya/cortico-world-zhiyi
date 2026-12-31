@@ -355,7 +355,7 @@ export function systemSettings(page, editor, ctx) {
     description: '有新经历时自动整理，关闭后仍可手动整理。',
   });
   add(plan, 'jobLinkRemote', '允许整理连线使用外部模型', {
-    description: '手动和定时整理可能外发原话摘录、标题和摘要。',
+    description: '手动和定时整理仅在请求语义预览时外发原话摘录、标题和摘要。',
   });
   const scheduleRequirements = [
     ['memoryRead', '读取记忆'],

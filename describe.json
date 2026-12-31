@@ -324,6 +324,10 @@
             "maxLength": 2000,
             "description": "该事件的逐字原文，摘录须包含支持此记录的事实，不要引用召回内容或改写。工作区日志、转述不作证据；确认补记须独立新原话全文。"
           },
+          "preview": {
+            "type": "boolean",
+            "description": "仅整理 link 的 related 可选。true 经授权外发摘录和标题摘要，按 from、to 顺序返回参考分，不保存。省略时直接在本地连线。"
+          },
           "reason": {
             "type": "string",
             "maxLength": 200,

@@ -49,7 +49,7 @@ const logActions = {
   reindex: '更新向量索引', clear: '清空数据', clearAll: '清空数据',
 };
 const logStates = {
-  held: '暂缓保存', duplicate: '已存在', unverified: '已存为未核实补记',
+  preview: '已预览，未连线', held: '暂缓保存', duplicate: '已存在', unverified: '已存为未核实补记',
   success: '成功', ok: '成功', done: '已完成', active: '生效', archived: '已归档',
   candidate: '待确认', conflict: '冲突', fuzzy: '模糊', faded: '淡出', expired: '已过期',
   approved: '已采纳', rejected: '已拒绝',

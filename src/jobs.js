@@ -63,9 +63,10 @@ function organizeNote(job, limit) {
       : '本次未获写入授权，不能新增或修订记忆。',
     job.canLink ? '想连线时先用 public_memory_reflect(action="relation_candidates",jobId) 回顾旧记忆。直接 finish 会在本地补做回顾，不会自动连线。' +
       '逐对核对原文，能说清具体联系时再用 public_memory_manage(action="link",jobId,from,to,type,cursor,evidence,reason) 连线，最多 ' + limit + ' 条。' +
-      '引用能分别对应两端具体细节的本批可信原话。回顾后若又写入，请重新回顾再连线。' +
+      '引用本批可信原话，用 reason 说明你理解的联系。回顾后若又写入，请重新回顾再连线。' +
       '原因指向结果用 cause，前事指向后续用 next，证据指向结论用 supports，其他明确联系用 related。' +
-      '结合上下文理解原话，只引用能说明这两条记忆联系的部分。疑问、假设、已纠正的说法或方向拿不准时可以跳过。' +
+      '由你结合上下文判断含义和方向，留意否定、更正和假设。拿不准时可以跳过。' +
+      (job.remotePreview ? '需要语义参考时，related 可先带 preview:true 获取外部评分。预览不保存，决定连线时去掉 preview。' : '') +
       '冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
     '没有值得留下的内容也可以。处理完请调用 public_memory_reflect(action="finish",jobId) 确认完成。',
   ].filter(Boolean).join('\n');
@@ -875,6 +876,7 @@ export class Jobs {
         kind: 'organize',
         canWrite: allowed(cfg, 'memoryWrite'),
         canLink: allowed(cfg, 'jobLink'),
+        remotePreview: allowed(cfg, 'jobLinkRemote') && (allowed(cfg, 'semantic') || allowed(cfg, 'rerank')),
         read: false,
       };
       // A wakeup costs an attempt, not progress: only finish commits the cursors.

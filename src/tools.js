@@ -166,6 +166,7 @@ export const declarations = [
       jobId,
       cursor,
       evidence,
+      preview: { ...bool, description: '仅整理 link 的 related 可选。true 经授权外发摘录和标题摘要，按 from、to 顺序返回参考分，不保存。省略时直接在本地连线。' },
       reason: { ...text, maxLength: 200, description: '整理任务新增连线时必填的简短依据。' },
       remindAt: { ...number, description: '设置或推迟提醒时必填。提醒时刻是未来的 Unix 毫秒。' },
       dueAt: {
@@ -750,6 +751,7 @@ async function execute(w, name, a, ctx, audit) {
     }
     case 'public_memory_manage': {
       requirePermission(cfg, 'memoryManage');
+      if (a.preview !== undefined && (!organizing() || act !== 'link')) throw Error('仅整理连线可预览');
       if (organizing()) {
         if (act !== 'link' || !a.jobId) throw Error('整理期间仅允许携 jobId 执行受限新增连线');
         requirePermission(cfg, 'jobLink');
@@ -765,6 +767,7 @@ async function execute(w, name, a, ctx, audit) {
           checkRevocation('memoryManage');
         }, noSecrets);
         checkScan();
+        if (a.preview) return verify();
         let publish;
         const linked = transaction(w.db, () =>
           jobs.recordLink(a.jobId, a.from, a.to, a.cursor, a.evidence, ({ job }) => {
@@ -944,7 +947,8 @@ export function tools(w) {
         result = await execute(w, def.name, input, ctx, audit);
         if (result === undefined) throw Error('操作没有返回结果');
         const serialized = JSON.stringify(result);
-        if (def.name === 'public_memory_write' && ['create', 'backfill'].includes(action)) {
+        if (action === 'link' && input.preview) log('preview');
+        else if (def.name === 'public_memory_write' && ['create', 'backfill'].includes(action)) {
           if (result.saved === false) log('held');
           else if (result.duplicate || !result.id) log('duplicate');
           else log(result.uncertain ? 'unverified' : 'success');

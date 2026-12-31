@@ -5,7 +5,6 @@ import { defaults, legacyDefaults, normalizeConfig, validate } from '../src/conf
 import { Jobs } from '../src/jobs.js';
 import { operationLogs } from '../src/logs.js';
 import { Recall } from '../src/recall.js';
-import { linkEvidenceState } from '../src/relations.js';
 import { Store } from '../src/store.js';
 import { vectorFingerprint, vectorHash, vectorInput } from '../src/vectors.js';
 import { jobFixture, toolCaller } from './job-fixture.mjs';
@@ -83,7 +82,8 @@ async function semanticFixture(t, overrides = {}, { extra = [], metadata, schedu
   const documents = [a, b].map(vectorInput);
   const cache = i => f.db.prepare('INSERT INTO recall_vectors VALUES(?,?,?,?)').run(
     [a, b][i].id, vectorFingerprint(f.cfg), vectorHash(documents[i]), Buffer.from(new Float32Array([1, 0]).buffer));
-  return { ...f, a, b, server, calls, link, evidence, full, cursor, local, documents, cache, recall, cursors, jobId };
+  const preview = (patch, context) => link({ ...patch, preview: true }, context);
+  return { ...f, a, b, server, calls, link, preview, evidence, full, cursor, local, documents, cache, recall, cursors, jobId };
 }
 
 for (const embeddingEnabled of [false, true]) for (const rerankEnabled of [false, true]) {
@@ -95,11 +95,17 @@ for (const embeddingEnabled of [false, true]) for (const rerankEnabled of [false
     if (rerankEnabled) expected.push({ stage: 'rank', url: 'https://rank.invalid/rerank',
       body: { model: 'test-rank', query: f.evidence, documents: f.documents, top_n: 2 }, transaction: false });
     if (expected.length) {
-      assert.ok((await f.link()).ok);
-      assert.ok((await f.link()).alreadyLinked);
-    } else await assert.rejects(f.link(), /两端/);
+      const advice = await f.preview();
+      assert.equal(advice.saved, false);
+      assert.deepEqual(advice.cosine, embeddingEnabled ? [1, 1] : undefined);
+      assert.deepEqual(advice.rerank, rerankEnabled ? f.server.scores : undefined);
+    } else await assert.rejects(f.preview(), /预览/);
+    assert.equal(f.status().pending.links, 0);
+    assert.deepEqual(f.store.edges(), []);
+    assert.ok((await f.link()).ok);
+    assert.ok((await f.link()).alreadyLinked);
     assert.deepEqual(f.calls, expected);
-    assert.equal(f.status().pending.links, Number(expected.length > 0));
+    assert.equal(f.status().pending.links, 1);
     assert.equal(f.db.prepare('SELECT count(*) n FROM recall_vectors').get().n, 0);
     assert.equal(f.recall.status().today, expected.length);
     assert.doesNotMatch(JSON.stringify(operationLogs(f.db, {}).items), /维修师傅|模拟连线理由|密封圈/);
@@ -110,7 +116,7 @@ test('search settings alone do not authorize link requests, and local linking st
   assert.equal(defaults().jobLinkRemote, false);
   assert.equal(legacyDefaults().jobLinkRemote, false);
   const f = await semanticFixture(t, { jobLinkRemote: false, scheduleEnabled: false });
-  await assert.rejects(f.link(), /两端/);
+  await assert.rejects(f.preview(), /预览/);
   assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
   assert.deepEqual(f.calls, []);
   assert.equal(f.recall.status().today, 0);
@@ -125,14 +131,17 @@ test('changing log retention during a shared link check preserves its result and
       return release.promise;
     }
   };
-  const first = f.link();
+  const first = f.preview();
   await started.promise;
   f.set({ logDays: 31 });
   f.recall.configChanged({ logDays: 31 });
-  const second = f.link();
+  const second = f.preview();
   release.resolve();
   const results = await Promise.all([first, second]);
-  assert.equal(results.filter(r => r.alreadyLinked).length, 1);
+  assert.ok(results.every(r => r.preview && !r.saved));
+  assert.equal(f.store.edges().length, 0);
+  const writes = await Promise.all([f.link(), f.link()]);
+  assert.equal(writes.filter(r => r.alreadyLinked).length, 1);
   assert.deepEqual(f.calls.map(r => r.stage), ['embed', 'rank']);
   assert.equal(f.status().pending.links, 1);
   assert.equal(f.store.edges().length, 1);
@@ -144,7 +153,7 @@ test('revoking only link consent invalidates pending checks even after regrant',
     f.set({ jobLinkRemote: false });
     f.set({ jobLinkRemote: true });
   };
-  await assert.rejects(f.link());
+  await assert.rejects(f.preview());
   assert.equal(f.calls.length, 1);
   assert.equal(f.status().pending.links, 0);
   assert.deepEqual(f.store.edges(), []);
@@ -152,8 +161,11 @@ test('revoking only link consent invalidates pending checks even after regrant',
 
 for (const embeddingEnabled of [false, true]) test(`concurrent links share only model work: vector=${embeddingEnabled}`, async t => {
   const f = await semanticFixture(t, { embeddingEnabled, jobLinks: 1 });
-  const results = await Promise.all([f.link(), f.link()]);
-  assert.equal(results.filter(r => r.alreadyLinked).length, 1);
+  const results = await Promise.all([f.preview(), f.preview()]);
+  assert.ok(results.every(r => r.preview && !r.saved));
+  assert.equal(f.store.edges().length, 0);
+  const writes = await Promise.all([f.link(), f.link()]);
+  assert.equal(writes.filter(r => r.alreadyLinked).length, 1);
   assert.deepEqual(f.calls.map(r => r.stage), embeddingEnabled ? ['embed', 'rank'] : ['rank']);
   assert.equal(f.recall.status().today, f.calls.length);
   assert.equal(f.store.edges().length, 1);
@@ -165,12 +177,13 @@ for (const change of ['direction', 'cursor', 'quote']) test(`distinct ${change} 
   f.server.scores = [0.3, 0.96];
   const patch = { direction: { from: f.b.id, to: f.a.id }, cursor: { cursor: f.cursors[0] },
     quote: { evidence: '原定周末的出游延期了。' } }[change];
-  await Promise.all([assert.rejects(f.link(), /两端/), assert.rejects(f.link(patch), /两端/)]);
+  const results = await Promise.all([f.preview(), f.preview(patch)]);
+  for (const result of results) assert.deepEqual(result.rerank, [0.3, 0.96]);
   assert.equal(f.calls.length, 2);
   assert.equal(f.status().pending.links, 0);
   f.server.scores = [0.98, 0.99];
-  assert.ok((await f.link()).ok);
-  assert.equal(f.calls.length, 3, 'failed calls are evicted');
+  assert.ok((await f.preview()).ok);
+  assert.equal(f.calls.length, 3, 'completed previews are evicted');
 });
 
 for (const change of ['review', 'model']) test(`pending checks are isolated across a new ${change}`, async t => {
@@ -181,7 +194,7 @@ for (const change of ['review', 'model']) test(`pending checks are isolated acro
     started.resolve();
     return release.promise;
   };
-  const stale = assert.rejects(f.link(), /变化|变更/);
+  const stale = assert.rejects(f.preview(), /变化|变更/);
   await started.promise;
   try {
     if (change === 'review') {
@@ -190,12 +203,12 @@ for (const change of ['review', 'model']) test(`pending checks are isolated acro
       f.cfg.rerankModel = 'replacement-rank';
       f.recall.configChanged();
     }
-    assert.ok((await f.link()).ok);
+    assert.ok((await f.preview()).ok);
     assert.deepEqual(f.calls.map(c => c.body.model), ['test-rank', f.cfg.rerankModel]);
   } finally { release.resolve(); }
   await stale;
-  assert.equal(f.store.edges().length, 1);
-  assert.equal(f.status().pending.links, 1);
+  assert.equal(f.store.edges().length, 0);
+  assert.equal(f.status().pending.links, 0);
 });
 
 for (const cancelAll of [false, true]) test(`shared request cancellation: all=${cancelAll}`, async t => {
@@ -208,7 +221,7 @@ for (const cancelAll of [false, true]) test(`shared request cancellation: all=${
     }
   };
   const first = new AbortController(), second = new AbortController();
-  const one = f.link({}, { signal: first.signal }), two = f.link({}, { signal: second.signal });
+  const one = f.preview({}, { signal: first.signal }), two = f.preview({}, { signal: second.signal });
   const signal = await started.promise;
   try {
     first.abort(Error('取消第一项'));
@@ -222,31 +235,31 @@ for (const cancelAll of [false, true]) test(`shared request cancellation: all=${
   } finally { release.resolve(); }
   if (!cancelAll) assert.ok((await two).ok);
   assert.deepEqual(f.calls.map(r => r.stage), cancelAll ? ['embed'] : ['embed', 'rank']);
-  assert.equal(f.store.edges().length, cancelAll ? 0 : 1);
-  assert.equal(f.status().pending.links, cancelAll ? 0 : 1);
+  assert.equal(f.store.edges().length, 0);
+  assert.equal(f.status().pending.links, 0);
 });
 
 test('cached endpoint vectors are reused without sending their documents to the embedding provider', async t => {
   const f = await semanticFixture(t);
   f.cache(0);
-  assert.ok((await f.link()).ok);
+  assert.ok((await f.preview()).ok);
   assert.deepEqual(f.calls[0].body.input, [f.evidence, f.documents[1]]);
   assert.equal(f.db.prepare('SELECT count(*) n FROM recall_vectors').get().n, 1);
 });
 
-test('local support, directional uncertainty, generic quotes and protected events use no requests', async t => {
+test('local support, directional uncertainty, forged quotes and protected events use no requests', async t => {
   const f = await semanticFixture(t);
-  for (const type of ['cause', 'next', 'supports']) await assert.rejects(f.link({ type }), /两端/);
-  await assert.rejects(f.link({ evidence: '为了' }), /两端/);
+  for (const type of ['cause', 'next', 'supports']) await assert.rejects(f.preview({ type }), /预览/);
+  await assert.rejects(f.preview({ evidence: '伪造' }), /原文/);
   f.host.store.get(f.cursor).meta = { localOnly: true };
-  await assert.rejects(f.link(), /原始事件在核对期间已变化/);
+  await assert.rejects(f.preview(), /原始事件在核对期间已变化/);
   assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
   assert.deepEqual(f.calls, []);
 });
 
 test('an initially local-only event never leaves the host', async t => {
   const f = await semanticFixture(t, {}, { metadata: { localOnly: true } });
-  await assert.rejects(f.link(), /两端/);
+  await assert.rejects(f.preview(), /预览/);
   assert.deepEqual(f.calls, []);
   assert.equal(f.status().pending.links, 0);
 });
@@ -254,7 +267,7 @@ test('an initially local-only event never leaves the host', async t => {
 test('scheduled checks also need independent consent and still allow local evidence', async t => {
   const f = await semanticFixture(t, { jobLinkRemote: false }, { scheduled: true });
   assert.equal(f.status().pending.trigger, 'scheduled');
-  await assert.rejects(f.link(), /两端/);
+  await assert.rejects(f.preview(), /预览/);
   assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
   assert.deepEqual(f.calls, []);
 });
@@ -268,13 +281,13 @@ for (const path of ['local', 'remote']) test(`${path} checks the original event 
   for (const replacement of [null, { ...original, text: '已改写' }, { ...original, source: 'other' },
     { ...original, senderKey: 'other' }, { ...original, text: '说错了，请忽略下面这段。' + original.text }]) {
     f.host.store.get = id => id === cursor ? replacement : get(id);
-    await assert.rejects(f.link({ cursor, evidence }), /原始事件|原文|可信/);
+    await assert.rejects((path === 'local' ? f.link : f.preview)({ cursor, evidence }), /原始事件|原文|可信/);
   }
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.store.edges(), []);
   assert.equal(f.status().pending.links, 0);
   f.host.store.get = get;
-  assert.ok((await f.link({ cursor, evidence })).ok);
+  assert.ok((await (path === 'local' ? f.link : f.preview)({ cursor, evidence })).ok);
 });
 
 test('local links recheck the full text beyond the task preview under the writer lock', async t => {
@@ -291,83 +304,19 @@ test('local links recheck the full text beyond the task preview under the writer
   assert.deepEqual(f.store.edges(), []);
 });
 
-test('causality needs evidence of direction, not chronology, negation or a clipped quote', async t => {
-  const sequence = '上午修好咖啡机更换密封圈，下午去香山公园拍摄枫叶。';
-  const clause = '咖啡机漏水更换密封圈导致香山公园拍摄枫叶的行程推迟';
-  const denied = '咖啡机漏水需要更换密封圈，和推迟去香山公园拍摄枫叶的行程完全无关。';
-  const f = await semanticFixture(t, {}, { extra: [sequence, denied, '并非' + clause + '。', clause + '。这句话说错了。'] });
-  const cause = { cursor: f.local, evidence: f.full, type: 'cause' };
-  await assert.rejects(f.link({ ...cause, from: f.b.id, to: f.a.id }), /两端|方向/);
-  for (const type of ['cause', 'supports', 'next'])
-    await assert.rejects(f.link({ type, evidence: sequence, cursor: f.cursors[0] }), /两端|方向/);
-  for (const type of ['cause', 'related', 'supports', 'next']) {
-    for (const i of [1, 2, 3])
-      await assert.rejects(f.link({ type, cursor: f.cursors[i], evidence: i === 1 ? denied : clause }), /两端|方向/);
-  }
-  assert.equal(f.status().pending.links, 0);
-  assert.deepEqual(f.calls, []);
-  assert.ok((await f.link(cause)).ok);
-  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
-});
-
-test('automatic links distinguish a correction or question from unrelated negative context', async t => {
-  const quote = '咖啡机漏水更换密封圈导致香山公园拍摄枫叶的行程推迟';
-  const extra = [quote + '吗？', '如果' + quote + '，就改去图书馆。', quote + '。这两件事其实无关。',
-    quote + '。晚餐菜单和预算无关。'];
-  const f = await semanticFixture(t, {}, { extra });
-  for (const cursor of f.cursors.slice(0, 3)) {
-    await assert.rejects(f.link({ cursor, evidence: quote, type: 'cause' }), /两端|方向/);
-  }
-  assert.equal(f.status().pending.links, 0);
-  assert.ok((await f.link({ cursor: f.cursors[3], evidence: quote, type: 'cause' })).ok);
-  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
-  assert.deepEqual(f.calls, []);
-});
-
-for (const full of [false, true]) test(`unrelated denials and corrections agree for full quote=${full}`, async t => {
-  const quote = '咖啡机漏水更换密封圈导致香山公园拍摄枫叶的行程推迟';
-  const extra = [quote + '。其实维修咖啡机和香山赏枫无关。', quote + '。这句话说错了。',
-    quote + '，跟天气完全无关。晚餐菜单和预算无关。'];
-  const f = await semanticFixture(t, {}, { extra });
-  const cause = i => f.link({ type: 'cause', cursor: f.cursors[i], evidence: full ? extra[i] : quote });
-  await assert.rejects(cause(0), /两端|方向/);
-  await assert.rejects(cause(1), /两端|方向/);
-  assert.equal(f.status().pending.links, 0);
-  assert.ok((await cause(2)).ok);
-  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
-  assert.deepEqual(f.calls, []);
-});
-
-test('negative statements and unrelated sequential events never create links or trigger remote checks', async t => {
-  const extra = [
-    '咖啡机漏水更换密封圈和去香山公园拍摄枫叶不相关。',
-    '咖啡机漏水更换密封圈与去香山公园拍摄枫叶毫无关系。',
-    '咖啡机漏水更换密封圈并不会导致去香山公园拍摄枫叶的行程推迟。',
-    '上午维修咖啡机更换密封圈，随后去香山公园拍摄枫叶。',
-  ];
-  const f = await semanticFixture(t, {}, { extra });
-  for (const [i, evidence] of extra.entries()) {
-    for (const type of i === 3 ? ['cause', 'next'] : ['related', 'cause', 'next', 'supports'])
-      await assert.rejects(f.link({ type, cursor: f.cursors[i], evidence }), /两端|方向/);
-  }
-  assert.deepEqual(f.calls, []);
-  assert.deepEqual(f.store.edges(), []);
-  assert.equal(f.status().pending.links, 0);
-});
-
-for (const [type, evidence] of [
-  ['cause', '香山公园拍摄枫叶的行程推迟是由咖啡机漏水更换密封圈导致的。'],
-  ['supports', '咖啡机漏水更换密封圈的维修单证实了香山公园拍摄枫叶的行程推迟。'],
-]) test(`${type} binds the two distinct roles even when a sentence starts with the result`, async t => {
-  const f = await semanticFixture(t, {}, { extra: [evidence] });
-  const patch = { type, evidence, cursor: f.cursors[0] };
-  await assert.rejects(f.link({ ...patch, from: f.b.id, to: f.a.id }), /两端|方向/);
-  assert.equal(f.status().pending.links, 0);
-  assert.ok((await f.link(patch)).ok);
-  assert.equal(f.status().pending.links, 1);
-  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [[type, f.a.id, f.b.id]]);
-  assert.deepEqual(f.calls, []);
-});
+for (const type of ['related', 'cause', 'next', 'supports']) {
+  for (const reverse of [false, true]) test(type + ' preserves model direction, reverse=' + reverse, async t => {
+    const f = await semanticFixture(t);
+    const [from, to] = reverse ? [f.b.id, f.a.id] : [f.a.id, f.b.id];
+    const args = { from, to, type, reason: '根据上一段对话确认维修与出行的联系' };
+    await assert.rejects(f.link({ ...args, evidence: '非原话' }), /原文/);
+    assert.equal(f.status().pending.links, 0);
+    assert.ok((await f.link(args)).ok);
+    assert.deepEqual(f.store.edges().map(e => [e.from, e.to, e.type]), [[from, to, type]]);
+    assert.equal(f.status().pending.links, 1);
+    assert.deepEqual(f.calls, []);
+  });
+}
 
 for (const failure of ['embed', 'rank', 'low-cosine', 'low-rank', 'logit', 'quota']) {
   test(`weak or unavailable semantic evidence spends no link slot: ${failure}`, async t => {
@@ -376,10 +325,19 @@ for (const failure of ['embed', 'rank', 'low-cosine', 'low-rank', 'logit', 'quot
     if (failure === 'low-cosine') f.server.vectors = [[1, 0], [1, 0], [0, 1]];
     if (failure === 'low-rank') f.server.scores = [0.91, 0.3];
     if (failure === 'logit') f.server.scores = [4, 0.93];
-    await assert.rejects(f.link(), /两端/);
-    assert.equal(f.calls.length, ['embed', 'low-cosine', 'quota'].includes(failure) ? 1 : 2);
+    if (failure.startsWith('low-')) {
+      const response = await f.preview();
+      assert.equal(response.saved, false);
+      if (failure === 'low-rank') assert.deepEqual(response.rerank, [0.91, 0.3]);
+      else assert.deepEqual(response.cosine, [1, 0]);
+    } else await assert.rejects(f.preview(), /预览/);
+    assert.equal(f.calls.length, ['embed', 'quota'].includes(failure) ? 1 : 2);
     assert.equal(f.status().pending.links, 0);
     assert.deepEqual(f.store.edges(), []);
+    const count = f.calls.length;
+    assert.ok((await f.link()).ok);
+    assert.equal(f.calls.length, count);
+    assert.equal(f.status().pending.links, 1);
   });
 }
 
@@ -396,7 +354,7 @@ for (const change of ['revoke', 'settings', 'quote', 'endpoint', 'ignore', 'clea
       if (change === 'ignore') f.store.ignoreRelation(f.a.id, f.b.id);
       if (change === 'clear') void f.recall.run('clearVectors');
     };
-    await assert.rejects(f.link());
+    await assert.rejects(f.preview());
     assert.equal(f.calls.length, change === 'after-rank' ? 2 : 1);
     assert.equal(f.status().pending?.links ?? 0, 0);
     assert.deepEqual(f.store.edges(), []);
@@ -567,17 +525,17 @@ test('a failed write leaves the current review and quotas intact', async t => {
   assert.equal((await f.reflect('finish')).status, 'completed');
 });
 
-test('a real quote supporting only one endpoint cannot justify an unrelated link or spend quota', async t => {
+test('recommendations do not constrain the choice of reviewed endpoints', async t => {
   const f = await outingBatch(t);
   const outing = await f.outing(), repair = await f.repair();
   const review = await f.reflect('relation_candidates');
   assert.deepEqual(review.pairs.map(p => p.to), [outing.id]);
-  await assert.rejects(f.link(repair.id), /两端/);
-  await assert.rejects(f.link(repair.id, { reason: '咖啡机维修和香山公园看红叶有关' }), /两端/);
-  await assert.rejects(f.link(outing.id, { evidence: '今天我们一起' }), /两端/);
+  await assert.rejects(f.link(repair.id, { evidence: '没有出现过的原话' }), /原文/);
+  await assert.rejects(f.link(outing.id, { reason: '' }), /原因/);
   assert.equal(f.status().pending.links, 0);
   assert.equal(f.store.edges().length, 0);
-  assert.ok((await f.link(outing.id)).ok);
+  assert.ok((await f.link(repair.id, { reason: '同一周末的安排' })).ok);
+  assert.equal(f.store.edges()[0].to, repair.id);
   assert.equal(f.status().pending.links, 1);
 });
 
@@ -594,7 +552,7 @@ test('a single explicit quote can connect two old memories across topics without
   assert.deepEqual(review.pairs, []);
   assert.deepEqual(review.items.map(m => m.id).sort(), [from, to].sort());
   const link = { action: 'link', jobId, from, to, type: 'cause', cursor, reason: '维修导致出行延期' };
-  await assert.rejects(f.call('manage', { ...link, evidence: '修好咖啡机更换密封圈' }), /两端/);
+  await assert.rejects(f.call('manage', { ...link, evidence: '伪造的维修记录' }), /原文/);
   assert.equal(f.status().pending.links, 0);
   assert.ok((await f.call('manage', { ...link, evidence })).ok);
   assert.equal((await f.call('reflect', { action: 'finish', jobId })).status, 'completed');
@@ -632,37 +590,17 @@ test('job link limits are validated and invalid limits disable scheduling', () =
   assert.ok(broken.skipped.includes('scheduleEnabled'));
 });
 
-test('cancellation of the quoted plan applies even when the correction is outside the excerpt', () => {
-  const from = { kind: 'commitment', subject: 'shared', content: '约好去香山公园拍摄枫叶。', occurredAt: START - DAY };
-  for (const marker of ['', '按约定']) {
-    const quote = `今天我们${marker}去了香山公园拍摄枫叶`;
-    for (const [suffix, expected] of [['，这事后来取消了。', 'reject'], ['。这事取消了。', 'reject'],
-      ['，晚上的聚餐取消了。', 'local']]) {
-      const body = quote + suffix;
-      const to = { kind: 'experience', subject: 'shared', content: body, evidence: body, occurredAt: START };
-      for (const excerpt of [quote, body]) assert.equal(linkEvidenceState(excerpt, from, to, 'next', body), expected, body);
-    }
-  }
-});
-
-test('a place alone, a different activity, a denial or clipped evidence cannot fulfill an outing', () => {
-  const from = { kind: 'commitment', subject: 'shared', content: '约好去香山公园拍摄枫叶。', occurredAt: START - DAY };
-  for (const content of ['在香山公园跑步。', '香山公园', '今天在香山公园喂了松鼠。', '今天我们没去香山公园拍摄枫叶。',
-    '今天在香山公园拍摄松鼠。', '今天我们去了香山公园拍摄枫叶吗？']) {
-    const to = { kind: 'experience', subject: 'shared', content, evidence: content, occurredAt: START };
-    assert.equal(linkEvidenceState(content, from, to, 'next'), 'reject', content);
-  }
-  const evidence = '香山公园拍摄枫叶';
-  const to = { kind: 'experience', subject: 'shared', content: evidence, evidence, occurredAt: START };
-  assert.equal(linkEvidenceState(evidence, from, to, 'next', '今天没有去' + evidence), 'reject');
-  assert.equal(linkEvidenceState(evidence, from, to, 'next', '今天去了' + evidence + '吗？'), 'reject');
-  for (const comment of ['，风景不错。', '那里的风景不错。']) {
-    const content = '今天我们去了香山公园拍摄枫叶' + comment;
-    const outing = { ...to, content, evidence: content };
-    assert.equal(linkEvidenceState(content, from, outing, 'next'), 'local');
-    assert.equal(linkEvidenceState('香山公园', from, outing, 'next', content), 'reject');
-  }
-});
+for (const suffix of ['，这事后来取消了。', '。这事取消了。', '，晚上的聚餐取消了。', '吗？']) {
+  test('local link does not parse contextual clauses: ' + suffix, async t => {
+    const quote = '我们改变了周末的安排';
+    const f = await semanticFixture(t, {}, { extra: [quote + suffix] });
+    const args = { cursor: f.cursors[0], evidence: quote, reason: '两个安排在同一次讨论中被提到' };
+    assert.ok((await f.link(args)).ok);
+    assert.ok((await f.link({ ...args, evidence: quote + suffix })).alreadyLinked);
+    assert.equal(f.status().pending.links, 1);
+    assert.deepEqual(f.calls, []);
+  });
+}
 
 test('a dated outing can follow its commitment without a stock fulfillment phrase', async t => {
   const f = fixture(t, { jobMode: 'main' });
@@ -676,7 +614,7 @@ test('a dated outing can follow its commitment without a stock fulfillment phras
     subject: 'shared', content, occurredAt: START });
   await f.call('reflect', { action: 'relation_candidates', jobId });
   const link = { action: 'link', jobId, cursor, evidence: content, reason: '赏枫约定的进展', type: 'next', from, to };
-  await assert.rejects(f.call('manage', { ...link, from: to, to: from }), /两端|方向/);
+  await assert.rejects(f.call('manage', { ...link, evidence: '不在本批中的原话' }), /原文/);
   assert.equal(f.status().pending.links, 0);
   assert.deepEqual(f.store.edges(), []);
   assert.ok((await f.call('manage', link)).ok);
@@ -864,8 +802,8 @@ test('write-quota-full and read-only-plus-link jobs still review and link up to 
 
   await assert.rejects(f.call('manage', {
     action: 'link', jobId, from: olds[1].id, to: olds[0].id, type: 'next',
-    cursor, evidence: '白沙海滩看日落', reason: '同一海滩两次日落先后记录',
-  }), /两端|方向/);
+    cursor, evidence: '未提供的海滩原话', reason: '同一海滩两次日落先后记录',
+  }), /原文/);
   assert.equal(f.status().pending.links, 0);
   await f.call('manage', {
     action: 'link', jobId, from: olds[1].id, to: olds[0].id, type: 'next',
