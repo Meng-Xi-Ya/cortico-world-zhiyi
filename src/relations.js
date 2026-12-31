@@ -173,6 +173,25 @@ export function reviewAffinity(a, b) {
   return evidence(a, b, details, grams, false, true);
 }
 
+// Only the verified excerpt is evidence. The caller's reason and the rest of the batch cannot fill a gap.
+export function linkEvidenceState(excerpt, from, to) {
+  const terms = [...words(excerpt)].filter(word => !routine.has(word));
+  const concrete = matches => matches.length >= 2 || matches.some(word => Array.from(word).length >= 4);
+  if (!concrete(terms)) return 'reject';
+  const quote = features({ content: excerpt });
+  const hits = [];
+  for (const row of [from, to]) {
+    const body = features(row);
+    if (conflict(body, quote, similarity(body, quote))) return 'reject';
+    const text = normalize([row.title, row.summary, row.content].join('\n'));
+    hits.push(terms.filter(word => text.includes(word)));
+  }
+  if (hits.every(concrete)) return 'local';
+  // An excerpt entirely about one endpoint cannot establish the other by itself.
+  if (hits.some(h => !h.length) && hits.some(h => h.length === terms.length)) return 'reject';
+  return 'uncertain';
+}
+
 export function reviewTopics(a, b, eventText) {
   const details = countShared(a.keyWords, b.keyWords);
   const grams = countShared(a.body.grams, b.body.grams);

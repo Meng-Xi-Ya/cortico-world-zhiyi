@@ -6,6 +6,7 @@ import { Jobs } from '../src/jobs.js';
 import { operationLogs } from '../src/logs.js';
 import { Recall } from '../src/recall.js';
 import { Store } from '../src/store.js';
+import { vectorFingerprint, vectorHash, vectorInput } from '../src/vectors.js';
 import { jobFixture, toolCaller } from './job-fixture.mjs';
 
 const START = Date.parse('2026-10-15T14:00:00+08:00');
@@ -41,6 +42,120 @@ function fixture(t, overrides = {}) {
   return { db, cfg, store, j, w, host, call, add, set, pushed, run: () => j.run('runNow'), status: () => j.run('jobStatus') };
 }
 
+async function semanticFixture(t, overrides = {}) {
+  const f = fixture(t, {
+    memoryWrite: false, jobMode: 'main', embeddingEnabled: true, autoIndex: false,
+    baseUrl: 'https://embed.invalid/v1', model: 'test-embed', rerankEnabled: true,
+    rerankUrl: 'https://rank.invalid/rerank', rerankModel: 'test-rank', ...overrides,
+  });
+  const { recall } = f.w;
+  recall.getKey = () => 'FAKE-EMBED';
+  recall.getRerankKey = () => 'FAKE-RANK';
+  const calls = [], server = { scores: [0.97, 0.96] };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    const stage = body.input ? 'embed' : 'rank';
+    calls.push({ stage, url, body, transaction: f.db.isTransaction });
+    server.onCall?.(stage);
+    if (server.fail === stage) return new Response('private upstream error', { status: 503 });
+    if (stage === 'embed') return Response.json({ data: body.input.map((_, index) => ({
+      index, embedding: server.vectors?.[index] ?? [1, 0],
+    })) });
+    return Response.json({ results: server.scores.map((relevance_score, index) => ({ index, relevance_score })).reverse() });
+  });
+  const a = f.store.run('create', { title: '咖啡机维修', summary: '更换漏水的密封圈',
+    content: '咖啡机漏水需要更换密封圈。仅在正文出现甲。' }, true);
+  const b = f.store.run('create', { title: '香山红叶', summary: '约好去香山公园拍摄枫叶',
+    content: '我们约好去香山公园拍摄枫叶。仅在正文出现乙。' }, true);
+  const full = '因为咖啡机漏水需要更换密封圈，推迟了去香山公园拍摄枫叶的行程。';
+  const local = f.add(full);
+  const evidence = '为了等维修师傅，原定周末的出游延期了。';
+  const cursor = f.add(`不要发送前文。${evidence}不要发送后文。`);
+  const { jobId } = await f.run();
+  await f.call('reflect', { action: 'pending', jobId });
+  const review = await f.call('reflect', { action: 'relation_candidates', jobId });
+  assert.deepEqual(review.items.map(m => m.id).sort(), [a.id, b.id].sort());
+  assert.deepEqual(calls, []);
+  const link = patch => f.call('manage', { action: 'link', type: 'related', jobId, from: a.id, to: b.id,
+    cursor, evidence, reason: '模拟连线理由', ...patch });
+  const documents = [a, b].map(vectorInput);
+  const cache = i => f.db.prepare('INSERT INTO recall_vectors VALUES(?,?,?,?)').run(
+    [a, b][i].id, vectorFingerprint(f.cfg), vectorHash(documents[i]), Buffer.from(new Float32Array([1, 0]).buffer));
+  return { ...f, a, b, server, calls, link, evidence, full, cursor, local, documents, cache, recall };
+}
+
+for (const embeddingEnabled of [false, true]) for (const rerankEnabled of [false, true]) {
+  test(`ordinary links use only enabled services: vector=${embeddingEnabled}, rank=${rerankEnabled}`, async t => {
+    const f = await semanticFixture(t, { embeddingEnabled, rerankEnabled });
+    const expected = [];
+    if (embeddingEnabled) expected.push({ stage: 'embed', url: 'https://embed.invalid/v1/embeddings',
+      body: { model: 'test-embed', input: [f.evidence, ...f.documents] }, transaction: false });
+    if (rerankEnabled) expected.push({ stage: 'rank', url: 'https://rank.invalid/rerank',
+      body: { model: 'test-rank', query: f.evidence, documents: f.documents, top_n: 2 }, transaction: false });
+    if (expected.length) {
+      assert.ok((await f.link()).ok);
+      assert.ok((await f.link()).alreadyLinked);
+    } else await assert.rejects(f.link(), /两端/);
+    assert.deepEqual(f.calls, expected);
+    assert.equal(f.status().pending.links, Number(expected.length > 0));
+    assert.equal(f.db.prepare('SELECT count(*) n FROM recall_vectors').get().n, 0);
+    assert.equal(f.recall.status().today, expected.length);
+    assert.doesNotMatch(JSON.stringify(operationLogs(f.db, {}).items), /维修师傅|模拟连线理由|密封圈/);
+  });
+}
+
+test('cached endpoint vectors are reused without sending their documents to the embedding provider', async t => {
+  const f = await semanticFixture(t);
+  f.cache(0);
+  assert.ok((await f.link()).ok);
+  assert.deepEqual(f.calls[0].body.input, [f.evidence, f.documents[1]]);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM recall_vectors').get().n, 1);
+});
+
+test('local support, directional uncertainty, generic quotes and protected events use no requests', async t => {
+  const f = await semanticFixture(t);
+  for (const type of ['cause', 'next', 'supports']) await assert.rejects(f.link({ type }), /两端/);
+  await assert.rejects(f.link({ evidence: '为了' }), /两端/);
+  f.host.store.get(f.cursor).meta = { localOnly: true };
+  await assert.rejects(f.link(), /两端/);
+  assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
+  assert.deepEqual(f.calls, []);
+});
+
+for (const failure of ['embed', 'rank', 'low-cosine', 'low-rank', 'logit', 'quota']) {
+  test(`weak or unavailable semantic evidence spends no link slot: ${failure}`, async t => {
+    const f = await semanticFixture(t, failure === 'quota' ? { dailyRequests: 1 } : {});
+    f.server.fail = failure;
+    if (failure === 'low-cosine') f.server.vectors = [[1, 0], [1, 0], [0, 1]];
+    if (failure === 'low-rank') f.server.scores = [0.91, 0.3];
+    if (failure === 'logit') f.server.scores = [4, 0.93];
+    await assert.rejects(f.link(), /两端/);
+    assert.equal(f.calls.length, ['embed', 'low-cosine', 'quota'].includes(failure) ? 1 : 2);
+    assert.equal(f.status().pending.links, 0);
+    assert.deepEqual(f.store.edges(), []);
+  });
+}
+
+for (const change of ['revoke', 'settings', 'quote', 'endpoint', 'ignore', 'clear', 'after-rank']) {
+  test(`stale semantic link cannot commit: ${change}`, async t => {
+    const f = await semanticFixture(t);
+    f.server.onCall = stage => {
+      if (stage !== (change === 'after-rank' ? 'rank' : 'embed')) return;
+      if (change === 'revoke') { f.set({ memoryManage: false }); f.set({ memoryManage: true }); }
+      if (change === 'settings') f.recall.configChanged();
+      if (change === 'quote') f.host.store.get(f.cursor).text = '原话已改变';
+      if (change === 'endpoint' || change === 'after-rank')
+        f.store.run('update', { id: f.b.id, localOnly: true }, true);
+      if (change === 'ignore') f.store.ignoreRelation(f.a.id, f.b.id);
+      if (change === 'clear') void f.recall.run('clearVectors');
+    };
+    await assert.rejects(f.link());
+    assert.equal(f.calls.length, change === 'after-rank' ? 2 : 1);
+    assert.equal(f.status().pending?.links ?? 0, 0);
+    assert.deepEqual(f.store.edges(), []);
+  });
+}
+
 for (const reverse of [false, true]) test(`review reasons belong to the exact pair, reverse=${reverse}`, async t => {
   const f = fixture(t);
   const maple = f.store.run('create', {
@@ -68,6 +183,123 @@ for (const reverse of [false, true]) test(`review reasons belong to the exact pa
     assert.match(pair.reasons.join(' '), expected);
   }
   assert.equal(f.store.edges().length, 0);
+});
+
+async function outingBatch(t) {
+  const f = fixture(t, { jobMode: 'main', jobCreates: 5 });
+  const old = f.store.run('create', {
+    title: '香山红叶', kind: 'commitment', subject: 'shared', content: '我们约好秋天去香山公园看红叶，带上相机拍摄枫叶。',
+  }, true);
+  const evidence = '今天我们一起去香山公园看红叶，带上相机拍摄枫叶。';
+  const repair = '更换漏水的密封圈，清理咖啡机水垢。';
+  const cursor = f.add(evidence), second = f.add(repair);
+  const { jobId } = await f.run();
+  const reflect = action => f.call('reflect', { action, jobId });
+  await reflect('pending');
+  const create = (cursor, content) => f.call('write', { action: 'create', jobId, cursor, evidence: content, content });
+  const link = (to, extra = {}) => f.call('manage', {
+    action: 'link', type: 'related', jobId, from: old.id, to, cursor, evidence, reason: '同次赏枫活动', ...extra,
+  });
+  return { ...f, jobId, reflect, link, cursor, evidence, outing: () => create(cursor, evidence),
+    repair: () => create(second, repair) };
+}
+
+test('review before writing cannot advance the persisted cursor or authorize stale links', async t => {
+  const f = await outingBatch(t);
+  const persisted = () => JSON.parse(f.db.prepare('SELECT data FROM job_state WHERE id=1').get().data).cursor;
+  assert.equal((await f.reflect('relation_candidates')).anchors.length, 0);
+  const first = await f.outing();
+  await f.repair();
+  await assert.rejects(f.reflect('finish'), /relation_candidates/);
+  assert.equal(persisted(), 0);
+  assert.equal(f.status().pending.reviewed, false);
+  assert.equal(f.status().pending.creates, 2);
+  const review = await f.reflect('relation_candidates');
+  assert.equal(review.anchors.length, 2);
+  assert.equal((await f.outing()).duplicate, true);
+  assert.equal(f.status().pending.reviewed, true);
+  await f.call('write', { action: 'update', id: first.id, jobId: f.jobId, cursor: f.cursor,
+    evidence: f.evidence, title: '香山拍摄红叶' });
+  await assert.rejects(f.link(first.id), /relation_candidates/);
+  await assert.rejects(f.reflect('finish'), /relation_candidates/);
+  assert.equal(persisted(), 0);
+  await f.reflect('relation_candidates');
+  assert.ok((await f.link(first.id)).ok);
+  assert.equal((await f.reflect('finish')).status, 'completed');
+  assert.equal(persisted(), 2);
+  assert.equal(f.store.edges().length, 1);
+});
+
+test('a newly touched duplicate invalidates an in-flight review without consuming quota', async t => {
+  const f = await outingBatch(t);
+  const prior = f.store.run('create', { content: f.evidence }, true);
+  await f.reflect('relation_candidates');
+  // Hold the review's first yield. The duplicate check also yields, but does not change SQLite.
+  let resume;
+  const pause = t.mock.method(globalThis, 'setImmediate', callback => { resume = callback; });
+  const stale = assert.rejects(f.reflect('relation_candidates'), /本批记忆已变化/);
+  pause.mock.restore();
+  assert.equal(typeof resume, 'function');
+  try {
+    const result = await f.outing();
+    assert.equal(result.duplicate, true);
+    assert.equal(result.id, prior.id);
+  } finally {
+    resume();
+  }
+  await stale;
+  assert.equal(f.status().pending.creates, 0);
+  assert.equal(f.status().pending.reviewed, false);
+  await assert.rejects(f.reflect('finish'), /relation_candidates/);
+  const review = await f.reflect('relation_candidates');
+  assert.deepEqual(review.anchors.map(row => row.id), [prior.id]);
+  assert.equal((await f.outing()).duplicate, true);
+  assert.equal((await f.reflect('finish')).status, 'completed');
+});
+
+test('a failed write leaves the current review and quotas intact', async t => {
+  const f = await outingBatch(t);
+  await f.reflect('relation_candidates');
+  f.db.exec("CREATE TRIGGER reject_insert BEFORE INSERT ON writes BEGIN SELECT RAISE(ABORT,'rollback'); END");
+  await assert.rejects(f.outing(), /rollback/);
+  assert.equal(f.status().pending.creates, 0);
+  assert.equal(f.status().pending.reviewed, true);
+  assert.equal(f.store.all().length, 1);
+  assert.equal((await f.reflect('finish')).status, 'completed');
+});
+
+test('a real quote supporting only one endpoint cannot justify an unrelated link or spend quota', async t => {
+  const f = await outingBatch(t);
+  const outing = await f.outing(), repair = await f.repair();
+  const review = await f.reflect('relation_candidates');
+  assert.deepEqual(review.pairs.map(p => p.to), [outing.id]);
+  await assert.rejects(f.link(repair.id), /两端/);
+  await assert.rejects(f.link(repair.id, { reason: '咖啡机维修和香山公园看红叶有关' }), /两端/);
+  await assert.rejects(f.link(outing.id, { evidence: '今天我们一起' }), /两端/);
+  assert.equal(f.status().pending.links, 0);
+  assert.equal(f.store.edges().length, 0);
+  assert.ok((await f.link(outing.id)).ok);
+  assert.equal(f.status().pending.links, 1);
+});
+
+test('a single explicit quote can connect two old memories across topics without a recommended pair', async t => {
+  const f = fixture(t, { memoryWrite: false, jobMode: 'main' });
+  const from = f.store.run('create', { content: '修好咖啡机，换了漏水的密封圈。' }, true).id;
+  const to = f.store.run('create', { content: '我们去香山公园拍摄枫叶。' }, true).id;
+  const evidence = '因为要修好咖啡机更换密封圈，我们推迟了去香山公园拍摄枫叶的行程。';
+  const cursor = f.add(evidence);
+  const { jobId } = await f.run();
+  await f.call('reflect', { action: 'pending', jobId });
+  const review = await f.call('reflect', { action: 'relation_candidates', jobId });
+  assert.deepEqual(review.anchors, []);
+  assert.deepEqual(review.pairs, []);
+  assert.deepEqual(review.items.map(m => m.id).sort(), [from, to].sort());
+  const link = { action: 'link', jobId, from, to, type: 'cause', cursor, reason: '维修导致出行延期' };
+  await assert.rejects(f.call('manage', { ...link, evidence: '修好咖啡机更换密封圈' }), /两端/);
+  assert.equal(f.status().pending.links, 0);
+  assert.ok((await f.call('manage', { ...link, evidence })).ok);
+  assert.equal((await f.call('reflect', { action: 'finish', jobId })).status, 'completed');
+  assert.deepEqual(f.store.edges().map(e => [e.from, e.to, e.type]), [[from, to, 'cause']]);
 });
 
 test('review excludes expired entries and uses the current fuzzy state for both endpoints', async t => {

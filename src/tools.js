@@ -4,7 +4,8 @@ import { beijingMidnight } from './time.js';
 import { duplicatePage } from './similarity.js';
 import { allowed, requirePermission } from './permissions.js';
 import { eventAction } from './events.js';
-import { discoverableMemory, endpointStamp, findExisting, ignoreRelation, jobRelationCandidates, relationCandidates } from './relations.js';
+import { findExisting, ignoreRelation, jobRelationCandidates, relationCandidates } from './relations.js';
+import { checkOrganizeLink } from './link-check.js';
 import { recordOperation } from './logs.js';
 import { checkWrite, shareable } from './write-check.js';
 import {
@@ -539,7 +540,10 @@ async function writeMemory(w, a, act, check, previous, signal) {
       if (!sameEvidence(stamp, fresh.event, fresh.body)) throw changedEvidence();
     }
     gate = finish();
-    if (gate.result) return gate.result;
+    if (gate.result) {
+      if (job && gate.result.duplicate) jobs.trackReviewInput(job, gate.result);
+      return gate.result;
+    }
   }
   // A dated occurrence on a different Beijing day stays distinct even without read permission.
   if (act === 'create' && data.occurredAt) data.historicalEntry = true;
@@ -591,18 +595,27 @@ function listMemories(store, a) {
       edges: store.edges().filter(e => ids.has(e.from) && ids.has(e.to)).length,
     };
   }
-  // Count every eligible row for the public total, retaining only the requested page.
-  const start = a.offset ?? 0, limit = a.limit ?? 8, items = [];
-  let total = 0;
-  for (const m of store.orderedMemories(a.action === 'recent')) {
+  // The exact count still needs a scan. Stable sorts preserve descending rowid on ties.
+  const start = a.offset ?? 0, end = start + (a.limit ?? 8);
+  const field = a.action === 'recent' ? 'updatedAt' : 'occurredAt';
+  const newest = (x, y) => y[field] - x[field];
+  const candidates = [];
+  let total = 0, cutoff = -Infinity;
+  for (const m of store.memoriesByRow()) {
     if (!matches(m) || (!a.includeArchived && (!applicable(m) || (m.eventRoot && !a.subject && !uncertain(m))))) continue;
     if ((a.kind && a.kind !== m.kind) || (a.tag && !m.tags.includes(a.tag)) || (a.tier && a.tier !== m.tier)) continue;
     if (!(m.occurredAt >= (a.from ?? 0) && m.occurredAt <= (a.to ?? Infinity))) continue;
-    if (total >= start && items.length < limit) items.push(brief(m));
     total++;
+    if (m[field] <= cutoff) continue;
+    candidates.push(brief(m));
+    // Discard the lower half in batches, keeping full bodies out of the sort.
+    if (candidates.length === 2 * end) {
+      candidates.sort(newest);
+      candidates.length = end;
+      cutoff = candidates[end - 1][field] ?? 0;
+    }
   }
-  const end = start + items.length;
-  return { total, items, next: end < total ? end : null };
+  return { total, items: candidates.sort(newest).slice(start, end), next: end < total ? end : null };
 }
 
 async function execute(w, name, a, ctx, audit) {
@@ -719,26 +732,15 @@ async function execute(w, name, a, ctx, audit) {
         const reason = typeof a.reason === 'string' ? a.reason.trim() : '';
         if (!reason) throw Error('整理任务连线请填写简短原因');
         noSecrets([reason, a.evidence]);
+        const verify = await checkOrganizeLink(w, a, ctx.signal, () => {
+          checkScan();
+          checkRevocation('memoryManage');
+        }, noSecrets);
+        checkScan();
         let publish;
         const linked = transaction(w.db, () =>
-          jobs.recordLink(a.jobId, a.from, a.to, a.cursor, a.evidence, ({ job, checkQuota }) => {
-            checkRevocation('memoryRead');
-            checkRevocation('memoryManage');
-            requirePermission(w.cfg, 'jobLink');
-            const fromRow = store.view(store.raw(a.from));
-            const toRow = store.view(store.raw(a.to));
-            if (!discoverableMemory(fromRow) || fromRow.locked || !discoverableMemory(toRow) || toRow.locked)
-              throw Error('两端记忆当前不可连线');
-            if (endpointStamp(fromRow) !== job.review.stamps.get(a.from) ||
-                endpointStamp(toRow) !== job.review.stamps.get(a.to))
-              throw Error('候选记忆已变更，请重新调用 relation_candidates');
-            const [pA, pB] = a.from < a.to ? [a.from, a.to] : [a.to, a.from];
-            if (w.db.prepare('SELECT 1 FROM relation_ignored WHERE src=? AND dst=?').get(pA, pB))
-              throw Error('该配对已被忽略，不能自动连线');
-            const existing = w.db.prepare(
-              'SELECT jobId FROM edge_meta WHERE src=? AND dst=? AND type=?'
-            ).get(a.from, a.to, a.type);
-            if (!existing || existing.jobId !== job.id) checkQuota();
+          jobs.recordLink(a.jobId, a.from, a.to, a.cursor, a.evidence, ({ job }) => {
+            verify();
             return store.modify('link', {
               from: a.from,
               to: a.to,
@@ -819,9 +821,10 @@ async function execute(w, name, a, ctx, audit) {
           if (!a.jobId) throw Error('整理任务请带上 jobId');
           const job = jobs.requireActiveJob(a.jobId);
           if (job.kind === 'reflection') throw Error('每日反思任务不能调用整理关联候选');
+          const revision = job.reviewRevision;
           const review = await jobRelationCandidates(w, job, checkScan);
           checkScan();
-          jobs.recordReview(a.jobId, review);
+          jobs.recordReview(a.jobId, review, revision);
           return {
             anchors: review.anchors,
             items: review.items,
@@ -897,7 +900,7 @@ export function tools(w) {
           action = args.action;
         ctx.signal?.throwIfAborted();
         validate(def, args);
-        const input = def.name === 'public_memory_write' ? structuredClone(args) : args;
+        const input = def.name === 'public_memory_write' || action === 'link' ? structuredClone(args) : args;
         result = await execute(w, def.name, input, ctx, audit);
         if (result === undefined) throw Error('操作没有返回结果');
         const serialized = JSON.stringify(result);

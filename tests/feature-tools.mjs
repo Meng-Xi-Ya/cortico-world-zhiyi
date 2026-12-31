@@ -92,6 +92,36 @@ test('recent and timeline fill pages after dynamic filtering and keep row order 
   }
 });
 
+test('recent and timeline match a full stable sort across repeated trims, ties and out-of-range pages', async t => {
+  const { call, store, now, w } = fixture(t);
+  const seed = store.run('create', { content: '分页对照' }, true);
+  const sample = store.raw(seed.id);
+  const insert = w.db.prepare('INSERT INTO memories(id,data,canonical) VALUES(?,?,?)');
+  for (let i = 1; i <= 137; i++) {
+    const id = 'M' + i.toString(16).padStart(16, '0');
+    const m = {
+      ...sample, id, content: `分页样本${i}`, subject: i % 3 ? 'self' : 'owner',
+      updatedAt: now() - Math.floor(i / 4), occurredAt: (i * 7 % 13) * 1000,
+      status: i % 9 ? 'active' : 'archived', expiresAt: i % 7 ? 0 : now() - 1,
+    };
+    insert.run(id, JSON.stringify(m), m.content);
+  }
+  const all = store.all();
+  for (const [action, field] of [['recent', 'updatedAt'], ['timeline', 'occurredAt']]) {
+    for (const filter of [{ subject: 'self' }, { includeArchived: true }]) {
+      const ordered = all.filter(m => filter.includeArchived || (m.subject === filter.subject && m.status === 'active'))
+        .sort((a, b) => b[field] - a[field]);
+      const limit = 5;
+      for (let offset = 0; offset < ordered.length + limit; offset += limit) {
+        const result = await call('search', action, { ...filter, offset, limit });
+        assert.equal(result.total, ordered.length);
+        assert.equal(result.next, offset + limit < ordered.length ? offset + limit : null);
+        assert.deepEqual(result.items.map(m => m.id), ordered.slice(offset, offset + limit).map(m => m.id));
+      }
+    }
+  }
+});
+
 test('parallel creates and backfills share a queue without losing independent notes', async t => {
   const { call, store, w } = fixture(t, { maxNewHour: 10, maxNewDay: 10 });
   const add = content => call('write', 'create', { content });

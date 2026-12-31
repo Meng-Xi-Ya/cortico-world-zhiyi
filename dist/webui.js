@@ -5012,9 +5012,9 @@ async function modelSettings(ctx, page) {
   const editor = await settings(ctx, page), { add } = editor;
   const connection = page.card("向量检索");
   const vectorSwitch = add(connection, "embeddingEnabled", "启用向量检索", {
-    description: "也用于 AI 写入查重；更换协议、地址或模型后需重新开启并补齐索引。",
+    description: "也用于 AI 写入查重。整理连线时可能发送原话摘录和缺少向量的记忆标题、摘要，即使自动索引已关闭。",
     enableScope: (c, d) => c.baseUrl && c.model && !["provider", "baseUrl", "model"].some((k) => d.has(k)) ? JSON.stringify([c.provider, c.baseUrl, c.model]) : "",
-    confirm: "检索词、AI 写入查重的待存标题和摘要（缺省时取正文开头）会发往该接口，可能产生费用。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。"
+    confirm: "检索词、AI 写入查重的待存标题和摘要（缺省时取正文开头）会发往该接口，可能产生费用。自动索引或重建索引时，符合条件的记忆标题和摘要也会发往该接口。整理连线时可能发送原话摘录及缺少向量的记忆标题、摘要。关闭自动索引仍可能临时计算向量。"
   });
   const fields = el("div", "sa-grid sa-model-embed-grid");
   connection.append(fields);
@@ -5132,8 +5132,8 @@ function rerankSettings(ctx, page, editor) {
   const body = page.card("重排序");
   const destination = (cfg) => cfg.rerankUrl && cfg.rerankModel ? JSON.stringify([cfg.rerankUrl, cfg.rerankModel]) : "";
   const rankSwitch = add(body, "rerankEnabled", "启用重排序", {
-    description: "配合向量检索用于 AI 写入查重；更换地址或模型后需重新开启。",
-    confirm: "开启后，主动检索词、向量查重时的待存标题和摘要（缺省时取正文开头）及候选标题、摘要可能发往当前重排序接口。外部服务可能记录输入或产生费用。",
+    description: "配合向量检索用于 AI 写入查重。整理连线时可单独使用，可能发送原话摘录和两条记忆的标题、摘要。",
+    confirm: "开启后，主动检索词、向量查重时的待存标题和摘要（缺省时取正文开头）及候选标题、摘要可能发往当前重排序接口。整理连线时，即使向量检索关闭，也可能发送原话摘录和两条记忆的标题、摘要。外部服务可能记录输入或产生费用。",
     enableScope: (cfg, dirty) => dirty.has("rerankUrl") || dirty.has("rerankModel") ? "" : destination(cfg)
   });
   const fields = el("div", "sa-grid sa-model-rerank-grid");

@@ -61,7 +61,8 @@ function organizeNote(job, limit) {
       : '本次未获写入授权，不能新增或修订记忆。',
     job.canLink ? '处理完经历后，即使没有新增或写入额度已满，也要用 public_memory_reflect(action="relation_candidates",jobId) 回顾旧记忆。' +
       '逐对核对原文，能说清具体联系时再用 public_memory_manage(action="link",jobId,from,to,type,cursor,evidence,reason) 连线，最多 ' + limit + ' 条。' +
-      '引用本批可信原话。原因指向结果用 cause，前事指向后续用 next，证据指向结论用 supports，其他明确联系用 related。' +
+      '引用能分别对应两端具体细节的本批可信原话。回顾后若又写入，请重新回顾再连线或完成。' +
+      '原因指向结果用 cause，前事指向后续用 next，证据指向结论用 supports，其他明确联系用 related。' +
       '只有关键词相同就跳过。冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
     '没有值得留下的内容也可以。处理完请调用 public_memory_reflect(action="finish",jobId) 确认完成。',
   ].filter(Boolean).join('\n');
@@ -572,10 +573,20 @@ export class Jobs {
   evidence(jobId, cursor, excerpt) {
     return this.matchEvidence(this.requireWritableJob(jobId), cursor, excerpt);
   }
-  recordReview(jobId, review) {
+  recordReview(jobId, review, revision) {
     const job = this.requireActiveJob(jobId);
+    if (revision !== job.reviewRevision) throw Error('本批记忆已变化，请重新调用 relation_candidates');
     job.review = { completed: true, count: review.checked, stamps: new Map(review.stamps) };
     return job;
+  }
+  // Publish only committed changes. A duplicate can introduce a new anchor without a DB write.
+  trackReviewInput(job, row) {
+    if (job.kind !== 'organize') return;
+    const eligible = row?.id && !row.sensitive && !row.localOnly && !row.suppressed;
+    if (row?.duplicate && (!eligible || job.touchedIds.has(row.id))) return;
+    if (eligible) job.touchedIds.add(row.id);
+    job.reviewRevision = (job.reviewRevision ?? 0) + 1;
+    job.review = { completed: false, count: 0 };
   }
   checkLink(jobId, from, to, cursor, excerpt) {
     const job = this.requireLinkableJob(jobId);
@@ -662,16 +673,10 @@ export class Jobs {
         this.state = state;
         job.creates += create;
         job.updates += update;
-        if (result?.id && !result.sensitive && !result.localOnly && !result.suppressed) {
-          job.touchedIds ??= new Set();
-          job.touchedIds.add(result.id);
-        }
+        this.trackReviewInput(job, result);
       });
-    } else if (result?.id && !result.sensitive && !result.localOnly && !result.suppressed) {
-      afterCommit(() => {
-        job.touchedIds ??= new Set();
-        job.touchedIds.add(result.id);
-      });
+    } else {
+      afterCommit(() => this.trackReviewInput(job, result));
     }
     return result;
   }

@@ -337,10 +337,9 @@ export class Store {
     const targets = new Map(rows.map(row => [row.id, this.view(row, now)]));
     return edges.map(edge => ({ ...edge, target: targets.get(edge.from === id ? edge.to : edge.from) }));
   }
-  *orderedMemories(recent) {
-    const field = recent ? 'updatedAt' : 'occurredAt';
+  *memoriesByRow() {
     const now = Date.now();
-    const query = this.db.prepare(`SELECT data FROM memories ORDER BY json_extract(data,'$.${field}') DESC, rowid DESC`);
+    const query = this.db.prepare('SELECT data FROM memories ORDER BY rowid DESC');
     for (const row of query.iterate()) yield this.view(JSON.parse(row.data), now);
   }
   ignoredRelations() {
