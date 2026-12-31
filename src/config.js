@@ -11,6 +11,7 @@ export function legacyDefaults() {
   return {
     enabled: false,
     scheduleEnabled: false,
+    jobLinkRemote: false,
     reminderEnabled: false,
     scheduleMode: 'random',
     intervalMinutes: 180,

@@ -17,8 +17,14 @@ try {
     window.counts = { backups: 0, reflectionStatus: 0 };
     window.late = [];
     window.runs = 0;
-    mountSettings({ root: document.querySelector('main'), call: async method => {
+    window.savedPatches = [];
+    mountSettings({ root: document.querySelector('main'), call: async (method, patch) => {
       if (method === 'readSettings') return cfg;
+      if (method === 'saveSettings') {
+        savedPatches.push(patch);
+        cfg = { ...cfg, ...patch };
+        return cfg;
+      }
       if (method === 'runReflection') { window.runs++; return { status: 'completed' }; }
       if (!(method in counts)) throw Error(method);
       const n = ++counts[method];
@@ -82,6 +88,35 @@ try {
   await page.getByText(/合成结果4/).waitFor();
   assert.equal(await page.evaluate(() => runs), 1);
   assert.equal(await page.getByText(/反思总结/).count(), 0);
+  const schedule = page.locator('section').filter({ has: page.getByRole('heading', { name: '定时整理', exact: true }) });
+  const consent = schedule.locator('[name=jobLinkRemote]');
+  const automatic = schedule.locator('[name=scheduleEnabled]');
+  const patches = [];
+  for (const width of [390, 1080]) {
+    await page.setViewportSize({ width, height: 720 });
+    assert(await consent.isVisible());
+    assert.equal(await consent.isChecked(), false);
+    assert.equal(await automatic.isChecked(), false);
+    await consent.click();
+    const note = schedule.locator('.sa-confirm');
+    await note.waitFor();
+    assert.match(await note.innerText(), /手动和定时整理.*向量检索和重排序.*原话摘录.*标题和摘要.*收费/s);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await note.getByRole('button', { name: '取消' }).click();
+    assert.equal(await consent.isChecked(), false);
+    assert.deepEqual(await page.evaluate(() => savedPatches), patches);
+    await consent.click();
+    await note.getByRole('button', { name: '确认开启' }).click();
+    patches.push({ jobLinkRemote: true });
+    await page.waitForFunction(n => savedPatches.length === n, patches.length);
+    assert(await consent.isChecked());
+    await consent.click();
+    patches.push({ jobLinkRemote: false });
+    await page.waitForFunction(n => savedPatches.length === n, patches.length);
+    assert.deepEqual(await page.evaluate(() => savedPatches), patches);
+    assert.equal(await automatic.isChecked(), false);
+  }
+  console.log('PASS independent link consent in schedule card: default off, cancel, enable and revoke');
   await page.evaluate(async cfg => {
     const { mountLogs } = await import('/admin.js');
     const root = document.createElement('main');

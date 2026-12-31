@@ -354,6 +354,12 @@ export function systemSettings(page, editor, ctx) {
   add(plan, 'scheduleEnabled', '启用定时整理', {
     description: '有新经历时自动整理，关闭后仍可手动整理。',
   });
+  add(plan, 'jobLinkRemote', '允许整理连线使用外部模型', {
+    description: '手动和定时整理共用。关闭后只在本地核验连线，不影响搜索和写入查重。',
+    confirm: '手动和定时整理核对普通关联时，可向模型设置中已启用的向量检索和重排序服务发送原话摘录。' +
+      '向量服务还可能收到缺少向量的记忆标题和摘要，重排序服务会收到两条记忆的标题和摘要。' +
+      '即使关闭自动索引也可能发送。外部服务可能记录输入并收费。',
+  });
   const scheduleRequirements = [
     ['memoryRead', '读取记忆'],
     ['scheduleEnabled', '定时整理'],

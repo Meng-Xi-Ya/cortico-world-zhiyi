@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { trustedText } from './permissions.js';
 import { BEIJING_OFFSET } from './time.js';
 
@@ -41,6 +42,14 @@ export const evidenceStamp = (event, body) => [
 ];
 export const sameEvidence = (stamp, event, body) =>
   evidenceStamp(event, body).every((value, i) => value === stamp[i]);
+
+// Bind the entire trusted event, including text beyond the 512-character task preview.
+export function linkEventStamp(event, body) {
+  return createHash('sha256').update(JSON.stringify([
+    ...evidenceStamp(event, body), event.senderKey,
+    ...[event, event.meta].map(e => !!(e?.sensitive || e?.localOnly || e?.suppressed)),
+  ])).digest('hex');
+}
 
 export function evidenceFor(host, a, required, now = Date.now()) {
   if (!required && !hasEvidenceInput(a)) return null;

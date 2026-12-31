@@ -8,7 +8,7 @@ export const warningKey = 'migration:warning';
 const upgradeRequired = '织忆检测到未完成升级的 0.1.x 数据。请保留现有文件，先用 0.2.4 完成升级，再升级到当前版本。';
 
 const releaseSettings = ['memoryRead', 'memoryWrite', 'memoryManage', 'reminderEnabled', 'halfLives'];
-const independentSettings = ['graceDays', 'decayEnabled'];
+const independentSettings = ['graceDays', 'decayEnabled', 'jobLinkRemote'];
 const activationOnly = (section) => section?.enabled === true && Object.keys(section).length === 1;
 const configMigrations = new Map();
 const queueKey = (path) => process.platform === 'win32' ? path.toLowerCase() : path;

@@ -173,8 +173,51 @@ export function reviewAffinity(a, b) {
   return evidence(a, b, details, grams, false, true);
 }
 
-// Only the verified excerpt is evidence. The caller's reason and the rest of the batch cannot fill a gap.
-export function linkEvidenceState(excerpt, from, to) {
+// The entire event can disqualify a clipped quote, but only the quote can supply positive evidence.
+const denials = [
+  /无关|不相关|(?:没(?:有)?|不存在|不具备|毫无|并无)(?:任何|什么|直接|必然)?(?:关系|关联|联系|因果)/u,
+  /(?:并非|不是|并不|没有|不能|无法|不足以|未能|未曾|未|不要|请勿|别|不)(?:会|能|是|直接)?(?:由|因|导致|引起|造成|引发|证明|支持|说明|证实|后续|相关|关联|连线|联系|影响)/u,
+  /(?:不是|并非)[^。！？\n]{0,80}(?:导致|造成|引起|的原因|的结果|的后续|的证据)/u,
+  /(?:忽略|撤回)(?:刚才|上面|下面|这段|这条)|说错了/u,
+  /\b(?:unrelated|no (?:connection|relation)|not related|(?:not|never) (?:cause|caused|support|prove))\b/iu,
+];
+
+// Use details unique to each endpoint so a common place or topic cannot establish direction.
+function directedQuote(type, excerpt, hits, from, to, body) {
+  const [source, target] = hits.map((terms, i) => terms.filter(term => !hits[1 - i].includes(term)));
+  const binds = (left, right) => source.some(word => left.includes(word) && !right.includes(word)) &&
+    target.some(word => right.includes(word) && !left.includes(word));
+  const quote = normalize(excerpt);
+  if (type === 'cause') {
+    const passive = /^([^。!?\n]+?)(?:是由|由)([^。!?\n]+?)(?:导致|引起|造成|引发)的?[。.!]?$/u.exec(quote);
+    if (passive) return binds(passive[2], passive[1]);
+  }
+  if (type === 'next') {
+    const dated = [from, to].every(m => m.occurredAt > 0 && m.occurredAt !== m.createdAt);
+    if (dated && from.occurredAt >= to.occurredAt) return false;
+    if (from.kind === 'commitment' && to.kind !== 'commitment' && /按约定|如约|赴约|兑现/u.test(quote)) return true;
+    const shared = hits[0].filter(word => hits[1].includes(word));
+    if (dated && shared.length >= 2 && /继续|后续|接着|复盘|回访|复诊|复测|跟进|再次|又说起/u.test(body)) return true;
+  }
+  const markers = {
+    cause: /导致|造成|引起|引发|使得|所以|因此|因而|源于|归因于|(?:是|就)因为|(?:是|就)由于|\b(?:caused by|caused|because of|led to)\b/iu,
+    supports: /证实|证明|印证|佐证|表明|支持|验证了|说明了|\b(?:confirms|proves|supports)\b/iu,
+    next: /后续|继续|跟进|复诊|回访|复测|再次|\bfollow[ -]?up\b/iu,
+  };
+  const marker = markers[type]?.exec(quote);
+  if (marker) {
+    const left = quote.slice(0, marker.index), right = quote.slice(marker.index + marker[0].length);
+    if (markers[type].test(right)) return false;
+    return /源于|归因于|因为|由于|caused by|because of/iu.test(marker[0]) ? binds(right, left) : binds(left, right);
+  }
+  if (type !== 'cause') return false;
+  const pair = /^(?:因为|由于)([^,。！？]+),(.+)$/u.exec(quote);
+  return !!pair && binds(pair[1], pair[2]);
+}
+
+export function linkEvidenceState(excerpt, from, to, type, body) {
+  const context = normalize(body);
+  if (denials.some(pattern => pattern.test(context))) return 'reject';
   const terms = [...words(excerpt)].filter(word => !routine.has(word));
   const concrete = matches => matches.length >= 2 || matches.some(word => Array.from(word).length >= 4);
   if (!concrete(terms)) return 'reject';
@@ -186,7 +229,9 @@ export function linkEvidenceState(excerpt, from, to) {
     const text = normalize([row.title, row.summary, row.content].join('\n'));
     hits.push(terms.filter(word => text.includes(word)));
   }
-  if (hits.every(concrete)) return 'local';
+  if (hits.every(concrete)) {
+    return type === 'related' || directedQuote(type, excerpt, hits, from, to, body) ? 'local' : 'reject';
+  }
   // An excerpt entirely about one endpoint cannot establish the other by itself.
   if (hits.some(h => !h.length) && hits.some(h => h.length === terms.length)) return 'reject';
   return 'uncertain';

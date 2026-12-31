@@ -636,13 +636,16 @@ async function execute(w, name, a, ctx, audit) {
     )
       throw Error('织忆已停止或整理任务已结束');
   };
-  const checkScan = () => {
-    ctx.signal?.throwIfAborted();
+  const checkTask = () => {
     startedJob?.token?.signal?.throwIfAborted();
     checkRevocation('memoryRead');
     requirePermission(w.cfg, 'memoryRead');
     checkReadScope();
     if (store !== w.store) throw Error('织忆已重新启动，请重新检查');
+  };
+  const checkScan = () => {
+    ctx.signal?.throwIfAborted();
+    checkTask();
   };
   switch (name) {
     case 'public_memory_search': {
@@ -733,7 +736,7 @@ async function execute(w, name, a, ctx, audit) {
         if (!reason) throw Error('整理任务连线请填写简短原因');
         noSecrets([reason, a.evidence]);
         const verify = await checkOrganizeLink(w, a, ctx.signal, () => {
-          checkScan();
+          checkTask();
           checkRevocation('memoryManage');
         }, noSecrets);
         checkScan();

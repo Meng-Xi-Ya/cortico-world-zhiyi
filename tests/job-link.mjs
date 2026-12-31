@@ -32,7 +32,7 @@ function fixture(t, overrides = {}) {
   const call = toolCaller(w);
   const set = (patch) => {
     Object.assign(cfg, patch);
-    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage']) {
+    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage', 'jobLinkRemote']) {
       if (patch[key] === false) {
         w.revoked = { ...w.revoked, [key]: Symbol(key) };
       }
@@ -42,9 +42,9 @@ function fixture(t, overrides = {}) {
   return { db, cfg, store, j, w, host, call, add, set, pushed, run: () => j.run('runNow'), status: () => j.run('jobStatus') };
 }
 
-async function semanticFixture(t, overrides = {}) {
+async function semanticFixture(t, overrides = {}, { extra = [], metadata, scheduled = false } = {}) {
   const f = fixture(t, {
-    memoryWrite: false, jobMode: 'main', embeddingEnabled: true, autoIndex: false,
+    memoryWrite: false, jobMode: 'main', embeddingEnabled: true, autoIndex: false, jobLinkRemote: true,
     baseUrl: 'https://embed.invalid/v1', model: 'test-embed', rerankEnabled: true,
     rerankUrl: 'https://rank.invalid/rerank', rerankModel: 'test-rank', ...overrides,
   });
@@ -56,7 +56,7 @@ async function semanticFixture(t, overrides = {}) {
     const body = JSON.parse(options.body);
     const stage = body.input ? 'embed' : 'rank';
     calls.push({ stage, url, body, transaction: f.db.isTransaction });
-    server.onCall?.(stage);
+    await server.onCall?.(stage, options.signal);
     if (server.fail === stage) return new Response('private upstream error', { status: 503 });
     if (stage === 'embed') return Response.json({ data: body.input.map((_, index) => ({
       index, embedding: server.vectors?.[index] ?? [1, 0],
@@ -70,18 +70,19 @@ async function semanticFixture(t, overrides = {}) {
   const full = '因为咖啡机漏水需要更换密封圈，推迟了去香山公园拍摄枫叶的行程。';
   const local = f.add(full);
   const evidence = '为了等维修师傅，原定周末的出游延期了。';
-  const cursor = f.add(`不要发送前文。${evidence}不要发送后文。`);
-  const { jobId } = await f.run();
+  const cursor = f.add(`不要发送前文。${evidence}不要发送后文。`, { meta: metadata });
+  const cursors = extra.map(text => f.add(text));
+  const { jobId } = scheduled ? await f.j.check(false) : await f.run();
   await f.call('reflect', { action: 'pending', jobId });
   const review = await f.call('reflect', { action: 'relation_candidates', jobId });
   assert.deepEqual(review.items.map(m => m.id).sort(), [a.id, b.id].sort());
   assert.deepEqual(calls, []);
-  const link = patch => f.call('manage', { action: 'link', type: 'related', jobId, from: a.id, to: b.id,
-    cursor, evidence, reason: '模拟连线理由', ...patch });
+  const link = (patch, context) => f.call('manage', { action: 'link', type: 'related', jobId, from: a.id, to: b.id,
+    cursor, evidence, reason: '模拟连线理由', ...patch }, context);
   const documents = [a, b].map(vectorInput);
   const cache = i => f.db.prepare('INSERT INTO recall_vectors VALUES(?,?,?,?)').run(
     [a, b][i].id, vectorFingerprint(f.cfg), vectorHash(documents[i]), Buffer.from(new Float32Array([1, 0]).buffer));
-  return { ...f, a, b, server, calls, link, evidence, full, cursor, local, documents, cache, recall };
+  return { ...f, a, b, server, calls, link, evidence, full, cursor, local, documents, cache, recall, cursors, jobId };
 }
 
 for (const embeddingEnabled of [false, true]) for (const rerankEnabled of [false, true]) {
@@ -104,6 +105,104 @@ for (const embeddingEnabled of [false, true]) for (const rerankEnabled of [false
   });
 }
 
+test('search settings alone do not authorize link requests, and local linking still works', async t => {
+  assert.equal(defaults().jobLinkRemote, false);
+  assert.equal(legacyDefaults().jobLinkRemote, false);
+  const f = await semanticFixture(t, { jobLinkRemote: false, scheduleEnabled: false });
+  await assert.rejects(f.link(), /两端/);
+  assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.recall.status().today, 0);
+});
+
+test('revoking only link consent invalidates pending checks even after regrant', async t => {
+  const f = await semanticFixture(t);
+  f.server.onCall = () => {
+    f.set({ jobLinkRemote: false });
+    f.set({ jobLinkRemote: true });
+  };
+  await assert.rejects(f.link());
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.status().pending.links, 0);
+  assert.deepEqual(f.store.edges(), []);
+});
+
+for (const embeddingEnabled of [false, true]) test(`concurrent links share only model work: vector=${embeddingEnabled}`, async t => {
+  const f = await semanticFixture(t, { embeddingEnabled, jobLinks: 1 });
+  const results = await Promise.all([f.link(), f.link()]);
+  assert.equal(results.filter(r => r.alreadyLinked).length, 1);
+  assert.deepEqual(f.calls.map(r => r.stage), embeddingEnabled ? ['embed', 'rank'] : ['rank']);
+  assert.equal(f.recall.status().today, f.calls.length);
+  assert.equal(f.store.edges().length, 1);
+  assert.equal(f.status().pending.links, 1);
+});
+
+for (const change of ['direction', 'cursor', 'quote']) test(`distinct ${change} uses separate requests`, async t => {
+  const f = await semanticFixture(t, { embeddingEnabled: false }, { extra: ['为了等维修师傅，原定周末的出游延期了。'] });
+  f.server.scores = [0.3, 0.96];
+  const patch = { direction: { from: f.b.id, to: f.a.id }, cursor: { cursor: f.cursors[0] },
+    quote: { evidence: '原定周末的出游延期了。' } }[change];
+  await Promise.all([assert.rejects(f.link(), /两端/), assert.rejects(f.link(patch), /两端/)]);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.status().pending.links, 0);
+  f.server.scores = [0.98, 0.99];
+  assert.ok((await f.link()).ok);
+  assert.equal(f.calls.length, 3, 'failed calls are evicted');
+});
+
+for (const change of ['review', 'model']) test(`pending checks are isolated across a new ${change}`, async t => {
+  const f = await semanticFixture(t, { embeddingEnabled: false });
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  f.server.onCall = () => {
+    if (f.calls.length !== 1) return;
+    started.resolve();
+    return release.promise;
+  };
+  const stale = assert.rejects(f.link(), /变化|变更/);
+  await started.promise;
+  try {
+    if (change === 'review') {
+      await f.call('reflect', { action: 'relation_candidates', jobId: f.jobId });
+    } else {
+      f.cfg.rerankModel = 'replacement-rank';
+      f.recall.configChanged();
+    }
+    assert.ok((await f.link()).ok);
+    assert.deepEqual(f.calls.map(c => c.body.model), ['test-rank', f.cfg.rerankModel]);
+  } finally { release.resolve(); }
+  await stale;
+  assert.equal(f.store.edges().length, 1);
+  assert.equal(f.status().pending.links, 1);
+});
+
+for (const cancelAll of [false, true]) test(`shared request cancellation: all=${cancelAll}`, async t => {
+  const f = await semanticFixture(t);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  f.server.onCall = (stage, signal) => {
+    if (stage === 'embed') {
+      started.resolve(signal);
+      return release.promise;
+    }
+  };
+  const first = new AbortController(), second = new AbortController();
+  const one = f.link({}, { signal: first.signal }), two = f.link({}, { signal: second.signal });
+  const signal = await started.promise;
+  try {
+    first.abort(Error('取消第一项'));
+    await assert.rejects(one, /取消第一项/);
+    assert.equal(signal.aborted, false);
+    if (cancelAll) {
+      second.abort(Error('取消第二项'));
+      await assert.rejects(two, /取消第二项/);
+      assert.equal(signal.aborted, true);
+    }
+  } finally { release.resolve(); }
+  if (!cancelAll) assert.ok((await two).ok);
+  assert.deepEqual(f.calls.map(r => r.stage), cancelAll ? ['embed'] : ['embed', 'rank']);
+  assert.equal(f.store.edges().length, cancelAll ? 0 : 1);
+  assert.equal(f.status().pending.links, cancelAll ? 0 : 1);
+});
+
 test('cached endpoint vectors are reused without sending their documents to the embedding provider', async t => {
   const f = await semanticFixture(t);
   f.cache(0);
@@ -117,8 +216,105 @@ test('local support, directional uncertainty, generic quotes and protected event
   for (const type of ['cause', 'next', 'supports']) await assert.rejects(f.link({ type }), /两端/);
   await assert.rejects(f.link({ evidence: '为了' }), /两端/);
   f.host.store.get(f.cursor).meta = { localOnly: true };
+  await assert.rejects(f.link(), /原始事件在核对期间已变化/);
+  assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
+  assert.deepEqual(f.calls, []);
+});
+
+test('an initially local-only event never leaves the host', async t => {
+  const f = await semanticFixture(t, {}, { metadata: { localOnly: true } });
+  await assert.rejects(f.link(), /两端/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.status().pending.links, 0);
+});
+
+test('scheduled checks also need independent consent and still allow local evidence', async t => {
+  const f = await semanticFixture(t, { jobLinkRemote: false }, { scheduled: true });
+  assert.equal(f.status().pending.trigger, 'scheduled');
   await assert.rejects(f.link(), /两端/);
   assert.ok((await f.link({ evidence: f.full, cursor: f.local })).ok);
+  assert.deepEqual(f.calls, []);
+});
+
+for (const path of ['local', 'remote']) test(`${path} checks the original event even outside the excerpt`, async t => {
+  const f = await semanticFixture(t);
+  const cursor = path === 'local' ? f.local : f.cursor;
+  const evidence = path === 'local' ? f.full : f.evidence;
+  const original = f.host.store.get(cursor);
+  const get = f.host.store.get;
+  for (const replacement of [null, { ...original, text: '已改写' }, { ...original, source: 'other' },
+    { ...original, senderKey: 'other' }, { ...original, text: '说错了，请忽略下面这段。' + original.text }]) {
+    f.host.store.get = id => id === cursor ? replacement : get(id);
+    await assert.rejects(f.link({ cursor, evidence }), /原始事件|原文|可信/);
+  }
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.store.edges(), []);
+  assert.equal(f.status().pending.links, 0);
+  f.host.store.get = get;
+  assert.ok((await f.link({ cursor, evidence })).ok);
+});
+
+test('local links recheck the full text beyond the task preview under the writer lock', async t => {
+  const quote = '咖啡机漏水需要更换密封圈导致去香山公园拍摄枫叶的行程推迟。';
+  const f = await semanticFixture(t, {}, { extra: [quote + '甲'.repeat(600)] });
+  const cursor = f.cursors[0];
+  const get = f.host.store.get;
+  f.host.store.get = id => {
+    const event = get(id);
+    return f.db.isTransaction ? { ...event, text: event.text + '乙' } : event;
+  };
+  await assert.rejects(f.link({ cursor, evidence: quote, type: 'cause' }), /原始事件在核对期间已变化/);
+  assert.equal(f.status().pending.links, 0);
+  assert.deepEqual(f.store.edges(), []);
+});
+
+test('causality needs evidence of direction, not chronology, negation or a clipped quote', async t => {
+  const sequence = '上午修好咖啡机更换密封圈，下午去香山公园拍摄枫叶。';
+  const clause = '咖啡机漏水更换密封圈导致香山公园拍摄枫叶的行程推迟';
+  const denied = '咖啡机漏水需要更换密封圈，和推迟去香山公园拍摄枫叶的行程完全无关。';
+  const f = await semanticFixture(t, {}, { extra: [sequence, denied, '并非' + clause + '。', clause + '。这句话说错了。'] });
+  const cause = { cursor: f.local, evidence: f.full, type: 'cause' };
+  await assert.rejects(f.link({ ...cause, from: f.b.id, to: f.a.id }), /两端|方向/);
+  for (const type of ['cause', 'supports', 'next'])
+    await assert.rejects(f.link({ type, evidence: sequence, cursor: f.cursors[0] }), /两端|方向/);
+  for (const type of ['cause', 'related', 'supports', 'next']) {
+    for (const i of [1, 2, 3])
+      await assert.rejects(f.link({ type, cursor: f.cursors[i], evidence: i === 1 ? denied : clause }), /两端|方向/);
+  }
+  assert.equal(f.status().pending.links, 0);
+  assert.deepEqual(f.calls, []);
+  assert.ok((await f.link(cause)).ok);
+  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [['cause', f.a.id, f.b.id]]);
+});
+
+test('negative statements and unrelated sequential events never create links or trigger remote checks', async t => {
+  const extra = [
+    '咖啡机漏水更换密封圈和去香山公园拍摄枫叶不相关。',
+    '咖啡机漏水更换密封圈与去香山公园拍摄枫叶毫无关系。',
+    '咖啡机漏水更换密封圈并不会导致去香山公园拍摄枫叶的行程推迟。',
+    '上午维修咖啡机更换密封圈，随后去香山公园拍摄枫叶。',
+  ];
+  const f = await semanticFixture(t, {}, { extra });
+  for (const [i, evidence] of extra.entries()) {
+    for (const type of i === 3 ? ['cause', 'next'] : ['related', 'cause', 'next', 'supports'])
+      await assert.rejects(f.link({ type, cursor: f.cursors[i], evidence }), /两端|方向/);
+  }
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.store.edges(), []);
+  assert.equal(f.status().pending.links, 0);
+});
+
+for (const [type, evidence] of [
+  ['cause', '香山公园拍摄枫叶的行程推迟是由咖啡机漏水更换密封圈导致的。'],
+  ['supports', '咖啡机漏水更换密封圈的维修单证实了香山公园拍摄枫叶的行程推迟。'],
+]) test(`${type} binds the two distinct roles even when a sentence starts with the result`, async t => {
+  const f = await semanticFixture(t, {}, { extra: [evidence] });
+  const patch = { type, evidence, cursor: f.cursors[0] };
+  await assert.rejects(f.link({ ...patch, from: f.b.id, to: f.a.id }), /两端|方向/);
+  assert.equal(f.status().pending.links, 0);
+  assert.ok((await f.link(patch)).ok);
+  assert.equal(f.status().pending.links, 1);
+  assert.deepEqual(f.store.edges().map(e => [e.type, e.from, e.to]), [[type, f.a.id, f.b.id]]);
   assert.deepEqual(f.calls, []);
 });
 

@@ -9,6 +9,7 @@ const rules = Object.freeze({
   organize: ['scheduleEnabled', 'memoryRead'],
   manualOrganize: ['memoryRead'],
   jobLink: ['memoryRead', 'memoryManage'],
+  jobLinkRemote: ['memoryRead', 'memoryManage', 'jobLinkRemote'],
   reflection: ['dailyReflectionEnabled', 'memoryRead'],
   manualReflection: ['memoryRead'],
   reminisce: ['reminisceEnabled', 'memoryRead'],

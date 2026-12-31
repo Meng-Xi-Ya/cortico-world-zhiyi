@@ -560,7 +560,7 @@ class Zhiyi {
     signal.throwIfAborted();
     this.cfg = next;
     // Re-enabling a permission must not revive work started before its revocation.
-    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage', 'dailyReflectionEnabled']) {
+    for (const key of ['memoryRead', 'memoryWrite', 'memoryManage', 'dailyReflectionEnabled', 'jobLinkRemote']) {
       if (patch[key] === false) {
         const name = key === 'dailyReflectionEnabled' ? 'reflection' : key;
         this.revoked = { ...this.revoked, [name]: Symbol(name) };

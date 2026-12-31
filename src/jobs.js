@@ -1,6 +1,7 @@
 import { todayEvents, visible } from './reflection.js';
 import { randomUUID } from 'node:crypto';
 import { allowed, trustedText } from './permissions.js';
+import { linkEventStamp } from './evidence.js';
 import { transaction } from './store.js';
 import { jobLogSchema } from './logs.js';
 import { hasProactiveCandidate, hasProactiveModes, pickProactive } from './recall.js';
@@ -63,7 +64,7 @@ function organizeNote(job, limit) {
       '逐对核对原文，能说清具体联系时再用 public_memory_manage(action="link",jobId,from,to,type,cursor,evidence,reason) 连线，最多 ' + limit + ' 条。' +
       '引用能分别对应两端具体细节的本批可信原话。回顾后若又写入，请重新回顾再连线或完成。' +
       '原因指向结果用 cause，前事指向后续用 next，证据指向结论用 supports，其他明确联系用 related。' +
-      '只有关键词相同就跳过。冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
+      '摘录要包含关系和方向的依据。原话否定联系、方向不明或只有关键词相同就跳过。冲突和替代交给主人处理，连线不改变约定的完成状态。' : '',
     '没有值得留下的内容也可以。处理完请调用 public_memory_reflect(action="finish",jobId) 确认完成。',
   ].filter(Boolean).join('\n');
 }
@@ -807,7 +808,7 @@ export class Jobs {
       end = store.latestCursor();
     let cursor = Math.max(this.state.cursor, manual ? 0 : (this.state.scheduledFrom ?? 0));
     if (end < cursor) throw Error('事件水位回退');
-    const events = [];
+    const events = [], linkEvents = new Map();
     // range(limit) selects the tail, so bound the cursor interval instead.
     for (let page = 0; page < 8 && cursor < end && events.length < EVENT_BATCH; page++) {
       const to = Math.min(cursor + MAX_RANGE, end);
@@ -820,12 +821,15 @@ export class Jobs {
         if (!Number.isSafeInteger(e.cursor) || e.cursor <= cursor || e.cursor > to) continue;
         cursor = e.cursor;
         const row = message(e);
-        if (row) events.push(row);
+        if (row) {
+          events.push(row);
+          linkEvents.set(row.cursor, linkEventStamp(e, trustedText(e)));
+        }
         if (events.length === EVENT_BATCH) break;
       }
       if (events.length < EVENT_BATCH) cursor = to;
     }
-    return { cursor, events };
+    return { cursor, events, linkEvents };
   }
   async check(manual) {
     this.expireReflection();

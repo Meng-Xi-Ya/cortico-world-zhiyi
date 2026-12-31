@@ -32,8 +32,8 @@ export function jobFixture(t, cfg, now, stop) {
 
 export function toolCaller(world) {
   const handlers = new Map(tools(world).map(({ name, handler }) => [name, handler]));
-  return async (name, args) => {
-    const res = await handlers.get(`public_memory_${name}`)(args);
+  return async (name, args, context) => {
+    const res = await handlers.get(`public_memory_${name}`)(args, context);
     if (res?.failed) throw Error(res.text);
     return JSON.parse(res);
   };

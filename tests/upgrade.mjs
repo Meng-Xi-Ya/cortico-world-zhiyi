@@ -195,6 +195,20 @@ function deployment(t, worlds, { prefill = hostDefaults(), delay } = {}) {
   return { context, dir, read, write, writes, deliveries, start, cleanup };
 }
 
+test('existing search providers do not grant link consent and explicit choices survive restarts', async t => {
+  const search = { embeddingEnabled: true, model: 'test', baseUrl: 'https://embed.invalid/v1',
+    rerankEnabled: true, rerankModel: 'test-rank', rerankUrl: 'https://rank.invalid/rerank' };
+  const f = deployment(t, { zhiyi: { enabled: true, ...search } }, { prefill: { jobLinkRemote: true } });
+  for (const expected of [false, true, false]) {
+    const w = await f.start();
+    assert.equal(w.cfg.jobLinkRemote, expected);
+    for (const [key, value] of Object.entries(search)) assert.equal(w.cfg[key], value);
+    await w.invoke('saveSettings', { jobLinkRemote: !expected });
+    assert.equal(w.cfg.jobLinkRemote, !expected);
+    await w.stop();
+  }
+});
+
 test('legacy reflection choices never authorize a separate background call across restarts', async t => {
   for (const reflectionEnabled of [undefined, false, true]) {
     const f = deployment(t, { zhiyi: { enabled: true, memoryRead: true, scheduleEnabled: false, reflectionEnabled } });
