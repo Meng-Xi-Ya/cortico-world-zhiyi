@@ -234,13 +234,11 @@ export class Jobs {
   }
   stop() {
     this.running = false;
+    if (this.job) this.releaseJob(this.job, true);
     this.token?.abort();
-    this.job?.token.abort();
-    releaseWriteBatch(this.job);
     this.token = null;
     clearTimeout(this.timer);
     clearTimeout(this.reflectionTimer);
-    clearTimeout(this.expiry);
     this.job = null;
     this.mainActive = null;
     this.reminder = null;
@@ -530,17 +528,13 @@ export class Jobs {
         });
         this.reflectionState = state;
         job.completed = true;
-        releaseWriteBatch(job);
-        clearTimeout(this.expiry);
-        this.job = null;
+        this.releaseJob(job);
         return result;
       }
       if (job.canLink && !job.review?.completed) throw Error('请先调用 relation_candidates 回顾相关旧记忆，再提交 finish');
       this.save({ cursor: job.cursor });
       job.completed = true;
-      releaseWriteBatch(job);
-      clearTimeout(this.expiry);
-      this.job = null;
+      this.releaseJob(job);
       return this.log('completed', '已收到完成回执并保存进度', job);
     }
     throw Error('未知整理操作');
@@ -681,12 +675,18 @@ export class Jobs {
     }
     return result;
   }
-  fail(job, reason) {
-    if (this.job !== job) return { status: 'failed', reason: '任务已结束' };
+  releaseJob(job, cancel = false) {
+    if (this.job !== job) return false;
     clearTimeout(this.expiry);
+    this.expiry = undefined;
     releaseWriteBatch(job);
     this.job = null;
-    job.token.abort();
+    // Keep mainActive / cognitionInFlight until the host actually finishes the turn.
+    if (cancel) job.token.abort();
+    return true;
+  }
+  fail(job, reason) {
+    if (!this.releaseJob(job, true)) return { status: 'failed', reason: '任务已结束' };
     if (job.kind === 'reflection') {
       const now = this.now();
       const usage = this.reflectionUsage(now);
@@ -776,13 +776,8 @@ export class Jobs {
         lastStatus: 'pending',
         lastReason: '已分配每日反思任务',
       });
-      this.job = job;
       const deadline = Math.min(now + DEADLINE, midnight(now) + DAY);
-      this.expiry = setTimeout(() => {
-        if (this.job === job && !this.expireReflection()) this.fail(job, '反思超时，未推进进度');
-      }, Math.max(0, deadline - this.now()));
-      this.expiry.unref?.();
-      this.log('pending', '已分配每日反思任务', job);
+      this.activateJob(job, Math.max(0, deadline - this.now()));
       const brief = taskBrief(job.id, '回顾今天的相处，做一次每日反思');
       if (cognition) {
         const result = await this.requestCognition(cognition, job, brief);
@@ -792,20 +787,7 @@ export class Jobs {
           return this.fail(job, result?.error ? '独立认知反思未完成' : '独立认知反思未提交完成回执');
         return { status: 'failed', reason: '反思任务已结束', jobId: job.id };
       }
-      this.host.pushDeferred(
-        {
-          type: 'zhiyi.organize',
-          origin: 'internal',
-          meta: { jobId: job.id, kind: 'reflection' },
-          render: () => {
-            if (!this.running || this.job !== job || !this.authorized(job)) return null;
-            this.mainActive = job;
-            return brief;
-          },
-        },
-        { trigger: 'debounce' }
-      );
-      return { status: 'pending', reason: '已请求主会话静默反思', jobId: job.id };
+      return this.dispatchMain(job, brief, '已请求主会话静默反思');
     } catch {
       if (token.signal.aborted) return { status: 'failed', reason: '反思已取消' };
       return job === this.job && job
@@ -893,10 +875,7 @@ export class Jobs {
         links,
         reflection: usage.reflection ?? false,
       });
-      this.job = job;
-      this.expiry = setTimeout(() => this.fail(job, '整理超时，未推进进度'), DEADLINE);
-      this.expiry.unref?.();
-      this.log('pending', '已分配整理任务', job);
+      this.activateJob(job, DEADLINE);
       const brief = taskBrief(job.id, '整理这批经历');
       if (cognition) {
         const result = await this.requestCognition(cognition, job, brief);
@@ -906,20 +885,7 @@ export class Jobs {
           return this.fail(job, result?.error ? '独立认知请求未完成' : '独立认知未提交完成回执');
         return { status: 'failed', reason: '认知任务已结束', jobId: job.id };
       }
-      this.host.pushDeferred(
-        {
-          type: 'zhiyi.organize',
-          origin: 'internal',
-          meta: { jobId: job.id },
-          render: () => {
-            if (!this.running || this.job !== job || !this.authorized(job)) return null;
-            this.mainActive = job;
-            return brief;
-          },
-        },
-        { trigger: 'debounce' }
-      );
-      return { status: 'pending', reason: '已请求主会话静默整理', jobId: job.id };
+      return this.dispatchMain(job, brief, '已请求主会话静默整理');
     } catch {
       if (token.signal.aborted) return { status: 'failed', reason: '整理已取消' };
       return job === this.job && job
@@ -928,6 +894,29 @@ export class Jobs {
     } finally {
       if (this.token === token) this.token = null;
     }
+  }
+  activateJob(job, timeout) {
+    this.job = job;
+    const reflection = job.kind === 'reflection';
+    this.expiry = setTimeout(() => {
+      if (this.job !== job || (reflection && this.expireReflection())) return;
+      this.fail(job, reflection ? '反思超时，未推进进度' : '整理超时，未推进进度');
+    }, timeout);
+    this.expiry.unref?.();
+    this.log('pending', reflection ? '已分配每日反思任务' : '已分配整理任务', job);
+  }
+  dispatchMain(job, brief, reason) {
+    const meta = { jobId: job.id };
+    if (job.kind === 'reflection') meta.kind = job.kind;
+    this.host.pushDeferred({
+      type: 'zhiyi.organize', origin: 'internal', meta,
+      render: () => {
+        if (!this.running || this.job !== job || !this.authorized(job)) return null;
+        this.mainActive = job;
+        return brief;
+      },
+    }, { trigger: 'debounce' });
+    return { status: 'pending', reason, jobId: job.id };
   }
   async requestCognition(cognition, job, brief) {
     const { signal } = job.token;
