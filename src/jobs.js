@@ -1,4 +1,5 @@
 import { todayEvents, visible } from './reflection.js';
+import { initReflectionHistory, readSummary, saveSummary } from './reflection-history.js';
 import { randomUUID } from 'node:crypto';
 import { allowed, trustedText } from './permissions.js';
 import { linkEventStamp } from './evidence.js';
@@ -133,12 +134,6 @@ export class Jobs {
     db.exec(`CREATE TABLE IF NOT EXISTS job_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS reflection_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
       ${jobLogSchema}
-      CREATE TABLE IF NOT EXISTS reflection_summaries (id TEXT PRIMARY KEY, summary TEXT NOT NULL);
-      CREATE TRIGGER IF NOT EXISTS drop_reflection_summary AFTER DELETE ON job_logs
-      WHEN json_valid(OLD.data) BEGIN
-        DELETE FROM reflection_summaries WHERE id=json_extract(OLD.data,'$.id')
-          AND json_extract(OLD.data,'$.status')='completed';
-      END;
       CREATE TABLE IF NOT EXISTS job_reminiscence (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS job_reminiscence_at ON job_reminiscence(at);`);
     const saved = db.prepare('SELECT data FROM job_state WHERE id=1').get();
@@ -149,18 +144,7 @@ export class Jobs {
       reflectionFrom: null, memoryRead: false, lastJobId: null, lastAt: null,
       lastStatus: null, lastReason: '', nextAt: null, signature: '',
     };
-    const legacy = this.reflectionState;
-    if (legacy.lastSummary) {
-      transaction(db, () => {
-        const row = db.prepare(`SELECT json_extract(data,'$.id') AS id FROM job_logs
-          WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.action') IN ('manualReflection','scheduledReflection')
-            AND json_extract(data,'$.status')='completed' END ORDER BY rowid DESC LIMIT 1`).get();
-        if (row?.id && row.id === legacy.lastJobId) {
-          db.prepare('INSERT OR IGNORE INTO reflection_summaries VALUES(?,?)').run(row.id, text(legacy.lastSummary, 600));
-          this.saveReflection({ lastSummary: '', summaryId: row.id });
-        }
-      });
-    }
+    this.reflectionState = initReflectionHistory(db, this.reflectionState);
   }
   persist(patch) {
     const state = { ...this.state, ...patch };
@@ -444,7 +428,7 @@ export class Jobs {
       lastAt: rs.lastAt,
       lastStatus: rs.lastStatus,
       lastReason: rs.lastReason ?? '',
-      lastSummary: rs.summaryId ? this.db.prepare('SELECT summary FROM reflection_summaries WHERE id=?').get(rs.summaryId)?.summary ?? '' : rs.lastSummary ?? '',
+      lastSummary: readSummary(this.db, rs.summaryId, true),
       pending: this.job?.kind === 'reflection' ? this.details(this.job) : null,
       busy: this.inJobScope() || !!this.token || this.phaseName !== 'idle',
     };
@@ -528,7 +512,7 @@ export class Jobs {
             lastReason: '已完成每日反思', lastSummary: '', summaryId: job.id,
             nextAt: nextReflectionCheck(cfg, now, true),
           });
-          if (summary) this.db.prepare('INSERT INTO reflection_summaries VALUES(?,?)').run(job.id, summary);
+          saveSummary(this.db, job.id, summary);
           return { state, result: this.log('completed', '已完成每日反思', job) };
         });
         this.reflectionState = state;

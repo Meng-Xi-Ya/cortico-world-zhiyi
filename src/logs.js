@@ -1,4 +1,5 @@
 import { transaction } from './store.js';
+import { clearSummaries } from './reflection-history.js';
 import { DAY } from './time.js';
 
 const categories = ['memory', 'owner', 'system', 'recall', 'reminder', 'job'];
@@ -229,6 +230,7 @@ export function clearOperationLogs(db) {
   initLogs(db);
   atomic(db, () => {
     for (const { table } of streams) db.exec(`DELETE FROM ${table}`);
+    clearSummaries(db);
   });
   return { ok: true };
 }

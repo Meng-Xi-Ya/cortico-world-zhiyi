@@ -2,7 +2,7 @@ import { allowed } from './permissions.js';
 import { cancellable } from './async.js';
 import { changedEvidence, evidenceFor, linkEventStamp } from './evidence.js';
 import { discoverableMemory, endpointStamp } from './relations.js';
-import { readFloat32Vector, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
+import { readFloat32Vector, vectorDot, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
 
 const insufficient = '语义预览不可用，未保存。可自行判断后直接连线';
 const stale = () => Error('连线核对期间状态已变化，请重新回顾');
@@ -45,9 +45,7 @@ function cachedVector(db, provider, id, text) {
 
 function cosine(query, vector, norm) {
   if (!vector || query.length !== vector.length) throw Error(insufficient);
-  let dot = 0;
-  for (let i = 0; i < query.length; i++) dot += query[i] * vector[i];
-  const score = dot / norm;
+  const score = vectorDot(query, vector) / norm;
   if (!Number.isFinite(score)) throw Error(insufficient);
   return score;
 }
@@ -79,15 +77,23 @@ function endpoints(w, a, job, review, check, checkedJob) {
   return { rows, retry, proof };
 }
 
-export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
-  const { jobs, recall, db } = w;
-  const job = jobs.checkLink(a.jobId, a.from, a.to, a.cursor, a.evidence);
+function checkedPair(w, a, check) {
+  const job = w.jobs.checkLink(a.jobId, a.from, a.to, a.cursor, a.evidence);
   const review = job.review;
   const inspect = checkedJob => endpoints(w, a, job, review, check, checkedJob);
-  const { rows, retry, proof } = inspect(job);
-  if (!a.preview) return checkedJob => {
+  return { job, review, inspect, ...inspect(job) };
+}
+
+export function prepareLocalLink(w, a, check) {
+  const { inspect, retry } = checkedPair(w, a, check);
+  return checkedJob => {
     if (!inspect(checkedJob).retry && retry) throw stale();
   };
+}
+
+export async function previewLink(w, a, signal, check, noSecrets) {
+  const { recall, db } = w;
+  const { job, review, inspect, rows, retry, proof } = checkedPair(w, a, check);
   const c = { ...w.cfg };
   const embed = allowed(c, 'semantic'), rank = allowed(c, 'rerank');
   if (retry || a.type !== 'related' || !recall || !allowed(c, 'jobLinkRemote') || (!embed && !rank))
@@ -145,8 +151,7 @@ export async function checkOrganizeLink(w, a, signal, check, noSecrets) {
     }
     return result;
   });
-  return () => {
-    verify();
-    return { ok: true, preview: true, saved: false, ...scores };
-  };
+  signal?.throwIfAborted();
+  verify();
+  return { ok: true, preview: true, saved: false, ...scores };
 }

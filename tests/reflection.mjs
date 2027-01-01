@@ -72,6 +72,23 @@ test('legacy summary attaches to its matching completion only once', async t => 
   assert.equal(f.status().lastSummary, '');
 });
 
+test('clearing logs removes an unmatched legacy summary without changing usage', t => {
+  const f = fixture(t);
+  f.j.saveReflection({ lastSummary: '旧总结', lastJobId: 'later', lastStatus: 'failed', creates: 1 });
+  f.db.prepare('INSERT INTO job_logs VALUES(?,?)').run(f.now, JSON.stringify({
+    action: 'manualReflection', id: 'earlier', status: 'completed',
+  }));
+  f.start();
+  assert.equal(f.status().lastSummary, '旧总结');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM reflection_summaries WHERE id=?').get('earlier').n, 0);
+  clearOperationLogs(f.db);
+  assert.equal(f.status().lastSummary, '');
+  f.j.saveReflection({ lastReason: '更新' });
+  f.start();
+  assert.equal(f.status().lastSummary, '');
+  assert.equal(f.j.reflectionState.creates, 1);
+});
+
 test('reflection summaries follow individual completed logs across restart, retention and clear', async t => {
   const f = fixture(t, { jobMode: 'main' });
   const ids = [];

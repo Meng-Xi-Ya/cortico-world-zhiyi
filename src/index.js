@@ -25,6 +25,7 @@ import { allowed } from './permissions.js';
 import { tools, declarations } from './tools.js';
 import { duplicatePage } from './similarity.js';
 import { initLogs, recordOperation, operationLogs, clearOperationLogs, pruneOperationLogs } from './logs.js';
+import { readSummary } from './reflection-history.js';
 
 const auditActions = new Map(Object.entries({
   memory: 'create update archive restore restoreVersion confirm supersede supplement complete cancel link unlink suppress purge mergeEvent unmergeEvent ignoreRelation confirmBackfill qualityMerge qualityRestore',
@@ -86,7 +87,7 @@ class Zhiyi {
           if (method === 'reflectionSummary') {
             const id = args[0]?.id;
             if (typeof id !== 'string') throw Error('反思编号无效');
-            return this.db.prepare('SELECT summary FROM reflection_summaries WHERE id=?').get(id)?.summary ?? '';
+            return readSummary(this.db, id);
           }
           return operationLogs(this.db, args[0] ?? {});
         }

@@ -5,7 +5,7 @@ import { runScan, scanGuard } from './scan.js';
 import { compact, conflict, features, normalize, pairKey, similarity } from './similarity.js';
 import { active, subjects, unprotected } from './store.js';
 import { beijingDay } from './time.js';
-import { readFloat32Vector, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
+import { readFloat32Vector, vectorDot, vectorFingerprint, vectorHash, vectorInput } from './vectors.js';
 
 const scans = new WeakMap();
 const reviewEpochs = new WeakMap();
@@ -90,9 +90,7 @@ function cues(a, b) {
 
 function cosine(a, b) {
   if (!a || !b || a.values.length !== b.values.length) return -1;
-  let dot = 0;
-  for (let i = 0; i < a.values.length; i++) dot += a.values[i] * b.values[i];
-  return dot / (a.norm * b.norm);
+  return vectorDot(a.values, b.values) / (a.norm * b.norm);
 }
 
 const types = ['', 'related', 'next', 'same'];

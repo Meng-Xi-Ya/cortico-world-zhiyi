@@ -100,6 +100,14 @@ export function readFloat32Vector(bytes) {
     : new Float32Array(buffer, byteOffset, byteLength / width);
 }
 
+// The index and remote queries are normalized; raw cached endpoints supply their norms.
+export function vectorDot(a, b) {
+  if (a.length !== b.length) return NaN;
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
 export function vectorScores(db, provider, q, vector) {
   for (const row of db
     .prepare('SELECT id,hash,vector FROM recall_vectors WHERE provider=?')
@@ -107,8 +115,7 @@ export function vectorScores(db, provider, q, vector) {
     const { vector: bytes } = row;
     if (bytes.byteLength !== Float32Array.BYTES_PER_ELEMENT * q.length) continue;
     const v = readFloat32Vector(bytes);
-    let cos = 0;
-    for (let i = 0; i < q.length; i++) cos += q[i] * v[i];
+    const cos = vectorDot(q, v);
     // Still score every vector, but don't retain scores the ranker cannot use.
     if (Number.isFinite(cos) && cos >= vectorMinSimilarity) vector.set(row.id, { hash: row.hash, cos });
   }

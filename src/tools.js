@@ -5,7 +5,7 @@ import { duplicatePage } from './similarity.js';
 import { allowed, requirePermission } from './permissions.js';
 import { eventAction } from './events.js';
 import { findExisting, ignoreRelation, jobRelationCandidates, relationCandidates } from './relations.js';
-import { checkOrganizeLink } from './link-check.js';
+import { prepareLocalLink, previewLink } from './link-check.js';
 import { recordOperation } from './logs.js';
 import { checkWrite, shareable } from './write-check.js';
 import {
@@ -762,12 +762,13 @@ async function execute(w, name, a, ctx, audit) {
         const reason = typeof a.reason === 'string' ? a.reason.trim() : '';
         if (!reason) throw Error('整理任务连线请填写简短原因');
         noSecrets([reason, a.evidence]);
-        const verify = await checkOrganizeLink(w, a, ctx.signal, () => {
+        const checkLink = () => {
           checkTask();
           checkRevocation('memoryManage');
-        }, noSecrets);
+        };
+        if (a.preview) return previewLink(w, a, ctx.signal, checkLink, noSecrets);
+        const verify = prepareLocalLink(w, a, checkLink);
         checkScan();
-        if (a.preview) return verify();
         let publish;
         const linked = transaction(w.db, () =>
           jobs.recordLink(a.jobId, a.from, a.to, a.cursor, a.evidence, ({ job }) => {

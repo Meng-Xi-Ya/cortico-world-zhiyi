@@ -14,6 +14,8 @@
 | src/recall.js、query.js、ranking.js、vectors.js、rerank.js | 检索编排、查询解析、本地排序、向量处理、重排。网络返回后重新核对权限和候选快照 |
 | src/async.js | 向量和重排请求的取消与监听器释放；向量输入、指纹和字节解码由 vectors.js 统一提供 |
 | src/jobs.js、reminders.js、logs.js | 整理、回忆、提醒投递和日志。清空日志不能删除提醒计划或重置额度 |
+| src/reflection-history.js | 统一反思总结的迁移、读写和清空。未匹配的旧总结不挂到其他任务，下一次完成或清空日志时移除。任务进度、总结和完成日志在同一事务提交 |
+| src/link-check.js | 本地保存和外部预览共用配对与证据复核。本地路径在写入事务内复核，只有预览入口可发起模型请求。向量点积复用 vectors.js，归一化和异常处理由调用方决定 |
 | src/time.js | 北京时间的每日额度、调度、备份和相对日期边界 |
 | ui/dom.js、labels.js | 公共控件、安全文本渲染和显示名称。可写状态与关系由后端单独校验 |
 | ui/library.js、library-shared.js、organize.js、owner.js、avatar.js | 记忆库入口、设备偏好与本地搜索、整理入口、档案及本地头像 |
